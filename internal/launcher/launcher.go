@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vadiok/launch-maestro/internal/config"
+	"github.com/vadiok/launch-maestro-cli/internal/config"
 )
 
 type Launcher struct {

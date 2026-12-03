@@ -1,4 +1,4 @@
-# Example configuration for launch-maestro
+# Example configuration for launch-maestro-cli
 # All fields except name and cmd are optional
 
 commands:

@@ -8,7 +8,7 @@ make fmt && make vet && make test && make lint
 
 # Build & run
 make build
-./bin/launch-maestro -config config.yaml
+./bin/launch-maestro-cli -config config.yaml
 
 # Version info
 ./bin/launch-maestro -version
@@ -17,7 +17,7 @@ make build
 ## Project Structure
 
 ```
-cmd/launch-maestro/main.go    # CLI entry, flags, wiring
+cmd/launch-maestro-cli/main.go    # CLI entry, flags, wiring
 internal/config/              # Config types, YAML, validation, topo sort
 internal/launcher/            # Process execution, deps, context, signals
 internal/logger/              # slog wrapper, JSON output

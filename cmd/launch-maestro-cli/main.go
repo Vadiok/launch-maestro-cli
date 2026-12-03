@@ -8,9 +8,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/vadiok/launch-maestro/internal/config"
-	"github.com/vadiok/launch-maestro/internal/launcher"
-	"github.com/vadiok/launch-maestro/internal/logger"
+	"github.com/vadiok/launch-maestro-cli/internal/config"
+	"github.com/vadiok/launch-maestro-cli/internal/launcher"
+	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
 var (
@@ -25,7 +25,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("launch-maestro %s (commit: %s, built: %s)\n", version, commit, date)
+		fmt.Printf("launch-maestro-cli %s (commit: %s, built: %s)\n", version, commit, date)
 		os.Exit(0)
 	}
 

@@ -4,9 +4,9 @@
 
 **Launch Maestro** is a Go CLI tool for parallel command execution from YAML configuration. It launches processes in detached mode with support for dependencies, delays, timeouts, and environment variables.
 
-- **Module:** `github.com/vadiok/launch-maestro`
+- **Module:** `github.com/vadiok/launch-maestro-cli`
 - **Go Version:** 1.23+
-- **Main Binary:** `cmd/launch-maestro/main.go`
+- **Main Binary:** `github.com/vadiok/launch-maestro-cli/cmd/launch-maestro-cli/main.go`
 
 ---
 
@@ -27,14 +27,14 @@ internal/
 └── logger/     # Structured logging (slog-based)
 
 cmd/
-└── launch-maestro/  # CLI entry point
+└── launch-maestro-cli/  # CLI entry point
 ```
 
 **Package Responsibilities:**
 - `config` - Pure data structures, YAML parsing, validation, topological sort
 - `launcher` - Process execution, context handling, signal management
 - `logger` - Centralized logging with JSON output
-- `cmd/launch-maestro` - Flag parsing, wiring, graceful shutdown
+- `cmd/launch-maestro-cli` - Flag parsing, wiring, graceful shutdown
 
 ### 3. Code Style
 - Follow standard Go conventions (Effective Go, Go Code Review Comments)
