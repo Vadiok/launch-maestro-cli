@@ -15,15 +15,41 @@ type Config struct {
 	Commands []Command `yaml:"commands"`
 }
 
+// StringOrList accepts either a single string or an array of strings in YAML,
+// normalizing to []string internally. This allows users to write
+// `args: "hello"` instead of `args: ["hello"]` when only one element is needed.
+type StringOrList []string
+
+func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		var str string
+		if err := value.Decode(&str); err != nil {
+			return err
+		}
+		*s = StringOrList{str}
+		return nil
+	case yaml.SequenceNode:
+		var list []string
+		if err := value.Decode(&list); err != nil {
+			return err
+		}
+		*s = StringOrList(list)
+		return nil
+	default:
+		return fmt.Errorf("invalid type: expected a string or a list of strings")
+	}
+}
+
 type Command struct {
 	Name      string            `yaml:"name"`
 	Cmd       string            `yaml:"cmd"`
-	Args      []string          `yaml:"args,omitempty"`
+	Args      StringOrList      `yaml:"args,omitempty"`
 	Env       map[string]string `yaml:"env,omitempty"`
 	CWD       string            `yaml:"cwd,omitempty"`
 	Delay     DelaySeconds      `yaml:"delay,omitempty"`
 	Timeout   TimeoutSeconds    `yaml:"timeout,omitempty"`
-	DependsOn []string          `yaml:"depends_on,omitempty"`
+	DependsOn StringOrList      `yaml:"depends_on,omitempty"`
 	Detach    *bool             `yaml:"detach,omitempty"`
 	Shell     bool              `yaml:"shell,omitempty"`
 }
@@ -284,12 +310,12 @@ func (c *Command) FullCommand() []string {
 		}
 		fullCmd := c.Cmd
 		if len(c.Args) > 0 {
-			fullCmd += " " + strings.Join(c.Args, " ")
+			fullCmd += " " + strings.Join([]string(c.Args), " ")
 		}
 		return []string{shell, "-c", fullCmd}
 	}
 	result := make([]string, 1+len(c.Args))
 	result[0] = c.Cmd
-	copy(result[1:], c.Args)
+	copy(result[1:], []string(c.Args))
 	return result
 }

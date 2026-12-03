@@ -430,3 +430,84 @@ func TestFullCommand_Shell(t *testing.T) {
 		t.Errorf("arg[2]: got %q, want 'echo hello && echo world'", full[2])
 	}
 }
+
+func TestStringOrList_UnmarshalYAML_ScalarNode(t *testing.T) {
+	node := &yaml.Node{Kind: yaml.ScalarNode, Value: "hello"}
+	var s StringOrList
+	if err := s.UnmarshalYAML(node); err != nil {
+		t.Errorf("scalar node: unexpected error: %v", err)
+	}
+	if len(s) != 1 || s[0] != "hello" {
+		t.Errorf("scalar node: got %v, want [hello]", s)
+	}
+}
+
+func TestStringOrList_UnmarshalYAML_SequenceNode(t *testing.T) {
+	// YAML represents arrays as sequence nodes
+	node := &yaml.Node{
+		Kind: yaml.SequenceNode,
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Value: "a"},
+			{Kind: yaml.ScalarNode, Value: "b"},
+		},
+	}
+	var s StringOrList
+	if err := s.UnmarshalYAML(node); err != nil {
+		t.Errorf("sequence node: unexpected error: %v", err)
+	}
+	if len(s) != 2 || s[0] != "a" || s[1] != "b" {
+		t.Errorf("sequence node: got %v, want [a b]", s)
+	}
+}
+
+func TestStringOrList_UnmarshalYAML_InvalidType(t *testing.T) {
+	// Mapping node is not a valid type for StringOrList
+	node := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Value: "key"},
+			{Kind: yaml.ScalarNode, Value: "value"},
+		},
+	}
+	var s StringOrList
+	if err := s.UnmarshalYAML(node); err == nil {
+		t.Error("mapping node: expected error, got nil")
+	}
+}
+
+func TestLoad_ArgsAndDependsOn_AsSingleString(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "step-1"
+    cmd: "echo"
+    args: "step-1"
+    detach: true
+  - name: "test-cmd"
+    cmd: "echo"
+    args: "hello"
+    depends_on: "step-1"
+    detach: true
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if len(cfg.Commands) != 2 {
+		t.Fatalf("expected 2 commands, got %d", len(cfg.Commands))
+	}
+
+	cmd := cfg.Commands[1]
+	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
+		t.Errorf("args: got %v, want [hello]", cmd.Args)
+	}
+	if len(cmd.DependsOn) != 1 || cmd.DependsOn[0] != "step-1" {
+		t.Errorf("depends_on: got %v, want [step-1]", cmd.DependsOn)
+	}
+}

@@ -2,14 +2,14 @@
 # All fields except name and cmd are optional
 
 commands:
-  # Simple command with launch delay
+  # Simple command with launch delay (args as a single string)
   - name: "simple-delayed"
     cmd: "sleep"
-    args: ["2"]
+    args: "2"           # args can be a single string or an array, e.g. args: ["2"]
     delay: 0.5          # Delay before launch in seconds (fractions allowed, e.g. 0.25)
     detach: true        # Run in background (default true)
 
-  # Command with environment variables and working directory
+  # Command with environment variables and working directory (args as an array)
   - name: "with-env-and-cwd"
     cmd: "bash"
     args: ["-c", "echo $APP_ENV && pwd"]
@@ -22,33 +22,33 @@ commands:
   # Command with timeout (if not detach)
   - name: "with-timeout"
     cmd: "sleep"
-    args: ["10"]
+    args: "10"          # Single string instead of array
     timeout: 1          # Kill process after 1 second (fractions allowed, e.g. 0.5)
     detach: false       # Wait for completion (default false if timeout is set)
 
-  # Dependencies: this command will start only after simple-delayed completes
+  # Dependencies: depends_on as a single string
   - name: "depends-on-simple"
     cmd: "echo"
-    args: ["simple-delayed finished"]
-    depends_on: ["simple-delayed"]
+    args: "simple-delayed finished"
+    depends_on: "simple-delayed"  # can be a string or an array, e.g. depends_on: ["a", "b"]
     detach: true
 
-  # Dependency chain
+  # Dependency chain (depends_on as a single string)
   - name: "step-1"
     cmd: "sleep"
-    args: ["1"]
+    args: "1"
     detach: true
 
   - name: "step-2"
     cmd: "sleep"
-    args: ["1"]
-    depends_on: ["step-1"]
+    args: "1"
+    depends_on: "step-1"
     detach: true
 
   - name: "step-3"
     cmd: "sleep"
-    args: ["1"]
-    depends_on: ["step-2"]
+    args: "1"
+    depends_on: "step-2"
     detach: true
 
   # Using shell for complex commands
