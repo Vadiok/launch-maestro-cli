@@ -23,7 +23,7 @@ commands:
   - name: "with-timeout"
     cmd: "sleep"
     args: ["10"]
-    timeout: "1s"       # Kill process after 1 second
+    timeout: 1          # Kill process after 1 second (fractions allowed, e.g. 0.5)
     detach: false       # Wait for completion (default false if timeout is set)
 
   # Dependencies: this command will start only after simple-delayed completes

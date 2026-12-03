@@ -190,7 +190,7 @@ commands:
   - name: "sleep-long"
     cmd: "sleep"
     args: ["100"]
-    timeout: "50ms"
+    timeout: 0.05
     detach: false
 `
 	tmpDir := t.TempDir()

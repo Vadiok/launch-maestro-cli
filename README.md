@@ -58,7 +58,7 @@ commands:
 | `cmd` | string | ✓ | Executable file or command |
 | `args` | []string | | Command arguments |
 | `delay` | number (seconds) | | Delay before launch in seconds (fractions allowed, e.g. `0.5`, `1.25`) |
-| `timeout` | duration | | Execution timeout (for `detach: false`) |
+| `timeout` | number (seconds) | | Execution timeout in seconds (fractions allowed, e.g. `0.5`, `1.25`) (for `detach: false`) |
 | `depends_on` | []string | | Command names that must launch first |
 | `env` | map[string]string | | Environment variables |
 | `cwd` | string | | Working directory |
