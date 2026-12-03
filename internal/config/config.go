@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,6 +109,26 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+// MarshalYAML serializes the delay as a number of seconds so it can be written
+// back to a YAML config file (e.g. 500ms becomes 0.5). A zero value is
+// omitted from the output.
+func (d DelaySeconds) MarshalYAML() (interface{}, error) {
+	if d.Duration == 0 {
+		return nil, nil
+	}
+	return float64(d.Duration) / float64(time.Second), nil
+}
+
+// MarshalYAML serializes the timeout as a number of seconds so it can be
+// written back to a YAML config file (e.g. 5s becomes 5). A zero value is
+// omitted from the output.
+func (d TimeoutSeconds) MarshalYAML() (interface{}, error) {
+	if d.Duration == 0 {
+		return nil, nil
+	}
+	return float64(d.Duration) / float64(time.Second), nil
+}
+
 func Load(path string) (*Config, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -132,6 +153,61 @@ func Load(path string) (*Config, error) {
 	cfg.setDefaults()
 
 	return &cfg, nil
+}
+
+// Save writes the configuration to a YAML file at the given path.
+func (c *Config) Save(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("failed to get absolute path: %w", err)
+	}
+
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("failed to marshal config: %w", err)
+	}
+
+	if err := os.WriteFile(absPath, data, 0644); err != nil {
+		return fmt.Errorf("failed to write config file %s: %w", absPath, err)
+	}
+
+	return nil
+}
+
+// AddCommand appends a command to the configuration and validates the result.
+// It returns an error if the name or cmd is missing, if a command with the
+// same name already exists, or if the dependencies are invalid.
+func (c *Config) AddCommand(cmd Command) error {
+	if cmd.Name == "" {
+		return errors.New("command name is required")
+	}
+	if cmd.Cmd == "" {
+		return fmt.Errorf("command %q: missing executable file (cmd)", cmd.Name)
+	}
+	if c.GetCommand(cmd.Name) != nil {
+		return fmt.Errorf("duplicate command name %q", cmd.Name)
+	}
+
+	c.Commands = append(c.Commands, cmd)
+
+	if err := c.validate(); err != nil {
+		c.Commands = c.Commands[:len(c.Commands)-1]
+		return err
+	}
+
+	return nil
+}
+
+// RemoveCommand removes a command by name. It returns an error if no command
+// with the given name exists.
+func (c *Config) RemoveCommand(name string) error {
+	for i, cmd := range c.Commands {
+		if cmd.Name == name {
+			c.Commands = append(c.Commands[:i], c.Commands[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("command %q not found", name)
 }
 
 func (c *Config) validate() error {

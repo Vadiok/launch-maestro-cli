@@ -460,6 +460,240 @@ func TestStringOrList_UnmarshalYAML_SequenceNode(t *testing.T) {
 	}
 }
 
+func TestSaveAndLoadRoundTrip(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test-cmd"
+    cmd: "echo"
+    args: ["hello"]
+    delay: 0.5
+    timeout: 5
+    env:
+      TEST_VAR: "value"
+    cwd: "/tmp"
+    detach: true
+    shell: false
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	outPath := filepath.Join(tmpDir, "out.yaml")
+	if err := cfg.Save(outPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	cfg2, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load saved config: %v", err)
+	}
+
+	if len(cfg2.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg2.Commands))
+	}
+
+	cmd := cfg2.Commands[0]
+	if cmd.Name != "test-cmd" {
+		t.Errorf("name: got %q, want %q", cmd.Name, "test-cmd")
+	}
+	if cmd.Cmd != "echo" {
+		t.Errorf("cmd: got %q, want %q", cmd.Cmd, "echo")
+	}
+	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
+		t.Errorf("args: got %v, want [hello]", cmd.Args)
+	}
+	if cmd.Delay.Duration != 500*time.Millisecond {
+		t.Errorf("delay: got %v, want 500ms", cmd.Delay.Duration)
+	}
+	if cmd.Timeout.Duration != 5*time.Second {
+		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
+	}
+	if cmd.Env["TEST_VAR"] != "value" {
+		t.Errorf("env: got %v, want map[TEST_VAR:value]", cmd.Env)
+	}
+	if cmd.CWD != "/tmp" {
+		t.Errorf("cwd: got %q, want /tmp", cmd.CWD)
+	}
+	if cmd.Detach == nil || !*cmd.Detach {
+		t.Error("detach: expected true")
+	}
+	if cmd.Shell {
+		t.Error("shell: expected false")
+	}
+}
+
+func TestSave_EmptyConfig(t *testing.T) {
+	cfg := &Config{Commands: []Command{}}
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "empty.yaml")
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	cfg2, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load saved config: %v", err)
+	}
+	if len(cfg2.Commands) != 0 {
+		t.Errorf("expected 0 commands, got %d", len(cfg2.Commands))
+	}
+}
+
+func TestConfig_AddCommand(t *testing.T) {
+	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+
+	if err := cfg.AddCommand(Command{Name: "b", Cmd: "ls", Args: []string{"-la"}}); err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	if len(cfg.Commands) != 2 {
+		t.Fatalf("expected 2 commands, got %d", len(cfg.Commands))
+	}
+	added := cfg.GetCommand("b")
+	if added == nil {
+		t.Fatal("command b not found")
+	}
+	if added.Cmd != "ls" {
+		t.Errorf("cmd: got %q, want %q", added.Cmd, "ls")
+	}
+	if len(added.Args) != 1 || added.Args[0] != "-la" {
+		t.Errorf("args: got %v, want [-la]", added.Args)
+	}
+}
+
+func TestConfig_AddCommand_DuplicateName(t *testing.T) {
+	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+
+	err := cfg.AddCommand(Command{Name: "a", Cmd: "ls"})
+	if err == nil {
+		t.Fatal("expected error for duplicate command name")
+	}
+	if len(cfg.Commands) != 1 {
+		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+	}
+}
+
+func TestConfig_AddCommand_Invalid(t *testing.T) {
+	cfg := &Config{}
+
+	if err := cfg.AddCommand(Command{Name: "", Cmd: "echo"}); err == nil {
+		t.Error("expected error for empty command name")
+	}
+	if err := cfg.AddCommand(Command{Name: "a"}); err == nil {
+		t.Error("expected error for missing cmd")
+	}
+	if len(cfg.Commands) != 0 {
+		t.Errorf("expected 0 commands, got %d", len(cfg.Commands))
+	}
+}
+
+func TestConfig_AddCommand_InvalidDependency(t *testing.T) {
+	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+
+	err := cfg.AddCommand(Command{Name: "b", Cmd: "echo", DependsOn: []string{"missing"}})
+	if err == nil {
+		t.Fatal("expected error for missing dependency")
+	}
+	if len(cfg.Commands) != 1 {
+		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+	}
+}
+
+func TestConfig_RemoveCommand(t *testing.T) {
+	cfg := &Config{
+		Commands: []Command{
+			{Name: "a", Cmd: "echo"},
+			{Name: "b", Cmd: "ls"},
+		},
+	}
+
+	if err := cfg.RemoveCommand("a"); err != nil {
+		t.Fatalf("RemoveCommand: %v", err)
+	}
+
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if cfg.Commands[0].Name != "b" {
+		t.Errorf("expected command b, got %q", cfg.Commands[0].Name)
+	}
+}
+
+func TestConfig_RemoveCommand_NotFound(t *testing.T) {
+	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+
+	err := cfg.RemoveCommand("missing")
+	if err == nil {
+		t.Fatal("expected error for missing command")
+	}
+	if len(cfg.Commands) != 1 {
+		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+	}
+}
+
+func TestDelaySeconds_MarshalYAML(t *testing.T) {
+	tests := []struct {
+		duration time.Duration
+		want     time.Duration
+	}{
+		{500 * time.Millisecond, 500 * time.Millisecond},
+		{5 * time.Second, 5 * time.Second},
+		{2500 * time.Millisecond, 2500 * time.Millisecond},
+		{0, 0},
+	}
+
+	for _, tc := range tests {
+		d := DelaySeconds{Duration: tc.duration}
+		out, err := yaml.Marshal(d)
+		if err != nil {
+			t.Fatalf("yaml.Marshal: %v", err)
+		}
+
+		var decoded DelaySeconds
+		if err := yaml.Unmarshal(out, &decoded); err != nil {
+			t.Fatalf("yaml.Unmarshal: %v", err)
+		}
+		if decoded.Duration != tc.want {
+			t.Errorf("duration: got %v, want %v", decoded.Duration, tc.want)
+		}
+	}
+}
+
+func TestTimeoutSeconds_MarshalYAML(t *testing.T) {
+	tests := []struct {
+		duration time.Duration
+		want     time.Duration
+	}{
+		{5 * time.Second, 5 * time.Second},
+		{1500 * time.Millisecond, 1500 * time.Millisecond},
+		{0, 0},
+	}
+
+	for _, tc := range tests {
+		d := TimeoutSeconds{Duration: tc.duration}
+		out, err := yaml.Marshal(d)
+		if err != nil {
+			t.Fatalf("yaml.Marshal: %v", err)
+		}
+
+		var decoded TimeoutSeconds
+		if err := yaml.Unmarshal(out, &decoded); err != nil {
+			t.Fatalf("yaml.Unmarshal: %v", err)
+		}
+		if decoded.Duration != tc.want {
+			t.Errorf("duration: got %v, want %v", decoded.Duration, tc.want)
+		}
+	}
+}
+
 func TestStringOrList_UnmarshalYAML_InvalidType(t *testing.T) {
 	// Mapping node is not a valid type for StringOrList
 	node := &yaml.Node{

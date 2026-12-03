@@ -29,10 +29,42 @@ make build
 ## Usage
 
 ```bash
+# Run commands from a YAML configuration file
 launch-maestro-cli -config config.yaml
 launch-maestro-cli -config /path/to/config.yaml
 launch-maestro-cli -version
+
+# Configuration management
+
+# Create a new empty config file (defaults to launch-maestro.yaml)
+launch-maestro-cli init
+launch-maestro-cli init -config my-config.yaml
+# Overwrite an existing config file
+launch-maestro-cli init -config config.yaml --force
+
+# Add a command to an existing config
+launch-maestro-cli add -config config.yaml -name "my-app" -cmd "./my-app" --args "--port,8080" --delay 1 --detach=false
+launch-maestro-cli add -config config.yaml -name "migrations" -cmd "goose" -args "up" --depends_on "database" --timeout 30
+
+# Remove a command from a config by name
+launch-maestro-cli remove -config config.yaml -name "my-app"
 ```
+
+### `add` command flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `-config` | string | required | Path to YAML configuration file |
+| `-name` | string | required | Unique command name |
+| `-cmd` | string | required | Executable file or command |
+| `-args` | string | | Command arguments (single value or comma-separated list) |
+| `--delay` | number (seconds) | | Launch delay in seconds (fractions allowed, e.g. `0.5`) |
+| `--timeout` | number (seconds) | | Execution timeout in seconds (for `detach: false`) |
+| `--detach` | bool | `true` | Run in background |
+| `--shell` | bool | `false` | Run via shell |
+| `--env` | string | | Environment variables as `KEY=VAL`, comma-separated |
+| `-cwd` | string | | Working directory |
+| `--depends_on` | string | | Dependency names, comma-separated |
 
 ## Configuration
 
