@@ -140,4 +140,4 @@ make build       # Build
 
 ## License
 
-MIT
+GNU General Public License v3
