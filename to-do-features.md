@@ -94,10 +94,6 @@ This file lists features and improvements identified during the code review that
 
 ## Build / CI / Release
 
-### CI workflow on push/PR
-**Description:** Add `.github/workflows/ci.yml` with `go test -race`, `go vet`, `golangci-lint`, coverage, and `govulncheck`.
-**Why:** Currently CI only runs on tags (release); pull requests are not checked.
-
 ### golangci-lint v2 migration
 **Description:** Migrate `.golangci.yml` from the deprecated v1 format to v2 with an explicit linter list instead of `enable-all: true`.
 **Why:** `enable-all: true` breaks on every linter update; several keys (`skip-dirs`, `check-shadowing`, `output.format`, `exhaustivestruct`) are deprecated/removed.
@@ -105,10 +101,6 @@ This file lists features and improvements identified during the code review that
 ### Release improvements
 **Description:** Add `sha256sums.txt`, `-trimpath` (already added to workflow), `go-version-file: go.mod`, disable UPX for darwin (Gatekeeper/signing), align asset names with binary name (`launch-maestro-cli`).
 **Why:** Current release assets are named `launch-maestro-*` while the tool is `launch-maestro-cli`; UPX on macOS binaries can break Gatekeeper.
-
-### LICENSE file
-**Description:** Add an MIT `LICENSE` file (README claims MIT but no LICENSE exists).
-**Why:** Required for legal clarity on redistribution.
 
 ### Lower minimum Go version
 **Description:** Reduce `go 1.27` to `go 1.21` or `go 1.16` since the code only uses `slog` (1.21) and `signal.NotifyContext` (1.16).
