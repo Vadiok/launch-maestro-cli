@@ -20,7 +20,10 @@ help:
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	go build -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN_PATH)
+	go build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN_PATH)
+
+upx: build
+	upx --best $(BUILD_DIR)/$(BINARY_NAME)
 
 test:
 	go test -v -race -coverprofile=coverage.out ./...
