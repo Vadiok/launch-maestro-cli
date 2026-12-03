@@ -18,9 +18,13 @@ help:
 	@echo "  make install  - Install to GOPATH/bin"
 	@echo "  make run ARGS=\"config.yaml\" - Run with config"
 
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
 build:
 	@mkdir -p $(BUILD_DIR)
-	go build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN_PATH)
+	go build -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)" -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN_PATH)
 
 upx: build
 	upx --best $(BUILD_DIR)/$(BINARY_NAME)
