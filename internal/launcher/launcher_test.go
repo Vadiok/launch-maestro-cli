@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vadiok/launch-maestro/internal/config"
-	"github.com/vadiok/launch-maestro/internal/logger"
+	"github.com/vadiok/launch-maestro-cli/internal/config"
+	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
 func TestLauncher_LaunchAll_Simple(t *testing.T) {

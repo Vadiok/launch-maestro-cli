@@ -16,22 +16,22 @@ Console utility for parallel command execution from YAML configuration. It launc
 ## Installation
 
 ```bash
-go install github.com/vadiok/launch-maestro/cmd/launch-maestro@latest
+go install github.com/vadiok/launch-maestro-cli/cmd/launch-maestro-cli@latest
 ```
 
 Or build locally:
 
 ```bash
 make build
-./bin/launch-maestro -config config.yaml
+./bin/launch-maestro-cli -config config.yaml
 ```
 
 ## Usage
 
 ```bash
-launch-maestro -config config.yaml
-launch-maestro -config /path/to/config.yaml
-launch-maestro -version
+launch-maestro-cli -config config.yaml
+launch-maestro-cli -config /path/to/config.yaml
+launch-maestro-cli -version
 ```
 
 ## Configuration

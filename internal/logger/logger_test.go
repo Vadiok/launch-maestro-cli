@@ -56,15 +56,15 @@ func TestNew_WithWriter_RedirectsOutput(t *testing.T) {
 
 func TestNew_WithFields_AddsFields(t *testing.T) {
 	var buf bytes.Buffer
-	log := New(WithWriter(&buf), WithFields(map[string]any{"app": "launch-maestro", "env": "test"}))
+	log := New(WithWriter(&buf), WithFields(map[string]any{"app": "launch-maestro-cli", "env": "test"}))
 	log.Info("event")
 
 	var entry map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
 		t.Fatalf("logger output is not valid JSON: %v", err)
 	}
-	if entry["app"] != "launch-maestro" {
-		t.Errorf("expected app 'launch-maestro', got %v", entry["app"])
+	if entry["app"] != "launch-maestro-cli" {
+		t.Errorf("expected app 'launch-maestro-cli', got %v", entry["app"])
 	}
 	if entry["env"] != "test" {
 		t.Errorf("expected env 'test', got %v", entry["env"])

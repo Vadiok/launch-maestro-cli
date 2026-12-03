@@ -143,7 +143,7 @@ launch-maestro-v2/
 1. Create `internal/newpkg/`
 2. Add `newpkg.go` with public API
 3. Add `newpkg_test.go`
-4. Import in `cmd/launch-maestro/main.go` if needed
+4. Import in `cmd/launch-maestro-cli/main.go` if needed
 
 ## Debugging
 
@@ -151,10 +151,10 @@ launch-maestro-v2/
 
 ```bash
 # Build with debug symbols
-go build -gcflags="all=-N -l" -o bin/launch-maestro ./cmd/launch-maestro
+go build -gcflags="all=-N -l" -o bin/launch-maestro ./cmd/launch-maestro-cli
 
 # Debug with dlv
-dlv exec bin/launch-maestro -- -config config.yaml
+dlv exec bin/launch-maestro-cli -- -config config.yaml
 ```
 
 ### Verbose Logging
@@ -192,10 +192,10 @@ go mod verify
 
 ## Release Process
 
-1. Update version in `cmd/launch-maestro/main.go` (or use ldflags)
+1. Update version in `cmd/launch-maestro-cli/main.go` (or use ldflags)
 2. Tag release: `git tag v1.0.0`
 3. Build: `make build`
-4. Test binary: `./bin/launch-maestro -version`
+4. Test binary: `./bin/launch-maestro-cli -version`
 5. Push tag: `git push origin v1.0.0`
 
 The GoReleaser (if configured) will handle cross-compilation and GitHub release.

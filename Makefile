@@ -1,8 +1,8 @@
 .PHONY: build test lint fmt vet tidy clean install run help
 
-BINARY_NAME=launch-maestro
+BINARY_NAME=launch-maestro-cli
 BUILD_DIR=./bin
-MAIN_PATH=./cmd/launch-maestro
+MAIN_PATH=./cmd/launch-maestro-cli
 
 default: help
 

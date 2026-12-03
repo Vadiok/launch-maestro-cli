@@ -1,4 +1,4 @@
-module github.com/vadiok/launch-maestro
+module github.com/vadiok/launch-maestro-cli
 
 go 1.27
 

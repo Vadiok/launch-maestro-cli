@@ -30,7 +30,7 @@ jobs:
 
       - name: Build binary
         run: |
-          go build -o "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro
+          go build -o "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro-cli
           if [ "${{ matrix.goos }}" = "windows" ]; then
             mv "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}.exe"
           fi
