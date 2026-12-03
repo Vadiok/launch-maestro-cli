@@ -1,0 +1,95 @@
+# Launch Maestro - AI Agent Instructions
+
+## Project Overview
+
+**Launch Maestro** is a Go CLI tool for parallel command execution from YAML configuration. It launches processes in detached mode with support for dependencies, delays, timeouts, and environment variables.
+
+- **Module:** `github.com/vadiok/launch-maestro`
+- **Go Version:** 1.23+
+- **Main Binary:** `cmd/launch-maestro/main.go`
+
+---
+
+## Core Rules
+
+### 1. Language Standard
+- **ALL comments, documentation, and error messages MUST be in English**
+- No Russian or other language comments in source code
+- Variable names, function names, and types remain in English (standard Go practice)
+
+### 2. Modular Architecture
+The project follows a modular package structure:
+
+```
+internal/
+├── config/     # Configuration loading, validation, topological sorting
+├── launcher/   # Command execution, process management, dependency handling
+└── logger/     # Structured logging (slog-based)
+
+cmd/
+└── launch-maestro/  # CLI entry point
+```
+
+**Package Responsibilities:**
+- `config` - Pure data structures, YAML parsing, validation, topological sort
+- `launcher` - Process execution, context handling, signal management
+- `logger` - Centralized logging with JSON output
+- `cmd/launch-maestro` - Flag parsing, wiring, graceful shutdown
+
+### 3. Code Style
+- Follow standard Go conventions (Effective Go, Go Code Review Comments)
+- Use `gofmt` and `goimports` for formatting
+- Run `golangci-lint` before committing (see `.golangci.yml`)
+- Prefer explicit error handling over panics
+- Use `context.Context` for cancellation/timeouts
+
+---
+
+## Detailed Instructions (in `.agents/`)
+
+| Topic | File |
+|-------|------|
+| Development Setup, Workflow, Commands, CI Pipeline | [.agents/development-setup.md](.agents/development-setup.md) |
+| Testing Standards, Patterns, Coverage | [.agents/testing-standards.md](.agents/testing-standards.md) |
+| Linting Configuration, Enabled/Disabled Linters | [.agents/linting-config.md](.agents/linting-config.md) |
+| Contribution Guidelines, PR Process | [.agents/contributing.md](.agents/contributing.md) |
+| Quick Reference Cheat Sheet | [.agents/quick-reference.md](.agents/quick-reference.md) |
+
+---
+
+## Project-Specific Guidelines
+
+### Error Messages
+```go
+// ✓ English, descriptive, wrapped
+return fmt.Errorf("failed to load config from %s: %w", path, err)
+
+// ✗ Russian or non-descriptive
+return fmt.Errorf("error loading config")
+```
+
+### Logging
+```go
+// Use structured logging with slog
+log.Info("command started", "name", cmd.Name, "pid", pid)
+log.Error("command failed", "name", cmd.Name, "error", err)
+```
+
+### Configuration
+- YAML config parsed via `gopkg.in/yaml.v3`
+- Duration fields use custom `Duration` type with `time.ParseDuration`
+- Environment variable expansion via `os.ExpandEnv`
+- Defaults: `detach=true`, `shell=false`
+
+### Concurrency
+- Use `sync.WaitGroup` for parallel command execution
+- Channel for error collection (`errCh`)
+- Mutex for shared state (`pids` map)
+- Context propagation for cancellation
+
+---
+
+## File-Specific Instructions
+
+See also:
+- [.agents/development-setup.md](.agents/development-setup.md) - Detailed development setup

@@ -1,0 +1,359 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+func TestLoad_ValidConfig(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test-cmd"
+    cmd: "echo"
+    args: ["hello"]
+    delay: "100ms"
+    timeout: "5s"
+    env:
+      TEST_VAR: "value"
+    cwd: "/tmp"
+    detach: true
+    shell: false
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+
+	cmd := cfg.Commands[0]
+	if cmd.Name != "test-cmd" {
+		t.Errorf("name: got %q, want %q", cmd.Name, "test-cmd")
+	}
+	if cmd.Cmd != "echo" {
+		t.Errorf("cmd: got %q, want %q", cmd.Cmd, "echo")
+	}
+	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
+		t.Errorf("args: got %v, want [hello]", cmd.Args)
+	}
+	if cmd.Delay.Duration != 100*time.Millisecond {
+		t.Errorf("delay: got %v, want 100ms", cmd.Delay.Duration)
+	}
+	if cmd.Timeout.Duration != 5*time.Second {
+		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
+	}
+	if cmd.Env["TEST_VAR"] != "value" {
+		t.Errorf("env: got %v, want map[TEST_VAR:value]", cmd.Env)
+	}
+	if cmd.CWD != "/tmp" {
+		t.Errorf("cwd: got %q, want /tmp", cmd.CWD)
+	}
+	if cmd.Detach == nil || !*cmd.Detach {
+		t.Error("detach: expected true")
+	}
+	if cmd.Shell {
+		t.Error("shell: expected false")
+	}
+}
+
+func TestLoad_MissingConfigFile(t *testing.T) {
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
+func TestLoad_InvalidYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("invalid: yaml: ["), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for invalid YAML")
+	}
+}
+
+func TestLoad_MissingName(t *testing.T) {
+	yamlContent := `
+commands:
+  - cmd: "echo"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for missing name")
+	}
+}
+
+func TestLoad_MissingCmd(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for missing cmd")
+	}
+}
+
+func TestLoad_DuplicateNames(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "echo"
+  - name: "test"
+    cmd: "ls"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for duplicate names")
+	}
+}
+
+func TestLoad_SelfDependency(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "echo"
+    depends_on: ["test"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for self dependency")
+	}
+}
+
+func TestLoad_MissingDependency(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "echo"
+    depends_on: ["missing"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for missing dependency")
+	}
+}
+
+func TestLoad_CycleDependency(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "a"
+    cmd: "echo"
+    depends_on: ["b"]
+  - name: "b"
+    cmd: "echo"
+    depends_on: ["a"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for cycle dependency")
+	}
+}
+
+func TestTopologicalOrder(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "a"
+    cmd: "echo"
+  - name: "b"
+    cmd: "echo"
+    depends_on: ["a"]
+  - name: "c"
+    cmd: "echo"
+    depends_on: ["a", "b"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	ordered, err := cfg.TopologicalOrder()
+	if err != nil {
+		t.Fatalf("TopologicalOrder: %v", err)
+	}
+
+	if len(ordered) != 3 {
+		t.Fatalf("expected 3 commands, got %d", len(ordered))
+	}
+
+	if ordered[0].Name != "a" {
+		t.Errorf("first should be 'a', got %q", ordered[0].Name)
+	}
+	if ordered[1].Name != "b" {
+		t.Errorf("second should be 'b', got %q", ordered[1].Name)
+	}
+	if ordered[2].Name != "c" {
+		t.Errorf("third should be 'c', got %q", ordered[2].Name)
+	}
+}
+
+func TestDuration_UnmarshalYAML(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected time.Duration
+		wantErr  bool
+	}{
+		{"100ms", 100 * time.Millisecond, false},
+		{"1s", 1 * time.Second, false},
+		{"1m30s", 90 * time.Second, false},
+		{"0", 0, false},
+		{"invalid", 0, true},
+	}
+
+	for _, tc := range tests {
+		var d Duration
+		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
+		err := d.UnmarshalYAML(node)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("input %q: expected error, got nil", tc.input)
+			}
+		} else {
+			if err != nil {
+				t.Errorf("input %q: unexpected error: %v", tc.input, err)
+			}
+			if d.Duration != tc.expected {
+				t.Errorf("input %q: got %v, want %v", tc.input, d.Duration, tc.expected)
+			}
+		}
+	}
+}
+
+func TestResolveEnvVars(t *testing.T) {
+	os.Setenv("TEST_HOME", "/home/user")
+	defer os.Unsetenv("TEST_HOME")
+
+	// Use a custom variable that won't be expanded by the test environment
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "$TEST_HOME/bin/app"
+    args: ["--config", "$TEST_HOME/config.yaml"]
+    env:
+      CUSTOM_PATH: "$TEST_HOME/bin:/custom/path"
+    cwd: "$TEST_HOME"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	cmd := cfg.Commands[0]
+	expectedCmd := "/home/user/bin/app"
+	if cmd.Cmd != expectedCmd {
+		t.Errorf("cmd: got %q, want %q", cmd.Cmd, expectedCmd)
+	}
+	if len(cmd.Args) != 2 || cmd.Args[0] != "--config" || cmd.Args[1] != "/home/user/config.yaml" {
+		t.Errorf("args: got %v, want [--config /home/user/config.yaml]", cmd.Args)
+	}
+	if cmd.Env["CUSTOM_PATH"] != "/home/user/bin:/custom/path" {
+		t.Errorf("env CUSTOM_PATH: got %q, want /home/user/bin:/custom/path", cmd.Env["CUSTOM_PATH"])
+	}
+	if cmd.CWD != "/home/user" {
+		t.Errorf("cwd: got %q, want /home/user", cmd.CWD)
+	}
+}
+
+func TestFullCommand(t *testing.T) {
+	cmd := Command{
+		Cmd:   "echo",
+		Args:  []string{"hello", "world"},
+		Shell: false,
+	}
+	full := cmd.FullCommand()
+	expected := []string{"echo", "hello", "world"}
+	if len(full) != len(expected) {
+		t.Fatalf("len: got %d, want %d", len(full), len(expected))
+	}
+	for i := range expected {
+		if full[i] != expected[i] {
+			t.Errorf("[%d]: got %q, want %q", i, full[i], expected[i])
+		}
+	}
+}
+
+func TestFullCommand_Shell(t *testing.T) {
+	cmd := Command{
+		Cmd:   "echo hello && echo world",
+		Args:  nil,
+		Shell: true,
+	}
+	full := cmd.FullCommand()
+	if len(full) != 3 {
+		t.Fatalf("len: got %d, want 3", len(full))
+	}
+	// Shell can be any valid shell path, just check it's not empty and args are correct
+	if full[0] == "" {
+		t.Errorf("shell path is empty")
+	}
+	if full[1] != "-c" {
+		t.Errorf("arg[1]: got %q, want -c", full[1])
+	}
+	if full[2] != "echo hello && echo world" {
+		t.Errorf("arg[2]: got %q, want 'echo hello && echo world'", full[2])
+	}
+}

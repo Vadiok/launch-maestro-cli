@@ -1,0 +1,67 @@
+# Example configuration for launch-maestro
+# All fields except name and cmd are optional
+
+commands:
+  # Simple command with launch delay
+  - name: "simple-delayed"
+    cmd: "sleep"
+    args: ["2"]
+    delay: "500ms"      # Delay before launch (Go duration format)
+    detach: true        # Run in background (default true)
+
+  # Command with environment variables and working directory
+  - name: "with-env-and-cwd"
+    cmd: "bash"
+    args: ["-c", "echo $APP_ENV && pwd"]
+    env:
+      APP_ENV: "production"
+      CUSTOM_VAR: "my-value"
+    cwd: "/tmp"
+    detach: true
+
+  # Command with timeout (if not detach)
+  - name: "with-timeout"
+    cmd: "sleep"
+    args: ["10"]
+    timeout: "1s"       # Kill process after 1 second
+    detach: false       # Wait for completion (default false if timeout is set)
+
+  # Dependencies: this command will start only after simple-delayed completes
+  - name: "depends-on-simple"
+    cmd: "echo"
+    args: ["simple-delayed finished"]
+    depends_on: ["simple-delayed"]
+    detach: true
+
+  # Dependency chain
+  - name: "step-1"
+    cmd: "sleep"
+    args: ["1"]
+    detach: true
+
+  - name: "step-2"
+    cmd: "sleep"
+    args: ["1"]
+    depends_on: ["step-1"]
+    detach: true
+
+  - name: "step-3"
+    cmd: "sleep"
+    args: ["1"]
+    depends_on: ["step-2"]
+    detach: true
+
+  # Using shell for complex commands
+  - name: "shell-pipeline"
+    cmd: "echo hello | tr a-z A-Z"
+    shell: true         # Run via shell (default false)
+    detach: true
+
+  # Environment variable support in config (${VAR} or $VAR)
+  - name: "with-expand"
+    cmd: "$HOME/.local/bin/my-app"
+    args: ["--config", "$HOME/config.yaml"]
+    env:
+      PATH: "$HOME/.local/bin:$PATH"
+    cwd: "$HOME/projects/my-app"
+    detach: true

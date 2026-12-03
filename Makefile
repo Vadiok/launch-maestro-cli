@@ -1,0 +1,49 @@
+.PHONY: build test lint fmt vet tidy clean install run help
+
+BINARY_NAME=launch-maestro
+BUILD_DIR=./bin
+MAIN_PATH=./cmd/launch-maestro
+
+default: help
+
+help:
+	@echo "Available commands:"
+	@echo "  make build    - Build binary"
+	@echo "  make test     - Run tests"
+	@echo "  make lint     - Run golangci-lint"
+	@echo "  make fmt      - Format code (gofmt + goimports)"
+	@echo "  make vet      - Run go vet"
+	@echo "  make tidy     - go mod tidy"
+	@echo "  make clean    - Remove binaries"
+	@echo "  make install  - Install to GOPATH/bin"
+	@echo "  make run ARGS=\"config.yaml\" - Run with config"
+
+build:
+	@mkdir -p $(BUILD_DIR)
+	go build -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN_PATH)
+
+test:
+	go test -v -race -coverprofile=coverage.out ./...
+
+lint:
+	golangci-lint run ./...
+
+fmt:
+	gofmt -w .
+	goimports -w .
+
+vet:
+	go vet ./...
+
+tidy:
+	go mod tidy
+
+clean:
+	rm -rf $(BUILD_DIR)
+	rm -f coverage.out
+
+install: build
+	cp $(BUILD_DIR)/$(BINARY_NAME) $(shell go env GOPATH)/bin/
+
+run: build
+	$(BUILD_DIR)/$(BINARY_NAME) $(ARGS)

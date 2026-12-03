@@ -1,0 +1,111 @@
+# Launch Maestro
+
+Console utility for parallel command execution from YAML configuration. It launches processes in detached mode and exits after starting all commands, taking delays and dependencies into account.
+
+## Features
+
+- **Parallel execution** — commands run simultaneously taking dependencies into account
+- **Dependencies** — set order via `depends_on` (topological sort)
+- **Delays** — `delay` before launching each command
+- **Timeouts** — `timeout` for commands not running detached
+- **Environment variables** — support for `${VAR}` and `$VAR` in config
+- **Working directory** — `cwd` for each command
+- **Shell mode** — `shell: true` for pipelines and complex commands
+- **Detached mode** — `detach: true` (default) launches processes detached from terminal
+
+## Installation
+
+```bash
+go install github.com/vadiok/launch-maestro/cmd/launch-maestro@latest
+```
+
+Or build locally:
+
+```bash
+make build
+./bin/launch-maestro -config config.yaml
+```
+
+## Usage
+
+```bash
+launch-maestro -config config.yaml
+launch-maestro -config /path/to/config.yaml
+launch-maestro -version
+```
+
+## Configuration
+
+Create a YAML file with a list of commands:
+
+```yaml
+commands:
+  - name: "my-app"
+    cmd: "./my-app"
+    args: ["--port", "8080"]
+    delay: "1s"
+    env:
+      ENV: "production"
+    cwd: "/opt/my-app"
+    detach: true
+```
+
+### Command fields
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | string | ✓ | Unique command name |
+| `cmd` | string | ✓ | Executable file or command |
+| `args` | []string | | Command arguments |
+| `delay` | duration | | Delay before launch (e.g. `500ms`, `1s`, `2m`) |
+| `timeout` | duration | | Execution timeout (for `detach: false`) |
+| `depends_on` | []string | | Command names that must launch first |
+| `env` | map[string]string | | Environment variables |
+| `cwd` | string | | Working directory |
+| `detach` | bool | | Run in background (default `true`) |
+| `shell` | bool | | Run via shell (default `false`) |
+
+### Example with dependencies
+
+```yaml
+commands:
+  - name: "database"
+    cmd: "docker"
+    args: ["run", "-d", "postgres"]
+    detach: true
+
+  - name: "migrations"
+    cmd: "goose"
+    args: ["up"]
+    depends_on: ["database"]
+    detach: false
+
+  - name: "api-server"
+    cmd: "./api-server"
+    depends_on: ["migrations"]
+    detach: true
+
+  - name: "worker"
+    cmd: "./worker"
+    depends_on: ["database"]
+    detach: true
+```
+
+In this example:
+
+1. `database` starts first
+2. Then `migrations` (waits for completion, since `detach: false`)
+3. `api-server` and `worker` start in parallel
+
+## Development
+
+```bash
+make test        # Run tests
+make lint        # Run linters
+make fmt         # Format code
+make build       # Build
+```
+
+## License
+
+MIT
