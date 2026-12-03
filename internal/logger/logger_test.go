@@ -74,7 +74,7 @@ func TestNew_WithFields_AddsFields(t *testing.T) {
 func TestNew_WithLevel_DoesNotBreakEncoding(t *testing.T) {
 	var buf bytes.Buffer
 	log := New(WithWriter(&buf), WithLevel(slog.LevelWarn))
-	log.Info("event")
+	log.Warn("event")
 
 	var entry map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {

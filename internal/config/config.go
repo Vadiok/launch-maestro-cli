@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -81,12 +82,11 @@ func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := strconv.ParseFloat(s, 64)
+	seconds, err := parseSeconds(s, "delay")
 	if err != nil {
-		return fmt.Errorf("invalid delay format %q: expected a number of seconds, got %w", s, err)
+		return err
 	}
-	// Convert seconds to milliseconds for internal storage
-	d.Duration = time.Duration(int64(seconds*1000)) * time.Millisecond
+	d.Duration = time.Duration(seconds * float64(time.Second))
 	return nil
 }
 
@@ -100,13 +100,31 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
+	seconds, err := parseSeconds(s, "timeout")
+	if err != nil {
+		return err
+	}
+	d.Duration = time.Duration(seconds * float64(time.Second))
+	return nil
+}
+
+// parseSeconds parses a string into a number of seconds (float64),
+// rejecting NaN, Inf and negative values.
+func parseSeconds(s, field string) (float64, error) {
 	seconds, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return fmt.Errorf("invalid timeout format %q: expected a number of seconds, got %w", s, err)
+		return 0, fmt.Errorf("invalid %s format %q: expected a number of seconds, got %w", field, s, err)
 	}
-	// Convert seconds to milliseconds for internal storage
-	d.Duration = time.Duration(int64(seconds*1000)) * time.Millisecond
-	return nil
+	if math.IsNaN(seconds) {
+		return 0, fmt.Errorf("invalid %s %q: must be a number, got NaN", field, s)
+	}
+	if math.IsInf(seconds, 0) {
+		return 0, fmt.Errorf("invalid %s %q: must be a finite number, got Infinity", field, s)
+	}
+	if seconds < 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be non-negative", field, s)
+	}
+	return seconds, nil
 }
 
 // MarshalYAML serializes the delay as a number of seconds so it can be written
@@ -155,6 +173,32 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// LoadRaw loads the configuration without expanding environment variables
+// and without applying defaults. It is meant for editing operations
+// (add/remove) so the original config file is not modified.
+func LoadRaw(path string) (*Config, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get absolute path: %w", err)
+	}
+
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file %s: %w", absPath, err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+
+	return &cfg, nil
+}
+
 // Save writes the configuration to a YAML file at the given path.
 func (c *Config) Save(path string) error {
 	absPath, err := filepath.Abs(path)
@@ -199,8 +243,21 @@ func (c *Config) AddCommand(cmd Command) error {
 }
 
 // RemoveCommand removes a command by name. It returns an error if no command
-// with the given name exists.
+// with the given name exists, or if other commands depend on it.
 func (c *Config) RemoveCommand(name string) error {
+	// Check whether other commands depend on the one being removed.
+	var dependents []string
+	for _, cmd := range c.Commands {
+		for _, dep := range cmd.DependsOn {
+			if dep == name {
+				dependents = append(dependents, cmd.Name)
+			}
+		}
+	}
+	if len(dependents) > 0 {
+		return fmt.Errorf("command %q cannot be removed: other commands depend on it: %v", name, dependents)
+	}
+
 	for i, cmd := range c.Commands {
 		if cmd.Name == name {
 			c.Commands = append(c.Commands[:i], c.Commands[i+1:]...)
@@ -314,9 +371,6 @@ func (c *Config) setDefaults() {
 			b := true
 			cmd.Detach = &b
 		}
-		if cmd.Shell == false {
-			cmd.Shell = false
-		}
 		if cmd.Env == nil {
 			cmd.Env = make(map[string]string)
 		}
@@ -350,10 +404,10 @@ func (c *Config) TopologicalOrder() ([]*Command, error) {
 		}
 	}
 
-	queue := make([]string, 0)
-	for name, deg := range inDegree {
-		if deg == 0 {
-			queue = append(queue, name)
+	queue := make([]string, 0, len(c.Commands))
+	for _, cmd := range c.Commands {
+		if inDegree[cmd.Name] == 0 {
+			queue = append(queue, cmd.Name)
 		}
 	}
 

@@ -745,3 +745,84 @@ commands:
 		t.Errorf("depends_on: got %v, want [step-1]", cmd.DependsOn)
 	}
 }
+
+func TestDelaySeconds_InvalidValues(t *testing.T) {
+	tests := []struct {
+		input string
+	}{
+		{"NaN"},
+		{"Inf"},
+		{"-1"},
+		{"-0.5"},
+	}
+
+	for _, tc := range tests {
+		var d DelaySeconds
+		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
+		err := d.UnmarshalYAML(node)
+		if err == nil {
+			t.Errorf("input %q: expected error, got nil", tc.input)
+		}
+	}
+}
+
+func TestTimeoutSeconds_InvalidValues(t *testing.T) {
+	tests := []struct {
+		input string
+	}{
+		{"NaN"},
+		{"Inf"},
+		{"-1"},
+		{"-0.5"},
+	}
+
+	for _, tc := range tests {
+		var d TimeoutSeconds
+		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
+		err := d.UnmarshalYAML(node)
+		if err == nil {
+			t.Errorf("input %q: expected error, got nil", tc.input)
+		}
+	}
+}
+
+func TestLoadRaw(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test-cmd"
+    cmd: "$HOME/bin/app"
+    detach: true
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// LoadRaw must not expand $HOME
+	cfg, err := LoadRaw(configPath)
+	if err != nil {
+		t.Fatalf("LoadRaw: %v", err)
+	}
+
+	if cmd := cfg.Commands[0]; cmd.Cmd != "$HOME/bin/app" {
+		t.Errorf("cmd: got %q, want %q (env vars should not be expanded)", cmd.Cmd, "$HOME/bin/app")
+	}
+}
+
+func TestConfig_RemoveCommand_WithDependents(t *testing.T) {
+	cfg := &Config{
+		Commands: []Command{
+			{Name: "a", Cmd: "echo"},
+			{Name: "b", Cmd: "echo", DependsOn: []string{"a"}},
+		},
+	}
+
+	err := cfg.RemoveCommand("a")
+	if err == nil {
+		t.Error("expected error when removing command with dependents")
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected 2 commands, got %d", len(cfg.Commands))
+	}
+}

@@ -32,11 +32,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y upx
 
       - name: Build binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
         run: |
           VERSION=${{ github.ref_name }}
           COMMIT=${{ github.sha }}
           DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          go build -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.date=$DATE" -o "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro-cli
+          go build -trimpath -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.date=$DATE" -o "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro-cli
           if [ "${{ matrix.goos }}" = "windows" ]; then
             mv "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}.exe"
           fi

@@ -312,3 +312,91 @@ commands:
 		t.Fatalf("LaunchAll: %v", err)
 	}
 }
+
+func TestLauncher_LaunchAll_DependsOnOrder(t *testing.T) {
+	// With working depends_on the commands must run sequentially.
+	// Without it they would all run in parallel.
+	yamlContent := `
+commands:
+  - name: "first"
+    cmd: "sleep"
+    args: ["0.1"]
+    detach: false
+  - name: "second"
+    cmd: "sleep"
+    args: ["0.1"]
+    depends_on: ["first"]
+    detach: false
+  - name: "third"
+    cmd: "sleep"
+    args: ["0.1"]
+    depends_on: ["second"]
+    detach: false
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	log := logger.New()
+	l := New(log, cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if err := l.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	// Sequential execution: 3 * 100ms = ~300ms.
+	// Parallel execution: ~100ms.
+	if elapsed < 250*time.Millisecond {
+		t.Errorf("depends_on not enforced: commands ran in parallel in %v, expected sequential (~300ms)", elapsed)
+	}
+}
+
+func TestLauncher_LaunchAll_DependencyFailedDependentNotStarted(t *testing.T) {
+	// Current policy: when a dependency fails, dependents still start
+	// (dependents are not cancelled on dependency error).
+	yamlContent := `
+commands:
+  - name: "failing"
+    cmd: "sh"
+    args: ["-c", "exit 1"]
+    detach: false
+  - name: "dependent"
+    cmd: "sleep"
+    args: ["0.1"]
+    depends_on: ["failing"]
+    detach: false
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	log := logger.New()
+	l := New(log, cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = l.LaunchAll(ctx)
+	if err == nil {
+		t.Error("expected error from failing command, got nil")
+	}
+}

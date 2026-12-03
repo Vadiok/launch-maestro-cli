@@ -142,7 +142,7 @@ func addCmd(args []string) error {
 		return err
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadRaw(*configPath)
 	if err != nil {
 		return err
 	}
@@ -202,7 +202,14 @@ func parseStringList(s string) []string {
 		return nil
 	}
 	if strings.Contains(s, ",") {
-		return strings.Split(s, ",")
+		parts := strings.Split(s, ",")
+		result := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				result = append(result, trimmed)
+			}
+		}
+		return result
 	}
 	return []string{s}
 }
@@ -237,7 +244,7 @@ func removeCmd(args []string) error {
 		return errors.New("-name flag is required")
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadRaw(*configPath)
 	if err != nil {
 		return err
 	}

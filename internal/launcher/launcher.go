@@ -2,10 +2,12 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -39,10 +41,29 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(ordered))
 
+	// finished[name] is closed when the command finishes launching (successfully or not).
+	// This lets dependent commands wait for their dependencies to complete.
+	finished := make(map[string]chan struct{}, len(ordered))
+	for _, c := range ordered {
+		finished[c.Name] = make(chan struct{})
+	}
+
 	for _, cmd := range ordered {
 		wg.Add(1)
 		go func(c *config.Command) {
 			defer wg.Done()
+			defer close(finished[c.Name])
+
+			// Wait for all dependencies to finish before launching.
+			for _, dep := range c.DependsOn {
+				select {
+				case <-finished[dep]:
+					// dependency finished, continue
+				case <-ctx.Done():
+					return
+				}
+			}
+
 			if err := l.launchCommand(ctx, c); err != nil {
 				errCh <- fmt.Errorf("command %q: %w", c.Name, err)
 			}
@@ -52,10 +73,15 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	wg.Wait()
 	close(errCh)
 
+	var errs []error
 	for err := range errCh {
 		if err != nil {
-			return err
+			errs = append(errs, err)
 		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("%w", errors.Join(errs...))
 	}
 
 	return nil
@@ -76,16 +102,21 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	fullCmd := cmd.FullCommand()
 	l.log.Info("launching", "name", cmd.Name, "full_cmd", fullCmd, "cwd", cmd.CWD, "detach", cmd.Detach)
 
-	c := exec.CommandContext(ctx, fullCmd[0], fullCmd[1:]...)
-	c.Dir = cmd.CWD
-	c.Env = l.buildEnv(cmd.Env)
-
+	var c *exec.Cmd
 	if cmd.Detach != nil && *cmd.Detach {
+		// For detached processes we intentionally avoid exec.CommandContext:
+		// its watchdog goroutine would stay alive until ctx is cancelled
+		// and would try to kill a process that must stay independent.
+		c = exec.Command(fullCmd[0], fullCmd[1:]...)
 		c.SysProcAttr = &syscall.SysProcAttr{
 			Setpgid: true,
 			Pgid:    0,
 		}
+	} else {
+		c = exec.CommandContext(ctx, fullCmd[0], fullCmd[1:]...)
 	}
+	c.Dir = cmd.CWD
+	c.Env = l.buildEnv(cmd.Env)
 
 	if err := c.Start(); err != nil {
 		return fmt.Errorf("failed to start: %w", err)
@@ -119,9 +150,6 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	select {
 	case <-ctx.Done():
 		l.log.Warn("context cancelled, terminating process", "name", cmd.Name, "pid", pid)
-		if cmd.Detach != nil && *cmd.Detach {
-			return ctx.Err()
-		}
 		_ = c.Process.Kill()
 		return ctx.Err()
 	case <-timeoutCh:
@@ -140,10 +168,17 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 
 func (l *Launcher) buildEnv(customEnv map[string]string) []string {
 	env := os.Environ()
-	for k, v := range customEnv {
-		env = append(env, k+"="+v)
+	result := make([]string, 0, len(env)+len(customEnv))
+	for _, e := range env {
+		key := strings.SplitN(e, "=", 2)[0]
+		if _, exists := customEnv[key]; !exists {
+			result = append(result, e)
+		}
 	}
-	return env
+	for k, v := range customEnv {
+		result = append(result, k+"="+v)
+	}
+	return result
 }
 
 func (l *Launcher) GetPIDs() map[string]int {
