@@ -6,7 +6,7 @@ commands:
   - name: "simple-delayed"
     cmd: "sleep"
     args: ["2"]
-    delay: "500ms"      # Delay before launch (Go duration format)
+    delay: 0.5          # Delay before launch in seconds (fractions allowed, e.g. 0.25)
     detach: true        # Run in background (default true)
 
   # Command with environment variables and working directory

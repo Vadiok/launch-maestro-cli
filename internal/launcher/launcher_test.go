@@ -67,7 +67,7 @@ commands:
   - name: "second"
     cmd: "sleep"
     args: ["1"]
-    delay: "500ms"
+    delay: 0.5
     detach: true
 `
 	tmpDir := t.TempDir()

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ type Command struct {
 	Args      []string          `yaml:"args,omitempty"`
 	Env       map[string]string `yaml:"env,omitempty"`
 	CWD       string            `yaml:"cwd,omitempty"`
-	Delay     Duration          `yaml:"delay,omitempty"`
+	Delay     DelaySeconds      `yaml:"delay,omitempty"`
 	Timeout   Duration          `yaml:"timeout,omitempty"`
 	DependsOn []string          `yaml:"depends_on,omitempty"`
 	Detach    *bool             `yaml:"detach,omitempty"`
@@ -41,6 +42,33 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 		return fmt.Errorf("invalid duration format %q: %w", s, err)
 	}
 	d.Duration = dur
+	return nil
+}
+
+// DelaySeconds represents a command launch delay in seconds, stored internally
+// as milliseconds (time.Duration). It accepts either a number (int or float) or
+// a string with seconds, allowing fractional values up to milliseconds
+// (e.g. 1.5 or "0.25").
+type DelaySeconds struct {
+	time.Duration
+}
+
+func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.ScalarNode {
+		return fmt.Errorf("invalid delay type: expected a number or a string with seconds")
+	}
+
+	var s string
+	if err := value.Decode(&s); err != nil {
+		return err
+	}
+
+	seconds, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("invalid delay format %q: expected a number of seconds, got %w", s, err)
+	}
+	// Convert seconds to milliseconds for internal storage
+	d.Duration = time.Duration(int64(seconds*1000)) * time.Millisecond
 	return nil
 }
 

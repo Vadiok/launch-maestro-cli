@@ -43,7 +43,7 @@ commands:
   - name: "my-app"
     cmd: "./my-app"
     args: ["--port", "8080"]
-    delay: "1s"
+    delay: 1
     env:
       ENV: "production"
     cwd: "/opt/my-app"
@@ -57,7 +57,7 @@ commands:
 | `name` | string | ✓ | Unique command name |
 | `cmd` | string | ✓ | Executable file or command |
 | `args` | []string | | Command arguments |
-| `delay` | duration | | Delay before launch (e.g. `500ms`, `1s`, `2m`) |
+| `delay` | number (seconds) | | Delay before launch in seconds (fractions allowed, e.g. `0.5`, `1.25`) |
 | `timeout` | duration | | Execution timeout (for `detach: false`) |
 | `depends_on` | []string | | Command names that must launch first |
 | `env` | map[string]string | | Environment variables |

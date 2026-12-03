@@ -15,7 +15,7 @@ commands:
   - name: "test-cmd"
     cmd: "echo"
     args: ["hello"]
-    delay: "100ms"
+    delay: 0.5
     timeout: "5s"
     env:
       TEST_VAR: "value"
@@ -48,8 +48,8 @@ commands:
 	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
 		t.Errorf("args: got %v, want [hello]", cmd.Args)
 	}
-	if cmd.Delay.Duration != 100*time.Millisecond {
-		t.Errorf("delay: got %v, want 100ms", cmd.Delay.Duration)
+	if cmd.Delay.Duration != 500*time.Millisecond {
+		t.Errorf("delay: got %v, want 500ms", cmd.Delay.Duration)
 	}
 	if cmd.Timeout.Duration != 5*time.Second {
 		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
@@ -274,6 +274,59 @@ func TestDuration_UnmarshalYAML(t *testing.T) {
 				t.Errorf("input %q: got %v, want %v", tc.input, d.Duration, tc.expected)
 			}
 		}
+	}
+}
+
+func TestDelaySeconds_UnmarshalYAML(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected time.Duration
+		wantErr  bool
+	}{
+		{"1.5", 1500 * time.Millisecond, false},
+		{"0.25", 250 * time.Millisecond, false},
+		{"0", 0, false},
+		{"100", 100000 * time.Millisecond, false},
+		{"invalid", 0, true},
+	}
+
+	for _, tc := range tests {
+		var d DelaySeconds
+		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
+		err := d.UnmarshalYAML(node)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("input %q: expected error, got nil", tc.input)
+			}
+		} else {
+			if err != nil {
+				t.Errorf("input %q: unexpected error: %v", tc.input, err)
+			}
+			if d.Duration != tc.expected {
+				t.Errorf("input %q: got %v, want %v", tc.input, d.Duration, tc.expected)
+			}
+		}
+	}
+}
+
+func TestDelaySeconds_UnmarshalYAML_NumericTags(t *testing.T) {
+	// YAML represents unquoted numbers as scalar nodes with !!int / !!float tags
+	intNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "5"}
+	var dInt DelaySeconds
+	if err := dInt.UnmarshalYAML(intNode); err != nil {
+		t.Errorf("int node: unexpected error: %v", err)
+	}
+	if dInt.Duration != 5000*time.Millisecond {
+		t.Errorf("int node: got %v, want 5000ms", dInt.Duration)
+	}
+
+	floatNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: "2.5"}
+	var dFloat DelaySeconds
+	if err := dFloat.UnmarshalYAML(floatNode); err != nil {
+		t.Errorf("float node: unexpected error: %v", err)
+	}
+	if dFloat.Duration != 2500*time.Millisecond {
+		t.Errorf("float node: got %v, want 2500ms", dFloat.Duration)
 	}
 }
 
