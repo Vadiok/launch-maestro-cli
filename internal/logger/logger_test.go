@@ -15,7 +15,9 @@ func TestNew_ReturnsNonNilLogger(t *testing.T) {
 }
 
 func TestNew_Singleton(t *testing.T) {
-	if New() != New() {
+	first := New()
+	second := New()
+	if first != second {
 		t.Error("New() should return the same logger instance on every call")
 	}
 }
@@ -85,7 +87,7 @@ func TestNew_WithLevel_DoesNotBreakEncoding(t *testing.T) {
 	}
 }
 
-func TestPackageLevelFunctions_DoNotPanic(t *testing.T) {
+func TestPackageLevelFunctions_DoNotPanic(_ *testing.T) {
 	New() // initialize the package-level defaultLogger
 
 	Debug("debug message", "key", "value")

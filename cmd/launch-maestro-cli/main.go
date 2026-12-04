@@ -1,3 +1,6 @@
+// Package main is the entry point of the launch-maestro-cli command line tool.
+// It parses flags and subcommands (init, add, remove) and runs the commands
+// from a YAML configuration file through the launcher.
 package main
 
 import (
@@ -21,6 +24,14 @@ var (
 	version = "dev"
 	commit  = "none"
 	date    = "unknown"
+
+	errConfigPathRequired = errors.New("-config flag with path to YAML file is required")
+	errConfigFlagRequired = errors.New("-config flag is required")
+	errNameFlagRequired   = errors.New("-name flag is required")
+	errCmdFlagRequired    = errors.New("-cmd flag is required")
+	errConfigFileExists   = errors.New("config file already exists, use --force to overwrite")
+	errInvalidEnvVar      = errors.New("invalid environment variable, expected KEY=VAL")
+	errUnknownCommand     = errors.New("unknown command; available commands: init, add, remove")
 )
 
 func main() {
@@ -29,45 +40,48 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("launch-maestro-cli %s (commit: %s, built: %s)\n", version, commit, date)
+		_, _ = fmt.Fprint(os.Stdout, "launch-maestro-cli ", version, " (commit: ", commit, ", built: ", date, ")\n")
 		os.Exit(0)
 	}
 
-	args := flag.Args()
+	if err := runCommand(flag.Args(), *configPath); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+func runCommand(args []string, configPath string) error {
 	if len(args) == 0 {
-		if err := run(*configPath); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			os.Exit(1)
-		}
-		return
+		return run(configPath)
 	}
 
 	switch args[0] {
 	case "init":
 		if err := initCmd(args[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			os.Exit(1)
+			return err
 		}
+
+		return nil
 	case "add":
 		if err := addCmd(args[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			os.Exit(1)
+			return err
 		}
+
+		return nil
 	case "remove":
 		if err := removeCmd(args[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			os.Exit(1)
+			return err
 		}
+
+		return nil
 	default:
-		fmt.Fprintf(os.Stderr, "Error: unknown command %q\n", args[0])
-		fmt.Fprintln(os.Stderr, "Available commands: init, add, remove")
-		os.Exit(1)
+		return errUnknownCommand
 	}
 }
 
 func run(configPath string) error {
 	if configPath == "" {
-		return errors.New("-config flag with path to YAML file is required")
+		return errConfigPathRequired
 	}
 
 	log := logger.New()
@@ -86,6 +100,7 @@ func run(configPath string) error {
 	}
 
 	log.Info("all commands started, shutting down")
+
 	return nil
 }
 
@@ -98,7 +113,7 @@ func initCmd(args []string) error {
 	}
 
 	if _, err := os.Stat(*configPath); err == nil && !*force {
-		return fmt.Errorf("config file %s already exists, use --force to overwrite", *configPath)
+		return errConfigFileExists
 	}
 
 	cfg := &config.Config{Commands: []config.Command{}}
@@ -106,7 +121,8 @@ func initCmd(args []string) error {
 		return err
 	}
 
-	fmt.Printf("created config file %s\n", *configPath)
+	_, _ = fmt.Fprint(os.Stdout, "created config file ", *configPath, "\n")
+
 	return nil
 }
 
@@ -128,13 +144,13 @@ func addCmd(args []string) error {
 	}
 
 	if *configPath == "" {
-		return errors.New("-config flag is required")
+		return errConfigFlagRequired
 	}
 	if *name == "" {
-		return errors.New("-name flag is required")
+		return errNameFlagRequired
 	}
 	if *cmdStr == "" {
-		return errors.New("-cmd flag is required")
+		return errCmdFlagRequired
 	}
 
 	cmd, err := buildCommand(*name, *cmdStr, *argsStr, *delayStr, *timeoutStr, *detach, *shell, *envStr, *cwd, *dependsOnStr)
@@ -155,7 +171,8 @@ func addCmd(args []string) error {
 		return err
 	}
 
-	fmt.Printf("command %q added to %s\n", *name, *configPath)
+	_, _ = fmt.Fprint(os.Stdout, "command ", strconv.Quote(*name), " added to ", *configPath, "\n")
+
 	return nil
 }
 
@@ -197,21 +214,23 @@ func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, sh
 	}, nil
 }
 
-func parseStringList(s string) []string {
-	if s == "" {
+func parseStringList(input string) []string {
+	if input == "" {
 		return nil
 	}
-	if strings.Contains(s, ",") {
-		parts := strings.Split(s, ",")
+	if strings.Contains(input, ",") {
+		parts := strings.Split(input, ",")
 		result := make([]string, 0, len(parts))
 		for _, p := range parts {
 			if trimmed := strings.TrimSpace(p); trimmed != "" {
 				result = append(result, trimmed)
 			}
 		}
+
 		return result
 	}
-	return []string{s}
+
+	return []string{input}
 }
 
 func parseEnv(s string) (map[string]string, error) {
@@ -222,10 +241,11 @@ func parseEnv(s string) (map[string]string, error) {
 	for _, pair := range strings.Split(s, ",") {
 		kv := strings.SplitN(pair, "=", 2)
 		if len(kv) != 2 || kv[0] == "" {
-			return nil, fmt.Errorf("invalid environment variable %q, expected KEY=VAL", pair)
+			return nil, errInvalidEnvVar
 		}
 		env[kv[0]] = kv[1]
 	}
+
 	return env, nil
 }
 
@@ -238,10 +258,10 @@ func removeCmd(args []string) error {
 	}
 
 	if *configPath == "" {
-		return errors.New("-config flag is required")
+		return errConfigFlagRequired
 	}
 	if *name == "" {
-		return errors.New("-name flag is required")
+		return errNameFlagRequired
 	}
 
 	cfg, err := config.LoadRaw(*configPath)
@@ -257,6 +277,7 @@ func removeCmd(args []string) error {
 		return err
 	}
 
-	fmt.Printf("command %q removed from %s\n", *name, *configPath)
+	_, _ = fmt.Fprint(os.Stdout, "command ", strconv.Quote(*name), " removed from ", *configPath, "\n")
+
 	return nil
 }

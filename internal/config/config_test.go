@@ -9,6 +9,57 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func checkCommandFields(t *testing.T, cmd Command) {
+	t.Helper()
+	if cmd.Name != "test-cmd" {
+		t.Errorf("name: got %q, want %q", cmd.Name, "test-cmd")
+	}
+	if cmd.Cmd != "echo" {
+		t.Errorf("cmd: got %q, want %q", cmd.Cmd, "echo")
+	}
+	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
+		t.Errorf("args: got %v, want [hello]", cmd.Args)
+	}
+}
+
+func checkCommandTiming(t *testing.T, cmd Command) {
+	t.Helper()
+	if cmd.Delay.Duration != 500*time.Millisecond {
+		t.Errorf("delay: got %v, want 500ms", cmd.Delay.Duration)
+	}
+	if cmd.Timeout.Duration != 5*time.Second {
+		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
+	}
+}
+
+func checkCommandEnvironment(t *testing.T, cmd Command) {
+	t.Helper()
+	if cmd.Env["TEST_VAR"] != "value" {
+		t.Errorf("env: got %v, want map[TEST_VAR:value]", cmd.Env)
+	}
+	if cmd.CWD != "/tmp" {
+		t.Errorf("cwd: got %q, want /tmp", cmd.CWD)
+	}
+}
+
+func checkCommandFlags(t *testing.T, cmd Command) {
+	t.Helper()
+	if cmd.Detach == nil || !*cmd.Detach {
+		t.Error("detach: expected true")
+	}
+	if cmd.Shell {
+		t.Error("shell: expected false")
+	}
+}
+
+func checkCommand(t *testing.T, cmd Command) {
+	t.Helper()
+	checkCommandFields(t, cmd)
+	checkCommandTiming(t, cmd)
+	checkCommandEnvironment(t, cmd)
+	checkCommandFlags(t, cmd)
+}
+
 func TestLoad_ValidConfig(t *testing.T) {
 	yamlContent := `
 commands:
@@ -38,34 +89,7 @@ commands:
 		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
 	}
 
-	cmd := cfg.Commands[0]
-	if cmd.Name != "test-cmd" {
-		t.Errorf("name: got %q, want %q", cmd.Name, "test-cmd")
-	}
-	if cmd.Cmd != "echo" {
-		t.Errorf("cmd: got %q, want %q", cmd.Cmd, "echo")
-	}
-	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
-		t.Errorf("args: got %v, want [hello]", cmd.Args)
-	}
-	if cmd.Delay.Duration != 500*time.Millisecond {
-		t.Errorf("delay: got %v, want 500ms", cmd.Delay.Duration)
-	}
-	if cmd.Timeout.Duration != 5*time.Second {
-		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
-	}
-	if cmd.Env["TEST_VAR"] != "value" {
-		t.Errorf("env: got %v, want map[TEST_VAR:value]", cmd.Env)
-	}
-	if cmd.CWD != "/tmp" {
-		t.Errorf("cwd: got %q, want /tmp", cmd.CWD)
-	}
-	if cmd.Detach == nil || !*cmd.Detach {
-		t.Error("detach: expected true")
-	}
-	if cmd.Shell {
-		t.Error("shell: expected false")
-	}
+	checkCommand(t, cfg.Commands[0])
 }
 
 func TestLoad_MissingConfigFile(t *testing.T) {
@@ -245,114 +269,83 @@ commands:
 	}
 }
 
-func TestTimeoutSeconds_UnmarshalYAML(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected time.Duration
-		wantErr  bool
-	}{
-		{"1.5", 1500 * time.Millisecond, false},
-		{"0.25", 250 * time.Millisecond, false},
-		{"0", 0, false},
-		{"100", 100000 * time.Millisecond, false},
-		{"invalid", 0, true},
-	}
+// secondsCase describes one UnmarshalYAML test case shared by DelaySeconds
+// and TimeoutSeconds, which parse seconds identically.
+type secondsCase struct {
+	input    string
+	expected time.Duration
+	wantErr  bool
+}
 
-	for _, tc := range tests {
-		var d TimeoutSeconds
-		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
-		err := d.UnmarshalYAML(node)
-		if tc.wantErr {
+var secondsCases = []secondsCase{
+	{"1.5", 1500 * time.Millisecond, false},
+	{"0.25", 250 * time.Millisecond, false},
+	{"0", 0, false},
+	{"100", 100000 * time.Millisecond, false},
+	{"invalid", 0, true},
+}
+
+// checkSecondsUnmarshal verifies that a seconds type parses the given cases.
+func checkSecondsUnmarshal[T interface{ UnmarshalYAML(node *yaml.Node) error }](t *testing.T, newTarget func() T, cases []secondsCase, readDuration func(T) time.Duration) {
+	t.Helper()
+	for _, testCase := range cases {
+		target := newTarget()
+		node := &yaml.Node{Kind: yaml.ScalarNode, Value: testCase.input}
+		if err := target.UnmarshalYAML(node); (testCase.wantErr) == (err == nil) {
 			if err == nil {
-				t.Errorf("input %q: expected error, got nil", tc.input)
+				t.Errorf("input %q: expected error, got nil", testCase.input)
+			} else {
+				t.Errorf("input %q: unexpected error: %v", testCase.input, err)
 			}
-		} else {
-			if err != nil {
-				t.Errorf("input %q: unexpected error: %v", tc.input, err)
-			}
-			if d.Duration != tc.expected {
-				t.Errorf("input %q: got %v, want %v", tc.input, d.Duration, tc.expected)
-			}
+		} else if got := readDuration(target); got != testCase.expected {
+			t.Errorf("input %q: got %v, want %v", testCase.input, got, testCase.expected)
 		}
 	}
 }
 
-func TestTimeoutSeconds_UnmarshalYAML_NumericTags(t *testing.T) {
+// checkSecondsNumericTags verifies that a seconds type parses numeric !!int
+// and !!float YAML tags correctly.
+func checkSecondsNumericTags[T interface{ UnmarshalYAML(node *yaml.Node) error }](t *testing.T, newTarget func() T, intVal, floatVal time.Duration, readDuration func(T) time.Duration) {
+	t.Helper()
+
 	intNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "5"}
-	var dInt TimeoutSeconds
+	dInt := newTarget()
 	if err := dInt.UnmarshalYAML(intNode); err != nil {
 		t.Errorf("int node: unexpected error: %v", err)
 	}
-	if dInt.Duration != 5000*time.Millisecond {
-		t.Errorf("int node: got %v, want 5000ms", dInt.Duration)
+	if got := readDuration(dInt); got != intVal {
+		t.Errorf("int node: got %v, want %v", got, intVal)
 	}
 
 	floatNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: "2.5"}
-	var dFloat TimeoutSeconds
+	dFloat := newTarget()
 	if err := dFloat.UnmarshalYAML(floatNode); err != nil {
 		t.Errorf("float node: unexpected error: %v", err)
 	}
-	if dFloat.Duration != 2500*time.Millisecond {
-		t.Errorf("float node: got %v, want 2500ms", dFloat.Duration)
+	if got := readDuration(dFloat); got != floatVal {
+		t.Errorf("float node: got %v, want %v", got, floatVal)
 	}
 }
 
-func TestDelaySeconds_UnmarshalYAML(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected time.Duration
-		wantErr  bool
-	}{
-		{"1.5", 1500 * time.Millisecond, false},
-		{"0.25", 250 * time.Millisecond, false},
-		{"0", 0, false},
-		{"100", 100000 * time.Millisecond, false},
-		{"invalid", 0, true},
-	}
+func TestTimeoutSeconds_UnmarshalYAML(t *testing.T) {
+	checkSecondsUnmarshal(t, func() *TimeoutSeconds { return &TimeoutSeconds{} }, secondsCases, func(timeout *TimeoutSeconds) time.Duration { return timeout.Duration })
+}
 
-	for _, tc := range tests {
-		var d DelaySeconds
-		node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
-		err := d.UnmarshalYAML(node)
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("input %q: expected error, got nil", tc.input)
-			}
-		} else {
-			if err != nil {
-				t.Errorf("input %q: unexpected error: %v", tc.input, err)
-			}
-			if d.Duration != tc.expected {
-				t.Errorf("input %q: got %v, want %v", tc.input, d.Duration, tc.expected)
-			}
-		}
-	}
+func TestTimeoutSeconds_UnmarshalYAML_NumericTags(t *testing.T) {
+	checkSecondsNumericTags(t, func() *TimeoutSeconds { return &TimeoutSeconds{} }, 5000*time.Millisecond, 2500*time.Millisecond, func(ts *TimeoutSeconds) time.Duration { return ts.Duration })
+}
+
+func TestDelaySeconds_UnmarshalYAML(t *testing.T) {
+	checkSecondsUnmarshal(t, func() *DelaySeconds { return &DelaySeconds{} }, secondsCases, func(delay *DelaySeconds) time.Duration { return delay.Duration })
 }
 
 func TestDelaySeconds_UnmarshalYAML_NumericTags(t *testing.T) {
 	// YAML represents unquoted numbers as scalar nodes with !!int / !!float tags
-	intNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "5"}
-	var dInt DelaySeconds
-	if err := dInt.UnmarshalYAML(intNode); err != nil {
-		t.Errorf("int node: unexpected error: %v", err)
-	}
-	if dInt.Duration != 5000*time.Millisecond {
-		t.Errorf("int node: got %v, want 5000ms", dInt.Duration)
-	}
-
-	floatNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: "2.5"}
-	var dFloat DelaySeconds
-	if err := dFloat.UnmarshalYAML(floatNode); err != nil {
-		t.Errorf("float node: unexpected error: %v", err)
-	}
-	if dFloat.Duration != 2500*time.Millisecond {
-		t.Errorf("float node: got %v, want 2500ms", dFloat.Duration)
-	}
+	checkSecondsNumericTags(t, func() *DelaySeconds { return &DelaySeconds{} }, 5000*time.Millisecond, 2500*time.Millisecond, func(d *DelaySeconds) time.Duration { return d.Duration })
 }
 
 func TestResolveEnvVars(t *testing.T) {
-	os.Setenv("TEST_HOME", "/home/user")
-	defer os.Unsetenv("TEST_HOME")
+	t.Setenv("TEST_HOME", "/home/user")
 
 	// Use a custom variable that won't be expanded by the test environment
 	yamlContent := `
@@ -486,7 +479,7 @@ commands:
 	}
 
 	outPath := filepath.Join(tmpDir, "out.yaml")
-	if err := cfg.Save(outPath); err != nil {
+	if err = cfg.Save(outPath); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 
@@ -499,34 +492,7 @@ commands:
 		t.Fatalf("expected 1 command, got %d", len(cfg2.Commands))
 	}
 
-	cmd := cfg2.Commands[0]
-	if cmd.Name != "test-cmd" {
-		t.Errorf("name: got %q, want %q", cmd.Name, "test-cmd")
-	}
-	if cmd.Cmd != "echo" {
-		t.Errorf("cmd: got %q, want %q", cmd.Cmd, "echo")
-	}
-	if len(cmd.Args) != 1 || cmd.Args[0] != "hello" {
-		t.Errorf("args: got %v, want [hello]", cmd.Args)
-	}
-	if cmd.Delay.Duration != 500*time.Millisecond {
-		t.Errorf("delay: got %v, want 500ms", cmd.Delay.Duration)
-	}
-	if cmd.Timeout.Duration != 5*time.Second {
-		t.Errorf("timeout: got %v, want 5s", cmd.Timeout.Duration)
-	}
-	if cmd.Env["TEST_VAR"] != "value" {
-		t.Errorf("env: got %v, want map[TEST_VAR:value]", cmd.Env)
-	}
-	if cmd.CWD != "/tmp" {
-		t.Errorf("cwd: got %q, want /tmp", cmd.CWD)
-	}
-	if cmd.Detach == nil || !*cmd.Detach {
-		t.Error("detach: expected true")
-	}
-	if cmd.Shell {
-		t.Error("shell: expected false")
-	}
+	checkCommand(t, cfg2.Commands[0])
 }
 
 func TestSave_EmptyConfig(t *testing.T) {
@@ -650,8 +616,8 @@ func TestDelaySeconds_MarshalYAML(t *testing.T) {
 		{0, 0},
 	}
 
-	for _, tc := range tests {
-		d := DelaySeconds{Duration: tc.duration}
+	for _, testCase := range tests {
+		d := DelaySeconds{Duration: testCase.duration}
 		out, err := yaml.Marshal(d)
 		if err != nil {
 			t.Fatalf("yaml.Marshal: %v", err)
@@ -661,8 +627,8 @@ func TestDelaySeconds_MarshalYAML(t *testing.T) {
 		if err := yaml.Unmarshal(out, &decoded); err != nil {
 			t.Fatalf("yaml.Unmarshal: %v", err)
 		}
-		if decoded.Duration != tc.want {
-			t.Errorf("duration: got %v, want %v", decoded.Duration, tc.want)
+		if decoded.Duration != testCase.want {
+			t.Errorf("duration: got %v, want %v", decoded.Duration, testCase.want)
 		}
 	}
 }
@@ -677,8 +643,8 @@ func TestTimeoutSeconds_MarshalYAML(t *testing.T) {
 		{0, 0},
 	}
 
-	for _, tc := range tests {
-		d := TimeoutSeconds{Duration: tc.duration}
+	for _, testCase := range tests {
+		d := TimeoutSeconds{Duration: testCase.duration}
 		out, err := yaml.Marshal(d)
 		if err != nil {
 			t.Fatalf("yaml.Marshal: %v", err)
@@ -688,8 +654,8 @@ func TestTimeoutSeconds_MarshalYAML(t *testing.T) {
 		if err := yaml.Unmarshal(out, &decoded); err != nil {
 			t.Fatalf("yaml.Unmarshal: %v", err)
 		}
-		if decoded.Duration != tc.want {
-			t.Errorf("duration: got %v, want %v", decoded.Duration, tc.want)
+		if decoded.Duration != testCase.want {
+			t.Errorf("duration: got %v, want %v", decoded.Duration, testCase.want)
 		}
 	}
 }

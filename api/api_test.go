@@ -70,7 +70,7 @@ func TestApi_SaveConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
-	if err := SaveConfig(cfg, configPath); err != nil {
+	if err = SaveConfig(cfg, configPath); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}
 
@@ -294,7 +294,7 @@ func TestApi_Runner_ContextCancelled(t *testing.T) {
 	}()
 
 	if err := runner.Run(ctx); err == nil {
-		t.Fatal("expected error from cancelled context")
+		t.Fatal("expected error from canceled context")
 	}
 }
 

@@ -12,6 +12,28 @@ import (
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
+// launchTestFixture writes the given YAML configuration to a temporary file,
+// loads it and returns a launcher ready to run it together with a canceling
+// context. The caller must defer the cancel function.
+func launchTestFixture(t *testing.T, yamlContent string) (*Launcher, context.Context, context.CancelFunc) {
+	t.Helper()
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+
+	return New(logger.New(), cfg), ctx, cancel
+}
+
 func TestLauncher_LaunchAll_Simple(t *testing.T) {
 	yamlContent := `
 commands:
@@ -24,28 +46,14 @@ commands:
     args: ["2"]
     detach: true
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 
-	pids := l.GetPIDs()
+	pids := launch.GetPIDs()
 	if len(pids) != 2 {
 		t.Errorf("expected 2 PIDs, got %d", len(pids))
 	}
@@ -70,25 +78,11 @@ commands:
     delay: 0.5
     detach: true
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
 	start := time.Now()
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 	elapsed := time.Since(start)
@@ -116,35 +110,21 @@ commands:
     depends_on: ["second"]
     detach: true
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 
-	pids := l.GetPIDs()
+	pids := launch.GetPIDs()
 	if len(pids) != 3 {
 		t.Errorf("expected 3 PIDs, got %d", len(pids))
 	}
 }
 
 func TestLauncher_LaunchAll_ContextCancelled(t *testing.T) {
-	// Use detach: false so the command waits and can be cancelled
+	// Use detach: false so the command waits and can be canceled
 	yamlContent := `
 commands:
   - name: "sleep-long"
@@ -163,8 +143,7 @@ commands:
 		t.Fatalf("Load config: %v", err)
 	}
 
-	log := logger.New()
-	l := New(log, cfg)
+	launch := New(logger.New(), cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -174,9 +153,9 @@ commands:
 		cancel()
 	}()
 
-	err = l.LaunchAll(ctx)
+	err = launch.LaunchAll(ctx)
 	if err == nil {
-		t.Fatal("expected error from cancelled context")
+		t.Fatal("expected error from canceled context")
 	}
 	// Error should be context.Canceled (wrapped by launcher)
 	if !errors.Is(err, context.Canceled) {
@@ -193,25 +172,10 @@ commands:
     timeout: 0.05
     detach: false
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	err = l.LaunchAll(ctx)
-	if err == nil {
+	if err := launch.LaunchAll(ctx); err == nil {
 		t.Fatal("expected timeout error")
 	}
 }
@@ -226,24 +190,10 @@ commands:
       CUSTOM_VAR: "test-value"
     detach: true
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 }
@@ -272,13 +222,12 @@ commands:
 		t.Fatalf("Load config: %v", err)
 	}
 
-	log := logger.New()
-	l := New(log, cfg)
+	launch := New(logger.New(), cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 }
@@ -291,24 +240,10 @@ commands:
     shell: true
     detach: true
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 }
@@ -333,25 +268,11 @@ commands:
     depends_on: ["second"]
     detach: false
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
 	start := time.Now()
-	if err := l.LaunchAll(ctx); err != nil {
+	if err := launch.LaunchAll(ctx); err != nil {
 		t.Fatalf("LaunchAll: %v", err)
 	}
 	elapsed := time.Since(start)
@@ -365,7 +286,7 @@ commands:
 
 func TestLauncher_LaunchAll_DependencyFailedDependentNotStarted(t *testing.T) {
 	// Current policy: when a dependency fails, dependents still start
-	// (dependents are not cancelled on dependency error).
+	// (dependents are not canceled on dependency error).
 	yamlContent := `
 commands:
   - name: "failing"
@@ -378,25 +299,10 @@ commands:
     depends_on: ["failing"]
     detach: false
 `
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatalf("Load config: %v", err)
-	}
-
-	log := logger.New()
-	l := New(log, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
-	err = l.LaunchAll(ctx)
-	if err == nil {
+	if err := launch.LaunchAll(ctx); err == nil {
 		t.Error("expected error from failing command, got nil")
 	}
 }

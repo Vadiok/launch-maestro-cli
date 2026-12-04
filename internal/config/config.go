@@ -1,3 +1,5 @@
+// Package config provides loading, validation and saving of the
+// launch-maestro YAML configuration.
 package config
 
 import (
@@ -13,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Config represents the launch-maestro configuration loaded from a YAML file.
 type Config struct {
 	Commands []Command `yaml:"commands"`
 }
@@ -22,6 +25,7 @@ type Config struct {
 // `args: "hello"` instead of `args: ["hello"]` when only one element is needed.
 type StringOrList []string
 
+// UnmarshalYAML decodes a YAML scalar or sequence node into a StringOrList.
 func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
 	switch value.Kind {
 	case yaml.ScalarNode:
@@ -30,6 +34,7 @@ func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
 			return err
 		}
 		*s = StringOrList{str}
+
 		return nil
 	case yaml.SequenceNode:
 		var list []string
@@ -37,12 +42,15 @@ func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
 			return err
 		}
 		*s = StringOrList(list)
+
 		return nil
-	default:
-		return fmt.Errorf("invalid type: expected a string or a list of strings")
+	case yaml.DocumentNode, yaml.MappingNode, yaml.AliasNode:
 	}
+
+	return errInvalidStringOrListType
 }
 
+// Command represents a single command to launch.
 type Command struct {
 	Name      string            `yaml:"name"`
 	Cmd       string            `yaml:"cmd"`
@@ -72,9 +80,10 @@ type TimeoutSeconds struct {
 	time.Duration
 }
 
+// UnmarshalYAML decodes a YAML scalar node into a DelaySeconds duration.
 func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.ScalarNode {
-		return fmt.Errorf("invalid delay type: expected a number or a string with seconds")
+		return errInvalidDelayType
 	}
 
 	var s string
@@ -82,17 +91,19 @@ func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := parseSeconds(s, "delay")
+	seconds, err := parseSeconds(s)
 	if err != nil {
 		return err
 	}
 	d.Duration = time.Duration(seconds * float64(time.Second))
+
 	return nil
 }
 
+// UnmarshalYAML decodes a YAML scalar node into a TimeoutSeconds duration.
 func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.ScalarNode {
-		return fmt.Errorf("invalid timeout type: expected a number or a string with seconds")
+		return errInvalidTimeoutType
 	}
 
 	var s string
@@ -100,30 +111,53 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := parseSeconds(s, "timeout")
+	seconds, err := parseSeconds(s)
 	if err != nil {
 		return err
 	}
 	d.Duration = time.Duration(seconds * float64(time.Second))
+
 	return nil
 }
+
+// Sentinel errors returned by the configuration parsing and validation.
+var (
+	errInvalidStringOrListType  = errors.New("invalid type: expected a string or a list of strings")
+	errInvalidDelayType         = errors.New("invalid delay type: expected a number or a string with seconds")
+	errInvalidTimeoutType       = errors.New("invalid timeout type: expected a number or a string with seconds")
+	errInvalidSecondsFormat     = errors.New("invalid seconds format")
+	errSecondsNotANumber        = errors.New("seconds must be a number")
+	errSecondsInfinite          = errors.New("seconds must be finite")
+	errSecondsNegative          = errors.New("seconds must be non-negative")
+	errCommandNameRequired      = errors.New("command name is required")
+	errCommandMissingExec       = errors.New("command is missing executable file (cmd)")
+	errDuplicateCommandName     = errors.New("duplicate command name")
+	errCommandCannotBeRemoved   = errors.New("command cannot be removed: other commands depend on it")
+	errCommandNotFound          = errors.New("command not found")
+	errCommandMissingName       = errors.New("command missing name")
+	errCommandDependsOnSelf     = errors.New("command depends on itself")
+	errCommandMissingDependency = errors.New("command dependency not found")
+	errDependencyCycle          = errors.New("cycle detected in dependencies")
+	errTopologicalIncomplete    = errors.New("cycle in dependencies (topological sort incomplete)")
+)
 
 // parseSeconds parses a string into a number of seconds (float64),
 // rejecting NaN, Inf and negative values.
-func parseSeconds(s, field string) (float64, error) {
-	seconds, err := strconv.ParseFloat(s, 64)
+func parseSeconds(value string) (float64, error) {
+	seconds, err := strconv.ParseFloat(value, 64)
 	if err != nil {
-		return 0, fmt.Errorf("invalid %s format %q: expected a number of seconds, got %w", field, s, err)
+		return 0, fmt.Errorf("invalid seconds format: %w", errInvalidSecondsFormat)
 	}
 	if math.IsNaN(seconds) {
-		return 0, fmt.Errorf("invalid %s %q: must be a number, got NaN", field, s)
+		return 0, fmt.Errorf("invalid seconds: %w", errSecondsNotANumber)
 	}
 	if math.IsInf(seconds, 0) {
-		return 0, fmt.Errorf("invalid %s %q: must be a finite number, got Infinity", field, s)
+		return 0, fmt.Errorf("invalid seconds: %w", errSecondsInfinite)
 	}
 	if seconds < 0 {
-		return 0, fmt.Errorf("invalid %s %q: must be non-negative", field, s)
+		return 0, fmt.Errorf("invalid seconds: %w", errSecondsNegative)
 	}
+
 	return seconds, nil
 }
 
@@ -132,8 +166,11 @@ func parseSeconds(s, field string) (float64, error) {
 // omitted from the output.
 func (d DelaySeconds) MarshalYAML() (interface{}, error) {
 	if d.Duration == 0 {
-		return nil, nil
+		var omitted interface{}
+
+		return omitted, nil
 	}
+
 	return float64(d.Duration) / float64(time.Second), nil
 }
 
@@ -142,17 +179,22 @@ func (d DelaySeconds) MarshalYAML() (interface{}, error) {
 // omitted from the output.
 func (d TimeoutSeconds) MarshalYAML() (interface{}, error) {
 	if d.Duration == 0 {
-		return nil, nil
+		var omitted interface{}
+
+		return omitted, nil
 	}
+
 	return float64(d.Duration) / float64(time.Second), nil
 }
 
+// Load reads and parses a YAML configuration file from the given path.
 func Load(path string) (*Config, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get absolute path: %w", err)
 	}
 
+	//nolint:gosec // The configuration path is provided by the user.
 	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file %s: %w", absPath, err)
@@ -182,6 +224,7 @@ func LoadRaw(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to get absolute path: %w", err)
 	}
 
+	//nolint:gosec // The configuration path is provided by the user.
 	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file %s: %w", absPath, err)
@@ -211,6 +254,7 @@ func (c *Config) Save(path string) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
+	//nolint:gosec // Configuration files are intentionally readable by other users.
 	if err := os.WriteFile(absPath, data, 0644); err != nil {
 		return fmt.Errorf("failed to write config file %s: %w", absPath, err)
 	}
@@ -223,19 +267,20 @@ func (c *Config) Save(path string) error {
 // same name already exists, or if the dependencies are invalid.
 func (c *Config) AddCommand(cmd Command) error {
 	if cmd.Name == "" {
-		return errors.New("command name is required")
+		return errCommandNameRequired
 	}
 	if cmd.Cmd == "" {
-		return fmt.Errorf("command %q: missing executable file (cmd)", cmd.Name)
+		return errCommandMissingExec
 	}
 	if c.GetCommand(cmd.Name) != nil {
-		return fmt.Errorf("duplicate command name %q", cmd.Name)
+		return errDuplicateCommandName
 	}
 
 	c.Commands = append(c.Commands, cmd)
 
 	if err := c.validate(); err != nil {
 		c.Commands = c.Commands[:len(c.Commands)-1]
+
 		return err
 	}
 
@@ -255,59 +300,85 @@ func (c *Config) RemoveCommand(name string) error {
 		}
 	}
 	if len(dependents) > 0 {
-		return fmt.Errorf("command %q cannot be removed: other commands depend on it: %v", name, dependents)
+		return errCommandCannotBeRemoved
 	}
 
 	for i, cmd := range c.Commands {
 		if cmd.Name == name {
 			c.Commands = append(c.Commands[:i], c.Commands[i+1:]...)
+
 			return nil
 		}
 	}
-	return fmt.Errorf("command %q not found", name)
+
+	return errCommandNotFound
 }
 
 func (c *Config) validate() error {
 	names := make(map[string]int)
-	for i, cmd := range c.Commands {
+	for idx, cmd := range c.Commands {
 		if cmd.Name == "" {
-			return fmt.Errorf("command %d: missing name", i)
+			return errCommandMissingName
 		}
 		if cmd.Cmd == "" {
-			return fmt.Errorf("command %q: missing executable file (cmd)", cmd.Name)
+			return errCommandMissingExec
 		}
-		if prev, ok := names[cmd.Name]; ok {
-			return fmt.Errorf("duplicate command name %q (indices %d and %d)", cmd.Name, prev, i)
+		if _, ok := names[cmd.Name]; ok {
+			return errDuplicateCommandName
 		}
-		names[cmd.Name] = i
-
-		for _, dep := range cmd.DependsOn {
-			if dep == cmd.Name {
-				return fmt.Errorf("command %q: depends on itself", cmd.Name)
-			}
-		}
+		names[cmd.Name] = idx
 	}
 
-	for _, cmd := range c.Commands {
-		for _, dep := range cmd.DependsOn {
-			found := false
-			for _, other := range c.Commands {
-				if other.Name == dep {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return fmt.Errorf("command %q: dependency %q not found", cmd.Name, dep)
-			}
-		}
+	if err := c.checkSelfDependencies(); err != nil {
+		return err
+	}
+
+	if err := c.validateDependencies(); err != nil {
+		return err
 	}
 
 	if hasCycle(c.Commands) {
-		return fmt.Errorf("cycle detected in dependencies")
+		return errDependencyCycle
 	}
 
 	return nil
+}
+
+// checkSelfDependencies returns an error if any command depends on itself.
+func (c *Config) checkSelfDependencies() error {
+	for _, cmd := range c.Commands {
+		for _, dep := range cmd.DependsOn {
+			if dep == cmd.Name {
+				return errCommandDependsOnSelf
+			}
+		}
+	}
+
+	return nil
+}
+
+// validateDependencies returns an error if any dependency is unknown.
+func (c *Config) validateDependencies() error {
+	for _, cmd := range c.Commands {
+		for _, dep := range cmd.DependsOn {
+			if !c.hasCommand(dep) {
+				return errCommandMissingDependency
+			}
+		}
+	}
+
+	return nil
+}
+
+// hasCommand returns true if a command with the given name exists.
+func (c *Config) hasCommand(name string) bool {
+	for _, other := range c.Commands {
+		if other.Name == name {
+			return true
+		}
+	}
+
+	return false
 }
 
 func hasCycle(commands []Command) bool {
@@ -335,6 +406,7 @@ func hasCycle(commands []Command) bool {
 		}
 
 		recStack[node] = false
+
 		return false
 	}
 
@@ -345,6 +417,7 @@ func hasCycle(commands []Command) bool {
 			}
 		}
 	}
+
 	return false
 }
 
@@ -377,15 +450,20 @@ func (c *Config) setDefaults() {
 	}
 }
 
+// GetCommand returns the command with the given name, or nil if it does not exist.
 func (c *Config) GetCommand(name string) *Command {
 	for i := range c.Commands {
 		if c.Commands[i].Name == name {
 			return &c.Commands[i]
 		}
 	}
+
 	return nil
 }
 
+// TopologicalOrder returns the commands sorted so that dependencies come before
+// the commands that depend on them. It returns an error if a dependency cycle
+// is detected.
 func (c *Config) TopologicalOrder() ([]*Command, error) {
 	graph := make(map[string][]string)
 	inDegree := make(map[string]int)
@@ -426,12 +504,15 @@ func (c *Config) TopologicalOrder() ([]*Command, error) {
 	}
 
 	if len(result) != len(c.Commands) {
-		return nil, fmt.Errorf("cycle in dependencies (topological sort incomplete)")
+		return nil, errTopologicalIncomplete
 	}
 
 	return result, nil
 }
 
+// FullCommand returns the command line to execute: the command and its
+// arguments. When shell mode is enabled, they are joined into a single command
+// string executed through the user's shell.
 func (c *Command) FullCommand() []string {
 	if c.Shell {
 		shell := os.Getenv("SHELL")
@@ -442,10 +523,12 @@ func (c *Command) FullCommand() []string {
 		if len(c.Args) > 0 {
 			fullCmd += " " + strings.Join([]string(c.Args), " ")
 		}
+
 		return []string{shell, "-c", fullCmd}
 	}
 	result := make([]string, 1+len(c.Args))
 	result[0] = c.Cmd
 	copy(result[1:], []string(c.Args))
+
 	return result
 }
