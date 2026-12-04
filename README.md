@@ -48,6 +48,12 @@ launch-maestro-cli add -config config.yaml -name "migrations" -cmd "goose" -args
 
 # Remove a command from a config by name
 launch-maestro-cli remove -config config.yaml -name "my-app"
+
+# Stop a detached command by name
+launch-maestro-cli stop -config config.yaml -name "my-app"
+
+# Stop all detached commands from the config
+launch-maestro-cli stop-all -config config.yaml
 ```
 
 ### `add` command flags
@@ -65,6 +71,19 @@ launch-maestro-cli remove -config config.yaml -name "my-app"
 | `--env` | string | | Environment variables as `KEY=VAL`, comma-separated |
 | `-cwd` | string | | Working directory |
 | `--depends_on` | string | | Dependency names, comma-separated |
+
+### `stop` command flags
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `-config` | string | ✓ | Path to YAML configuration file |
+| `-name` | string | ✓ | Command name to stop |
+
+### `stop-all` command flags
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `-config` | string | ✓ | Path to YAML configuration file |
 
 ## Configuration
 

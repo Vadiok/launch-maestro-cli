@@ -2,24 +2,6 @@
 
 This file lists features and improvements identified during the code review that are **not bugs** — they are new functionality or enhancements. They are tracked here for future work.
 
-## Launcher / Process Management
-
-### Graceful shutdown for detached processes
-**Description:** Add a `stop` / `stop-all` command and track PIDs of detached processes so they can be stopped after the CLI exits.
-**Why:** Currently there is no way to stop processes launched with `detach: true` once the CLI has exited.
-
-### Real detach (setsid, stdio redirection)
-**Description:** Use `Setsid: true` in `SysProcAttr` and redirect stdin/stdout/stderr to `/dev/null` (or a log file) for detached processes.
-**Why:** `Setpgid` alone does not fully detach a process from the terminal — it still receives `SIGHUP` on terminal close and may get `SIGPIPE`/`EIO` when writing to closed stdio.
-
-### Kill process group on timeout/cancel
-**Description:** For non-detached processes, kill the whole process group (`syscall.Kill(-pid, ...)`) instead of just the leader, so shell children (`sleep 100`, pipelines) do not become orphans.
-**Why:** Currently `c.Process.Kill()` kills only the shell (`sh`), leaving its children running.
-
-### Fail-fast policy
-**Description:** Decide whether a failed dependency should cancel its dependents. Currently dependents still start after a dependency fails.
-**Why:** The current behavior may be surprising — users might expect dependent commands to be skipped if their dependency fails.
-
 ## Config / Validation
 
 ### Health-check for dependencies

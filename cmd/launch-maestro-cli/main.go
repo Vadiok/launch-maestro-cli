@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,7 +32,7 @@ var (
 	errCmdFlagRequired    = errors.New("-cmd flag is required")
 	errConfigFileExists   = errors.New("config file already exists, use --force to overwrite")
 	errInvalidEnvVar      = errors.New("invalid environment variable, expected KEY=VAL")
-	errUnknownCommand     = errors.New("unknown command; available commands: init, add, remove")
+	errUnknownCommand     = errors.New("unknown command; available commands: init, add, remove, stop, stop-all")
 )
 
 func main() {
@@ -55,25 +56,21 @@ func runCommand(args []string, configPath string) error {
 		return run(configPath)
 	}
 
-	switch args[0] {
+	return runSubcommand(args[0], args[1:])
+}
+
+func runSubcommand(command string, args []string) error {
+	switch command {
 	case "init":
-		if err := initCmd(args[1:]); err != nil {
-			return err
-		}
-
-		return nil
+		return initCmd(args)
 	case "add":
-		if err := addCmd(args[1:]); err != nil {
-			return err
-		}
-
-		return nil
+		return addCmd(args)
 	case "remove":
-		if err := removeCmd(args[1:]); err != nil {
-			return err
-		}
-
-		return nil
+		return removeCmd(args)
+	case "stop":
+		return stopCmd(args)
+	case "stop-all":
+		return stopAllCmd(args)
 	default:
 		return errUnknownCommand
 	}
@@ -94,7 +91,13 @@ func run(configPath string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	l := launcher.New(log, cfg)
+	absPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return err
+	}
+	pidFile := absPath + ".pids.json"
+
+	l := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
 	if err := l.LaunchAll(ctx); err != nil {
 		return fmt.Errorf("error running commands: %w", err)
 	}
@@ -278,6 +281,82 @@ func removeCmd(args []string) error {
 	}
 
 	_, _ = fmt.Fprint(os.Stdout, "command ", strconv.Quote(*name), " removed from ", *configPath, "\n")
+
+	return nil
+}
+
+func stopCmd(args []string) error {
+	stopFlags := flag.NewFlagSet("stop", flag.ExitOnError)
+	configPath := stopFlags.String("config", "", "Path to YAML configuration file")
+	name := stopFlags.String("name", "", "Command name to stop")
+	if err := stopFlags.Parse(args); err != nil {
+		return err
+	}
+
+	if *configPath == "" {
+		return errConfigFlagRequired
+	}
+	if *name == "" {
+		return errNameFlagRequired
+	}
+
+	log := logger.New()
+
+	if _, err := config.Load(*configPath); err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+
+	absPath, err := filepath.Abs(*configPath)
+	if err != nil {
+		return err
+	}
+
+	store := launcher.NewPIDStore(absPath+".pids.json", log)
+	if err := store.Load(); err != nil {
+		return fmt.Errorf("failed to load pid store: %w", err)
+	}
+
+	if err := store.Stop(context.Background(), *name); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "command %q stopped\n", *name)
+
+	return nil
+}
+
+func stopAllCmd(args []string) error {
+	stopAllFlags := flag.NewFlagSet("stop-all", flag.ExitOnError)
+	configPath := stopAllFlags.String("config", "", "Path to YAML configuration file")
+	if err := stopAllFlags.Parse(args); err != nil {
+		return err
+	}
+
+	if *configPath == "" {
+		return errConfigFlagRequired
+	}
+
+	log := logger.New()
+
+	if _, err := config.Load(*configPath); err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+
+	absPath, err := filepath.Abs(*configPath)
+	if err != nil {
+		return err
+	}
+
+	store := launcher.NewPIDStore(absPath+".pids.json", log)
+	if err := store.Load(); err != nil {
+		return fmt.Errorf("failed to load pid store: %w", err)
+	}
+
+	if err := store.StopAll(context.Background()); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprint(os.Stdout, "all commands stopped\n")
 
 	return nil
 }

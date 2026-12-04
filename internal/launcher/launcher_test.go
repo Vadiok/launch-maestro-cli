@@ -2,9 +2,11 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -285,8 +287,8 @@ commands:
 }
 
 func TestLauncher_LaunchAll_DependencyFailedDependentNotStarted(t *testing.T) {
-	// Current policy: when a dependency fails, dependents still start
-	// (dependents are not canceled on dependency error).
+	// Fail-fast policy: when a dependency fails, its dependents are skipped
+	// instead of being started.
 	yamlContent := `
 commands:
   - name: "failing"
@@ -295,14 +297,128 @@ commands:
     detach: false
   - name: "dependent"
     cmd: "sleep"
-    args: ["0.1"]
+    args: ["100"]
     depends_on: ["failing"]
     detach: false
 `
 	launch, ctx, cancel := launchTestFixture(t, yamlContent)
 	defer cancel()
 
+	start := time.Now()
 	if err := launch.LaunchAll(ctx); err == nil {
 		t.Error("expected error from failing command, got nil")
+	}
+	elapsed := time.Since(start)
+
+	if elapsed >= 5*time.Second {
+		t.Errorf("dependent was started although its dependency failed: %v", elapsed)
+	}
+
+	pids := launch.GetPIDs()
+	if _, ok := pids["dependent"]; ok {
+		t.Error("dependent started although its dependency failed")
+	}
+	if _, ok := pids["failing"]; !ok {
+		t.Error("missing PID for failing command")
+	}
+}
+
+func TestLauncher_Stop(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("stop test requires Linux process signaling")
+	}
+
+	launch, _, cancel, pid, pidFile := startSleeper(t)
+	defer cancel()
+
+	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStop()
+
+	if err := launch.Stop(ctxStop, "sleeper"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	assertProcessStopped(t, pid)
+	assertPIDStoreEntryRemoved(t, pidFile, "sleeper")
+
+	if _, ok := launch.GetPIDs()["sleeper"]; ok {
+		t.Error("launcher PIDs still contains sleeper after stop")
+	}
+}
+
+// startSleeper sets up a config with a detached sleep command, launches it,
+// and returns the launcher, context, cancel function, PID, and PID store path.
+func startSleeper(t *testing.T) (*Launcher, context.Context, context.CancelFunc, int, string) {
+	t.Helper()
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	launch := New(logger.New(), cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	pids := launch.GetPIDs()
+	pid, ok := pids["sleeper"]
+	if !ok {
+		t.Fatal("missing PID for sleeper")
+	}
+
+	return launch, ctx, cancel, pid, pidFile
+}
+
+// assertProcessStopped waits for the process with pid to exit and fails the
+// test if it is still running. A not-yet-reaped zombie counts as gone.
+func assertProcessStopped(t *testing.T, pid int) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if processGone(pid) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !processGone(pid) {
+		t.Errorf("process %d is still running after stop", pid)
+	}
+}
+
+// assertPIDStoreEntryRemoved verifies that name is no longer in the PID
+// store file at pidFile.
+func assertPIDStoreEntryRemoved(t *testing.T, pidFile, name string) {
+	t.Helper()
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pid store: %v", err)
+	}
+	var remaining map[string]int
+	if err := json.Unmarshal(data, &remaining); err != nil {
+		t.Fatalf("parse pid store: %v", err)
+	}
+	if _, ok := remaining[name]; ok {
+		t.Errorf("pid store still contains %q after stop", name)
 	}
 }

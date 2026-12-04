@@ -1,0 +1,209 @@
+package launcher
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/vadiok/launch-maestro-cli/internal/logger"
+)
+
+func TestPIDStore_Load_MissingFile(t *testing.T) {
+	store := NewPIDStore(filepath.Join(t.TempDir(), "missing.json"), logger.New())
+
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(store.All()) != 0 {
+		t.Error("expected empty store for missing file")
+	}
+}
+
+func TestPIDStore_Load_EmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(store.All()) != 0 {
+		t.Error("expected empty store for empty file")
+	}
+}
+
+func TestPIDStore_Put_Get_Delete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	store.Put("first", 1)
+	store.Put("second", 2)
+
+	if pid, ok := store.Get("first"); !ok || pid != 1 {
+		t.Errorf("Get first: got %d, %v, want 1, true", pid, ok)
+	}
+	if pid, ok := store.Get("second"); !ok || pid != 2 {
+		t.Errorf("Get second: got %d, %v, want 2, true", pid, ok)
+	}
+	if len(store.All()) != 2 {
+		t.Errorf("expected 2 entries, got %d", len(store.All()))
+	}
+
+	store.Delete("first")
+	if _, ok := store.Get("first"); ok {
+		t.Error("expected first to be deleted")
+	}
+	if len(store.All()) != 1 {
+		t.Errorf("expected 1 entry, got %d", len(store.All()))
+	}
+
+	// The store must be persisted to disk.
+	assertPIDStorePersisted(t, path, map[string]int{"second": 2})
+}
+
+// assertPIDStorePersisted verifies that the store at path contains the
+// expected entries after being reloaded from disk.
+func assertPIDStorePersisted(t *testing.T, path string, expected map[string]int) {
+	t.Helper()
+
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for name, pid := range expected {
+		if got, ok := reloaded.Get(name); !ok || got != pid {
+			t.Errorf("reloaded Get %q: got %d, %v, want %d, true", name, got, ok, pid)
+		}
+	}
+}
+
+func TestPIDStore_Load_CorruptFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("not json"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	err := store.Load()
+	if err == nil {
+		t.Error("expected error for corrupt pid store")
+	}
+}
+
+func TestPIDStore_Stop_Unknown(t *testing.T) {
+	store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	err := store.Stop(context.Background(), "missing")
+	if err == nil {
+		t.Error("expected error for unknown command")
+	}
+}
+
+func TestPIDStore_Stop_AlreadyGone(t *testing.T) {
+	// A pid that is very unlikely to exist on the test machine.
+	store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	store.Put("gone", 123456789)
+
+	err := store.Stop(context.Background(), "gone")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, ok := store.Get("gone"); ok {
+		t.Error("expected entry to be removed when process is already gone")
+	}
+}
+
+func TestPIDStore_StopAll_Empty(t *testing.T) {
+	store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if err := store.StopAll(context.Background()); err != nil {
+		t.Fatalf("StopAll: %v", err)
+	}
+}
+
+func TestPIDStore_Stop_RealProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process signaling test requires Linux")
+	}
+
+	cmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	store.Put("sleeper", cmd.Process.Pid)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Reap the process while Stop waits for it to exit, so it does not
+	// linger as a zombie child of the test binary.
+	reap := make(chan error, 1)
+	go func() { reap <- cmd.Wait() }()
+
+	if err := store.Stop(ctx, "sleeper"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	// Wait was terminated by SIGTERM delivered by Stop; that is expected.
+	<-reap
+
+	if err := waitProcessGone(cmd.Process.Pid); err != nil {
+		t.Fatalf("process did not stop: %v", err)
+	}
+
+	if _, ok := store.Get("sleeper"); ok {
+		t.Error("expected entry to be removed after stop")
+	}
+}
+
+// startSleepProcess starts a sleep process that outlives the test helper.
+func startSleepProcess() (*exec.Cmd, error) {
+	cmd := exec.CommandContext(context.Background(), "sleep", "10")
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	return cmd, nil
+}
+
+// errProcessStillRunning is returned when a process is still running after
+// the wait deadline.
+var errProcessStillRunning = errors.New("process still running")
+
+// waitProcessGone waits until the process with pid no longer exists.
+func waitProcessGone(pid int) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, syscall.Signal(0)); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	return errProcessStillRunning
+}

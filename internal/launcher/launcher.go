@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
@@ -18,19 +19,41 @@ import (
 
 // Launcher launches the commands from a configuration.
 type Launcher struct {
-	log  *slog.Logger
-	cfg  *config.Config
-	mu   sync.Mutex
-	pids map[string]int
+	log      *slog.Logger
+	cfg      *config.Config
+	mu       sync.Mutex
+	pids     map[string]int
+	failed   map[string]bool
+	pidStore *PIDStore
+}
+
+// Option configures a Launcher.
+type Option func(*Launcher)
+
+// WithPIDStore configures the launcher to persist PIDs of detached
+// processes to the given file, so they can be stopped after the CLI exits.
+func WithPIDStore(path string) Option {
+	return func(l *Launcher) {
+		l.pidStore = NewPIDStore(path, l.log)
+		if err := l.pidStore.Load(); err != nil {
+			l.log.Warn("failed to load pid store", "path", path, "error", err)
+		}
+	}
 }
 
 // New creates a Launcher for the given logger and configuration.
-func New(log *slog.Logger, cfg *config.Config) *Launcher {
-	return &Launcher{
-		log:  log,
-		cfg:  cfg,
-		pids: make(map[string]int),
+func New(log *slog.Logger, cfg *config.Config, opts ...Option) *Launcher {
+	launcher := &Launcher{
+		log:    log,
+		cfg:    cfg,
+		pids:   make(map[string]int),
+		failed: make(map[string]bool),
 	}
+	for _, opt := range opts {
+		opt(launcher)
+	}
+
+	return launcher
 }
 
 // LaunchAll launches all commands from the configuration, respecting
@@ -69,7 +92,18 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 				}
 			}
 
+			// Fail-fast policy: if a dependency failed, skip this command as
+			// well. Commands that never run because of a failed dependency are
+			// treated as failed too, so their own dependents are skipped.
+			if l.dependenciesFailed(command.DependsOn) {
+				l.log.Warn("skipping command: dependency failed", "name", command.Name, "dependencies", command.DependsOn)
+				l.markFailed(command.Name)
+
+				return
+			}
+
 			if err := l.launchCommand(ctx, command); err != nil {
+				l.markFailed(command.Name)
 				errCh <- fmt.Errorf("command %q: %w", command.Name, err)
 			}
 		}(cmd)
@@ -116,11 +150,14 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 		// launching them is the purpose of this tool. Detached processes must
 		// outlive the context, so CommandContext's watchdog is not used.
 		execCmd = exec.Command(fullCmd[0], fullCmd[1:]...)
-		execCmd.SysProcAttr = sysProcAttr()
+		execCmd.SysProcAttr = sysProcAttr(true)
+		// Stdin/Stdout/Stderr are nil, so exec connects them to /dev/null.
+		// A detached process must not keep the CLI's stdio open after exit.
 	} else {
 		//nolint:gosec // Commands are provided by the user through the config file;
 		// launching them is the purpose of this tool.
 		execCmd = exec.CommandContext(ctx, fullCmd[0], fullCmd[1:]...)
+		execCmd.SysProcAttr = sysProcAttr(false)
 	}
 	execCmd.Dir = cmd.CWD
 	execCmd.Env = l.buildEnv(cmd.Env)
@@ -132,6 +169,9 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	pid := execCmd.Process.Pid
 	l.mu.Lock()
 	l.pids[cmd.Name] = pid
+	if l.pidStore != nil {
+		l.pidStore.Put(cmd.Name, pid)
+	}
 	l.mu.Unlock()
 
 	l.log.Info("process started", "name", cmd.Name, "pid", pid)
@@ -179,13 +219,13 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 
 	select {
 	case <-ctx.Done():
-		l.log.Warn("context canceled, terminating process", "name", cmd.Name, "pid", pid)
-		_ = execCmd.Process.Kill()
+		l.log.Warn("context canceled, terminating process group", "name", cmd.Name, "pid", pid)
+		_ = killProcessGroup(pid, syscall.SIGTERM)
 
 		return ctx.Err()
 	case <-timeoutCh:
-		l.log.Warn("command timeout, terminating", "name", cmd.Name, "pid", pid, "timeout", cmd.Timeout.Duration)
-		_ = execCmd.Process.Kill()
+		l.log.Warn("command timeout, terminating process group", "name", cmd.Name, "pid", pid, "timeout", cmd.Timeout.Duration)
+		_ = killProcessGroup(pid, syscall.SIGTERM)
 
 		return errCommandTimeout
 	case err := <-done:
@@ -227,6 +267,65 @@ func (l *Launcher) GetPIDs() map[string]int {
 
 	return result
 }
+
+// Stop stops the detached process tracked under name. It sends SIGTERM,
+// waits for the process to exit, and escalates to SIGKILL if it does not
+// exit within the grace period.
+func (l *Launcher) Stop(ctx context.Context, name string) error {
+	if l.pidStore == nil {
+		return errPIDStoreNotConfigured
+	}
+	if err := l.pidStore.Stop(ctx, name); err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	delete(l.pids, name)
+	l.mu.Unlock()
+
+	return nil
+}
+
+// StopAll stops all detached processes tracked by the launcher.
+func (l *Launcher) StopAll(ctx context.Context) error {
+	if l.pidStore == nil {
+		return errPIDStoreNotConfigured
+	}
+	if err := l.pidStore.StopAll(ctx); err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	l.pids = make(map[string]int)
+	l.mu.Unlock()
+
+	return nil
+}
+
+// markFailed records that the command under name failed to launch or run.
+func (l *Launcher) markFailed(name string) {
+	l.mu.Lock()
+	l.failed[name] = true
+	l.mu.Unlock()
+}
+
+// dependenciesFailed returns true if any of the given dependencies failed.
+func (l *Launcher) dependenciesFailed(deps []string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for _, dep := range deps {
+		if l.failed[dep] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// errPIDStoreNotConfigured is returned when Stop is called on a Launcher
+// created without a PID store.
+var errPIDStoreNotConfigured = errors.New("pid store is not configured")
 
 // errCommandTimeout is returned when a command execution exceeds its timeout.
 var errCommandTimeout = errors.New("command timeout exceeded")
