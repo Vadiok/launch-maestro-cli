@@ -132,10 +132,13 @@ In this example:
 ## Development
 
 ```bash
-make test        # Run tests
-make lint        # Run linters
-make fmt         # Format code
-make build       # Build
+make test          # Run tests
+make lint          # Run linters
+make fmt           # Format code
+make build         # Build
+make coverage      # Run tests with coverage report
+make cross-build   # Cross-build for multiple platforms
+make docker-build  # Build Docker image
 ```
 
 ## License

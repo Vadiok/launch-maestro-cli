@@ -91,17 +91,3 @@ This file lists features and improvements identified during the code review that
 ### Validate / Order / Stop / StopAll
 **Description:** Add `Validate(cfg)`, `Order(cfg)` (preview launch plan), `Stop(name)` / `StopAll()` by PID, and start/stop callbacks for UI progress.
 **Why:** GUI consumers need these to build a visual launcher.
-
-## Build / CI / Release
-
-### Release improvements
-**Description:** Add `sha256sums.txt`, `-trimpath` (already added to workflow), `go-version-file: go.mod`, disable UPX for darwin (Gatekeeper/signing), align asset names with binary name (`launch-maestro-cli`).
-**Why:** Current release assets are named `launch-maestro-*` while the tool is `launch-maestro-cli`; UPX on macOS binaries can break Gatekeeper.
-
-### Lower minimum Go version
-**Description:** Reduce `go 1.27` to `go 1.21` or `go 1.16` since the code only uses `slog` (1.21) and `signal.NotifyContext` (1.16).
-**Why:** A lower minimum widens the audience for `go install`.
-
-### Makefile improvements
-**Description:** Add `coverage`, `cross-build`, and `docker-build` targets.
-**Why:** Convenience for developers and CI.

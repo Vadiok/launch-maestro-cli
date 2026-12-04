@@ -25,7 +25,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27'
+          go-version-file: go.mod
           cache: true
 
       - name: Install UPX
@@ -40,19 +40,20 @@ jobs:
           VERSION=${{ github.ref_name }}
           COMMIT=${{ github.sha }}
           DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          go build -trimpath -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.date=$DATE" -o "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro-cli
+          go build -trimpath -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.date=$DATE" -o "bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/launch-maestro-cli
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            mv "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}" "bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}.exe"
+            mv "bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}" "bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}.exe"
           fi
 
       - name: Compress binary with UPX
-        run: upx --best bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}*
+        if: ${{ matrix.goos != 'darwin' }}
+        run: upx --best bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}*
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: bin/launch-maestro-${{ matrix.goos }}-${{ matrix.goarch }}*
+          name: launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}*
           if-no-files-found: error
 
   release:
@@ -69,6 +70,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: find . -type f -name 'launch-maestro-cli-*' | sort | xargs sha256sum > sha256sums.txt
 
       - name: Create release and upload binaries
         uses: softprops/action-gh-release@v2

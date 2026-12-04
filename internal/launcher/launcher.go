@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
@@ -117,10 +116,7 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 		// launching them is the purpose of this tool. Detached processes must
 		// outlive the context, so CommandContext's watchdog is not used.
 		execCmd = exec.Command(fullCmd[0], fullCmd[1:]...)
-		execCmd.SysProcAttr = &syscall.SysProcAttr{
-			Setpgid: true,
-			Pgid:    0,
-		}
+		execCmd.SysProcAttr = sysProcAttr()
 	} else {
 		//nolint:gosec // Commands are provided by the user through the config file;
 		// launching them is the purpose of this tool.
