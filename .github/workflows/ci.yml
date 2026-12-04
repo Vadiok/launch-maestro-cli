@@ -82,10 +82,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-go-
 
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
-        with:
-          version: latest
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          golangci-lint run
 
   vuln:
     name: Vulnerability Check
