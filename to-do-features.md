@@ -94,10 +94,6 @@ This file lists features and improvements identified during the code review that
 
 ## Build / CI / Release
 
-### golangci-lint v2 migration
-**Description:** Migrate `.golangci.yml` from the deprecated v1 format to v2 with an explicit linter list instead of `enable-all: true`.
-**Why:** `enable-all: true` breaks on every linter update; several keys (`skip-dirs`, `check-shadowing`, `output.format`, `exhaustivestruct`) are deprecated/removed.
-
 ### Release improvements
 **Description:** Add `sha256sums.txt`, `-trimpath` (already added to workflow), `go-version-file: go.mod`, disable UPX for darwin (Gatekeeper/signing), align asset names with binary name (`launch-maestro-cli`).
 **Why:** Current release assets are named `launch-maestro-*` while the tool is `launch-maestro-cli`; UPX on macOS binaries can break Gatekeeper.

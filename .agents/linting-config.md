@@ -10,6 +10,7 @@ The project uses `golangci-lint` with a custom config (`.golangci.yml`).
 - `revive` - Style rules (exported names)
 - `gocyclo` - Cyclomatic complexity (max 15)
 - `dupl` - Code duplication (threshold 100)
+- `gomodguard_v2` - Go module dependencies rules (replaced deprecated `gomodguard`)
 - `misspell` - Spelling (US locale)
 - `nakedret` - Naked returns (max 30 lines)
 - `prealloc` - Slice/map preallocation hints
