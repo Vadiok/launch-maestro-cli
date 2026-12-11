@@ -14,16 +14,12 @@ jobs:
       matrix:
         goos: [linux, darwin, windows]
         goarch: [amd64, arm64]
-        exclude:
-          # macOS arm64 runners are not available on GitHub Actions
-          - goos: darwin
-            goarch: arm64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
@@ -46,11 +42,11 @@ jobs:
           fi
 
       - name: Compress binary with UPX
-        if: ${{ matrix.goos != 'darwin' }}
+        if: ${{ matrix.goos == 'linux' }}
         run: upx --best bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}*
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           path: bin/launch-maestro-cli-${{ matrix.goos }}-${{ matrix.goarch }}*
@@ -64,16 +60,17 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
+          merge-multiple: true
 
       - name: Generate SHA256 checksums
         working-directory: dist
-        run: find . -type f -name 'launch-maestro-cli-*' | sort | xargs sha256sum > sha256sums.txt
+        run: sha256sum launch-maestro-cli-* > sha256sums.txt
 
       - name: Create release and upload binaries
         uses: softprops/action-gh-release@v2
