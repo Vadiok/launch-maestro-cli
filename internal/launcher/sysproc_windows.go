@@ -31,11 +31,16 @@ func killWindows(pid int) error {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return os.ErrProcessDone
 		}
+
 		return err
 	}
 	defer windows.CloseHandle(h)
+
 	return windows.TerminateProcess(h, 1)
 }
+
+// stillActive — Win32 exit code STILL_ACTIVE (259): GetExitCodeProcess
+const stillActive = 259
 
 func processGone(pid int) bool {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
@@ -43,6 +48,7 @@ func processGone(pid int) bool {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return false // Process belongs to another user
 		}
+
 		return true
 	}
 	defer windows.CloseHandle(h)
@@ -50,5 +56,6 @@ func processGone(pid int) bool {
 	if err := windows.GetExitCodeProcess(h, &code); err != nil {
 		return true
 	}
-	return code != windows.STILL_ACTIVE
+
+	return code != stillActive
 }
