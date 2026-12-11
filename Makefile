@@ -78,3 +78,95 @@ install: build
 
 run: build
 	$(BUILD_DIR)/$(BINARY_NAME) $(ARGS)
+
+# ---------------------------------------------------------------------------
+# Release: create a versioned tag and push it to trigger release.yml.
+#
+# Usage:
+#   make release TAG=v1.3.0            # semver tag, recommended
+#   make release VERSION=1.3.0         # same, `v` is added automatically
+#   make release TAG=v1.3.0-rc1        # pre-release also allowed
+#   make release-dry TAG=v1.3.0        # dry run: shows what would happen
+#   make release-push-only TAG=v1.3.0  # push an existing local tag
+#   make release-latest                # push the most recent local tag
+# ---------------------------------------------------------------------------
+
+.PHONY: release release-dry release-push-only release-latest release-check
+
+# Normalise TAG / VERSION: accept either, auto-prefix `v` if missing.
+# `release` is the canonical entry point; other targets just call it.
+TAG     ?= $(if $(VERSION),$(VERSION),)
+ifeq ($(origin TAG),file)
+  $(error Usage: make release TAG=vX.Y.Z  or  make release VERSION=X.Y.Z)
+endif
+
+# Strip a leading `v` for validation, then re-add it — we always use vX.Y.Z.
+RELEASE_VER := $(patsubst v%,%,$(TAG))
+RELEASE_TAG := v$(RELEASE_VER)
+
+# Semantic version pattern: X.Y.Z with optional -prerelease and +build meta.
+# Reject tags like `v1.2`, `1.2.3`, `vX.Y.Z` with spaces, etc.
+RELEASE_SEMVER_RE := ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$$
+
+release-check:
+ifndef TAG
+	$(error TAG is required. Usage: make release TAG=vX.Y.Z)
+endif
+	@if ! echo '$(RELEASE_VER)' | grep -Eq '$(RELEASE_SEMVER_RE)'; then \
+		echo "Error: '$(RELEASE_TAG)' is not a valid semver tag." >&2; \
+		echo "Expected form: vX.Y.Z  (e.g. v1.3.0 or v1.3.0-rc1)." >&2; \
+		exit 1; \
+	fi
+	@if [ -n "$$(git status --porcelain)" ]; then \
+		echo "Error: working tree is not clean. Commit or stash first." >&2; \
+		git status --short; \
+		exit 1; \
+	fi
+	@if ! git rev-parse --verify HEAD >/dev/null 2>&1; then \
+		echo "Error: not a git repository or no commits yet." >&2; \
+		exit 1; \
+	fi
+	@if git show-ref --tags --quiet --verify refs/tags/$(RELEASE_TAG); then \
+		echo "Error: tag '$(RELEASE_TAG)' already exists locally." >&2; \
+		echo "       delete it with: git tag -d $(RELEASE_TAG)" >&2; \
+		exit 1; \
+	fi
+	@if git ls-remote --exit-code --tags origin $(RELEASE_TAG) >/dev/null 2>&1; then \
+		echo "Error: tag '$(RELEASE_TAG)' already exists on origin." >&2; \
+		exit 1; \
+	fi
+	@echo "✓ Will create tag '$(RELEASE_TAG)' on HEAD and push to origin."
+
+release-dry: release-check
+	@echo ""
+	@echo "Dry run — nothing was pushed."
+	@echo "  git tag -a $(RELEASE_TAG) -m 'Release $(RELEASE_TAG)'"
+	@echo "  git push origin $(RELEASE_TAG)"
+
+release: release-check
+	@echo ""
+	@read -r -p "Create and push '$(RELEASE_TAG)'? [y/N] " ans && \
+		case "$$ans" in [yY]|[yY][eE][sS]) ;; *) echo "Aborted."; exit 1 ;; esac
+	git tag -a $(RELEASE_TAG) -m "Release $(RELEASE_TAG)"
+	git push origin $(RELEASE_TAG)
+	@echo ""
+	@echo "✓ Tag pushed. CI will now run release.yml."
+	@echo "  https://github.com/Vadiok/launch-maestro-cli/actions"
+
+release-push-only:
+ifndef TAG
+	$(error TAG is required. Usage: make release-push-only TAG=vX.Y.Z)
+endif
+	@if ! git show-ref --tags --quiet --verify refs/tags/$(RELEASE_TAG); then \
+		echo "Error: local tag '$(RELEASE_TAG)' does not exist." >&2; \
+		exit 1; \
+	fi
+	git push origin $(RELEASE_TAG)
+
+release-latest:
+	$(eval LATEST := $(shell git describe --tags --abbrev=0 2>/dev/null))
+	@if [ -z "$(LATEST)" ]; then \
+		echo "Error: no tags in repository." >&2; \
+		exit 1; \
+	fi
+	$(MAKE) release-push-only TAG=$(LATEST)
