@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -581,7 +582,7 @@ func TestConfig_RemoveCommand(t *testing.T) {
 		},
 	}
 
-	if err := cfg.RemoveCommand("a"); err != nil {
+	if err := cfg.RemoveCommand("a", false); err != nil {
 		t.Fatalf("RemoveCommand: %v", err)
 	}
 
@@ -596,7 +597,7 @@ func TestConfig_RemoveCommand(t *testing.T) {
 func TestConfig_RemoveCommand_NotFound(t *testing.T) {
 	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
 
-	err := cfg.RemoveCommand("missing")
+	err := cfg.RemoveCommand("missing", false)
 	if err == nil {
 		t.Fatal("expected error for missing command")
 	}
@@ -784,11 +785,229 @@ func TestConfig_RemoveCommand_WithDependents(t *testing.T) {
 		},
 	}
 
-	err := cfg.RemoveCommand("a")
+	err := cfg.RemoveCommand("a", false)
 	if err == nil {
 		t.Error("expected error when removing command with dependents")
 	}
 	if len(cfg.Commands) != 2 {
 		t.Errorf("expected 2 commands, got %d", len(cfg.Commands))
+	}
+}
+
+func TestConfig_RemoveCommand_Cascade(t *testing.T) {
+	cfg := &Config{
+		Commands: []Command{
+			{Name: "a", Cmd: "echo"},
+			{Name: "b", Cmd: "echo", DependsOn: []string{"a"}},
+			{Name: "c", Cmd: "echo", DependsOn: []string{"b"}},
+			{Name: "d", Cmd: "echo"},
+		},
+	}
+
+	if err := cfg.RemoveCommand("a", true); err != nil {
+		t.Fatalf("RemoveCommand cascade: %v", err)
+	}
+
+	if len(cfg.Commands) != 1 || cfg.Commands[0].Name != "d" {
+		t.Errorf("expected only command d to remain, got %v", cfg.Commands)
+	}
+}
+
+func TestConfig_RemoveCommand_Cascade_LeavesIndependent(t *testing.T) {
+	cfg := &Config{
+		Commands: []Command{
+			{Name: "a", Cmd: "echo"},
+			{Name: "b", Cmd: "echo", DependsOn: []string{"a"}},
+			{Name: "c", Cmd: "echo"},
+		},
+	}
+
+	if err := cfg.RemoveCommand("b", true); err != nil {
+		t.Fatalf("RemoveCommand cascade: %v", err)
+	}
+
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected 2 commands, got %d", len(cfg.Commands))
+	}
+	if cfg.GetCommand("a") == nil || cfg.GetCommand("c") == nil {
+		t.Error("expected commands a and c to remain")
+	}
+}
+
+func TestLoad_RejectsUnknownFields(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "echo"
+    depend_on: ["none"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for unknown field depend_on")
+	}
+	if !strings.Contains(err.Error(), "depend_on") {
+		t.Errorf("expected error mentioning depend_on, got %v", err)
+	}
+}
+
+func TestSave_CreatesParentDirectoriesAndRestrictsPermissions(t *testing.T) {
+	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "nested", "dir", "config.yaml")
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.IsDir() {
+		t.Error("expected a file, got a directory")
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("permissions: got %o, want 0600", info.Mode().Perm())
+	}
+
+	// No temporary files must be left behind.
+	entries, err := os.ReadDir(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".launch-maestro-") {
+			t.Errorf("temporary file left behind: %s", entry.Name())
+		}
+	}
+}
+
+func TestLoad_WarnsTimeoutWithDetach(t *testing.T) {
+	// detach defaults to true, so a timeout is ignored and must produce a
+	// warning whether detach is set explicitly or not.
+	tests := []struct {
+		name         string
+		detachLine   string
+		wantWarnings int
+	}{
+		{name: "detach true warns", detachLine: "    detach: true\n", wantWarnings: 1},
+		{name: "detach omitted warns", detachLine: "", wantWarnings: 1},
+		{name: "detach false does not warn", detachLine: "    detach: false\n", wantWarnings: 0},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			yamlContent := "commands:\n  - name: \"test\"\n    cmd: \"echo\"\n    timeout: 5\n" + testCase.detachLine
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := Load(configPath)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			if len(cfg.Warnings) != testCase.wantWarnings {
+				t.Fatalf("expected %d warning(s), got %d: %v", testCase.wantWarnings, len(cfg.Warnings), cfg.Warnings)
+			}
+			if testCase.wantWarnings > 0 && !strings.Contains(cfg.Warnings[0], "timeout is ignored when detach is true") {
+				t.Errorf("unexpected warning: %q", cfg.Warnings[0])
+			}
+		})
+	}
+}
+
+func TestLoad_HealthCheck(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "postgres"
+    health_check:
+      command: ["pg_isready"]
+      interval: 2
+      timeout: 30
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	cmd := cfg.Commands[0]
+	if cmd.HealthCheck == nil {
+		t.Fatal("expected health check to be parsed")
+	}
+	if len(cmd.HealthCheck.Command) != 1 || cmd.HealthCheck.Command[0] != "pg_isready" {
+		t.Errorf("health check command: got %v, want [pg_isready]", cmd.HealthCheck.Command)
+	}
+	if cmd.HealthCheck.Interval.Duration != 2*time.Second {
+		t.Errorf("health check interval: got %v, want 2s", cmd.HealthCheck.Interval.Duration)
+	}
+	if cmd.HealthCheck.Timeout.Duration != 30*time.Second {
+		t.Errorf("health check timeout: got %v, want 30s", cmd.HealthCheck.Timeout.Duration)
+	}
+}
+
+func TestLoad_HealthCheckDefaults(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "postgres"
+    health_check:
+      command: "pg_isready"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	hc := cfg.Commands[0].HealthCheck
+	if hc.Interval.Duration != defaultHealthCheckInterval {
+		t.Errorf("health check interval: got %v, want %v", hc.Interval.Duration, defaultHealthCheckInterval)
+	}
+	if hc.Timeout.Duration != defaultHealthCheckTimeout {
+		t.Errorf("health check timeout: got %v, want %v", hc.Timeout.Duration, defaultHealthCheckTimeout)
+	}
+}
+
+func TestLoad_HealthCheckMissingCommand(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "postgres"
+    health_check:
+      interval: 2
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for health check without command")
+	}
+	if !strings.Contains(err.Error(), "health check command is required") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }

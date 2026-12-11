@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,7 +190,7 @@ func TestApi_RemoveCommand(t *testing.T) {
 		t.Fatalf("expected 1 command before removal, got %d", len(cfg.Commands))
 	}
 
-	err = RemoveCommand(cfg, "to-remove")
+	err = RemoveCommand(cfg, "to-remove", false)
 	if err != nil {
 		t.Fatalf("RemoveCommand: %v", err)
 	}
@@ -200,7 +203,7 @@ func TestApi_RemoveCommand(t *testing.T) {
 func TestApi_RemoveCommand_NotFound(t *testing.T) {
 	cfg := NewConfig()
 
-	err := RemoveCommand(cfg, "nonexistent")
+	err := RemoveCommand(cfg, "nonexistent", false)
 	if err == nil {
 		t.Fatal("expected error for removing nonexistent command")
 	}
@@ -298,6 +301,207 @@ func TestApi_Runner_ContextCancelled(t *testing.T) {
 	}
 }
 
+func TestApi_Validate(t *testing.T) {
+	cfg := NewConfig()
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("expected valid empty config, got %v", err)
+	}
+
+	err := AddCommand(cfg, Command{Name: "", Cmd: "sleep"})
+	if err == nil {
+		t.Fatal("expected error for missing command name")
+	}
+	cfg.Commands = append(cfg.Commands, Command{Name: "", Cmd: "sleep"})
+	if err := Validate(cfg); err == nil {
+		t.Fatal("expected validation to fail for config with invalid command")
+	}
+}
+
+func TestApi_Order(t *testing.T) {
+	cfg := NewConfig()
+	for _, cmd := range []Command{
+		{Name: "first", Cmd: "sleep", Args: StringOrList{"1"}},
+		{Name: "second", Cmd: "sleep", Args: StringOrList{"1"}, DependsOn: StringOrList{"first"}},
+		{Name: "third", Cmd: "sleep", Args: StringOrList{"1"}, DependsOn: StringOrList{"second"}},
+	} {
+		if err := AddCommand(cfg, cmd); err != nil {
+			t.Fatalf("AddCommand: %v", err)
+		}
+	}
+
+	order, err := Order(cfg)
+	if err != nil {
+		t.Fatalf("Order: %v", err)
+	}
+	if len(order) != 3 {
+		t.Fatalf("expected 3 ordered commands, got %d", len(order))
+	}
+	if order[0] != "first" || order[1] != "second" || order[2] != "third" {
+		t.Errorf("unexpected order: %v", order)
+	}
+
+	cyclic := NewConfig()
+	cyclic.Commands = []Command{
+		{Name: "a", Cmd: "sleep", DependsOn: StringOrList{"b"}},
+		{Name: "b", Cmd: "sleep", DependsOn: StringOrList{"a"}},
+	}
+	if _, err := Order(cyclic); err == nil {
+		t.Fatal("expected error for cyclic dependencies")
+	}
+}
+
+func TestApi_Runner_WithWriter(t *testing.T) {
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "sleep-1",
+		Cmd:    "sleep",
+		Args:   StringOrList{"1"},
+		Detach: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	var buf bytes.Buffer
+	runner := NewRunner(cfg, WithWriter(&buf))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := buf.String()
+	if !strings.Contains(got, "sleep-1") {
+		t.Errorf("expected logs to mention the command, got %q", got)
+	}
+}
+
+func TestApi_Runner_DefaultLoggerDiscards(t *testing.T) {
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "sleep-1",
+		Cmd:    "sleep",
+		Args:   StringOrList{"1"},
+		Detach: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestApi_Runner_Callbacks(t *testing.T) {
+	cfg := NewConfig()
+	for _, name := range []string{"first", "second"} {
+		if err := AddCommand(cfg, Command{
+			Name:   name,
+			Cmd:    "sh",
+			Args:   StringOrList{"-c", "exit 0"},
+			Detach: boolPtr(false),
+		}); err != nil {
+			t.Fatalf("AddCommand: %v", err)
+		}
+	}
+
+	var mutex sync.Mutex
+	var started, stopped []string
+	runner := NewRunner(cfg,
+		WithStartCallback(func(name string) {
+			mutex.Lock()
+			started = append(started, name)
+			mutex.Unlock()
+		}),
+		WithStopCallback(func(name string) {
+			mutex.Lock()
+			stopped = append(stopped, name)
+			mutex.Unlock()
+		}),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(started) != 2 || len(stopped) != 2 {
+		t.Fatalf("expected 2 start and 2 stop events, got %d and %d", len(started), len(stopped))
+	}
+	for _, name := range []string{"first", "second"} {
+		if !containsString(started, name) {
+			t.Errorf("missing start event for %q, got %v", name, started)
+		}
+		if !containsString(stopped, name) {
+			t.Errorf("missing stop event for %q, got %v", name, stopped)
+		}
+	}
+}
+
+func TestApi_Runner_ConfigCopy(t *testing.T) {
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "sleep-1",
+		Cmd:    "sleep",
+		Args:   StringOrList{"1"},
+		Detach: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg)
+
+	// Changes to the caller's configuration after NewRunner must not affect
+	// the runner.
+	if err := AddCommand(cfg, Command{
+		Name:   "sleep-2",
+		Cmd:    "sleep",
+		Args:   StringOrList{"1"},
+		Detach: boolPtr(false),
+	}); err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	pids := runner.GetPIDs()
+	if len(pids) != 1 {
+		t.Errorf("expected 1 PID, got %d", len(pids))
+	}
+	if _, ok := pids["sleep-1"]; !ok {
+		t.Error("missing PID for sleep-1")
+	}
+	if _, ok := pids["sleep-2"]; ok {
+		t.Error("unexpected PID for sleep-2")
+	}
+}
+
 func boolPtr(b bool) *bool {
 	return &b
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, item := range haystack {
+		if item == needle {
+			return true
+		}
+	}
+
+	return false
 }

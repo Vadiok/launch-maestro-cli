@@ -3,8 +3,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,6 +20,24 @@ import (
 // Config represents the launch-maestro configuration loaded from a YAML file.
 type Config struct {
 	Commands []Command `yaml:"commands"`
+	// Warnings collected during validation (non-fatal issues such as ignored
+	// settings). Not serialized to YAML.
+	Warnings []string `yaml:"-"`
+}
+
+// Command represents a single command to launch.
+type Command struct {
+	Name        string            `yaml:"name"`
+	Cmd         string            `yaml:"cmd"`
+	Args        StringOrList      `yaml:"args,omitempty"`
+	Env         map[string]string `yaml:"env,omitempty"`
+	CWD         string            `yaml:"cwd,omitempty"`
+	Delay       DelaySeconds      `yaml:"delay,omitempty"`
+	Timeout     TimeoutSeconds    `yaml:"timeout,omitempty"`
+	DependsOn   StringOrList      `yaml:"depends_on,omitempty"`
+	HealthCheck *HealthCheck      `yaml:"health_check,omitempty"`
+	Detach      *bool             `yaml:"detach,omitempty"`
+	Shell       bool              `yaml:"shell,omitempty"`
 }
 
 // StringOrList accepts either a single string or an array of strings in YAML,
@@ -48,20 +68,6 @@ func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
 	}
 
 	return errInvalidStringOrListType
-}
-
-// Command represents a single command to launch.
-type Command struct {
-	Name      string            `yaml:"name"`
-	Cmd       string            `yaml:"cmd"`
-	Args      StringOrList      `yaml:"args,omitempty"`
-	Env       map[string]string `yaml:"env,omitempty"`
-	CWD       string            `yaml:"cwd,omitempty"`
-	Delay     DelaySeconds      `yaml:"delay,omitempty"`
-	Timeout   TimeoutSeconds    `yaml:"timeout,omitempty"`
-	DependsOn StringOrList      `yaml:"depends_on,omitempty"`
-	Detach    *bool             `yaml:"detach,omitempty"`
-	Shell     bool              `yaml:"shell,omitempty"`
 }
 
 // DelaySeconds represents a command launch delay in seconds, stored internally
@@ -122,23 +128,24 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 
 // Sentinel errors returned by the configuration parsing and validation.
 var (
-	errInvalidStringOrListType  = errors.New("invalid type: expected a string or a list of strings")
-	errInvalidDelayType         = errors.New("invalid delay type: expected a number or a string with seconds")
-	errInvalidTimeoutType       = errors.New("invalid timeout type: expected a number or a string with seconds")
-	errInvalidSecondsFormat     = errors.New("invalid seconds format")
-	errSecondsNotANumber        = errors.New("seconds must be a number")
-	errSecondsInfinite          = errors.New("seconds must be finite")
-	errSecondsNegative          = errors.New("seconds must be non-negative")
-	errCommandNameRequired      = errors.New("command name is required")
-	errCommandMissingExec       = errors.New("command is missing executable file (cmd)")
-	errDuplicateCommandName     = errors.New("duplicate command name")
-	errCommandCannotBeRemoved   = errors.New("command cannot be removed: other commands depend on it")
-	errCommandNotFound          = errors.New("command not found")
-	errCommandMissingName       = errors.New("command missing name")
-	errCommandDependsOnSelf     = errors.New("command depends on itself")
-	errCommandMissingDependency = errors.New("command dependency not found")
-	errDependencyCycle          = errors.New("cycle detected in dependencies")
-	errTopologicalIncomplete    = errors.New("cycle in dependencies (topological sort incomplete)")
+	errInvalidStringOrListType    = errors.New("invalid type: expected a string or a list of strings")
+	errInvalidDelayType           = errors.New("invalid delay type: expected a number or a string with seconds")
+	errInvalidTimeoutType         = errors.New("invalid timeout type: expected a number or a string with seconds")
+	errInvalidSecondsFormat       = errors.New("invalid seconds format")
+	errSecondsNotANumber          = errors.New("seconds must be a number")
+	errSecondsInfinite            = errors.New("seconds must be finite")
+	errSecondsNegative            = errors.New("seconds must be non-negative")
+	errCommandNameRequired        = errors.New("command name is required")
+	errCommandMissingExec         = errors.New("command is missing executable file (cmd)")
+	errHealthCheckCommandRequired = errors.New("health check command is required")
+	errDuplicateCommandName       = errors.New("duplicate command name")
+	errCommandCannotBeRemoved     = errors.New("command cannot be removed: other commands depend on it")
+	errCommandNotFound            = errors.New("command not found")
+	errCommandMissingName         = errors.New("command missing name")
+	errCommandDependsOnSelf       = errors.New("command depends on itself")
+	errCommandMissingDependency   = errors.New("command dependency not found")
+	errDependencyCycle            = errors.New("cycle detected in dependencies")
+	errTopologicalIncomplete      = errors.New("cycle in dependencies (topological sort incomplete)")
 )
 
 // parseSeconds parses a string into a number of seconds (float64),
@@ -187,6 +194,44 @@ func (d TimeoutSeconds) MarshalYAML() (interface{}, error) {
 	return float64(d.Duration) / float64(time.Second), nil
 }
 
+// HealthCheck configures readiness probing for a command. Commands that
+// depend on this command wait until its health check passes before they are
+// launched.
+type HealthCheck struct {
+	// Command is the command executed to probe readiness. It passes when it
+	// exits with code 0.
+	Command StringOrList `yaml:"command"`
+	// Interval is how often the health check command is run.
+	Interval DelaySeconds `yaml:"interval,omitempty"`
+	// Timeout is the maximum time to wait for the command to become ready.
+	Timeout TimeoutSeconds `yaml:"timeout,omitempty"`
+}
+
+// Default health check interval and timeout when health_check is configured
+// without them.
+const (
+	defaultHealthCheckInterval = time.Second
+	defaultHealthCheckTimeout  = 10 * time.Second
+)
+
+// unmarshalConfig decodes YAML into Config, rejecting unknown fields so that
+// typos (e.g. "depend_on" instead of "depends_on") are reported as errors
+// instead of being silently ignored.
+func unmarshalConfig(data []byte) (*Config, error) {
+	var cfg Config
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return &cfg, nil
+		}
+
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+
+	return &cfg, nil
+}
+
 // Load reads and parses a YAML configuration file from the given path.
 func Load(path string) (*Config, error) {
 	absPath, err := filepath.Abs(path)
@@ -200,19 +245,21 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read file %s: %w", absPath, err)
 	}
 
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	cfg, err := unmarshalConfig(data)
+	if err != nil {
+		return nil, err
 	}
 
-	if err := cfg.validate(); err != nil {
+	warnings, err := cfg.validate()
+	if err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
+	cfg.Warnings = warnings
 
 	cfg.resolveEnvVars()
 	cfg.setDefaults()
 
-	return &cfg, nil
+	return cfg, nil
 }
 
 // LoadRaw loads the configuration without expanding environment variables
@@ -230,19 +277,26 @@ func LoadRaw(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read file %s: %w", absPath, err)
 	}
 
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	cfg, err := unmarshalConfig(data)
+	if err != nil {
+		return nil, err
 	}
 
-	if err := cfg.validate(); err != nil {
+	warnings, err := cfg.validate()
+	if err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
+	cfg.Warnings = warnings
 
-	return &cfg, nil
+	return cfg, nil
 }
 
 // Save writes the configuration to a YAML file at the given path.
+// The file is written to a temporary file in the same directory and then
+// renamed atomically, so a crash mid-write cannot leave a corrupt config
+// file. The file is created with 0600 permissions because config files may
+// contain secrets (e.g. env values). Parent directories are created if
+// missing.
 func (c *Config) Save(path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -254,9 +308,32 @@ func (c *Config) Save(path string) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	//nolint:gosec // Configuration files are intentionally readable by other users.
-	if err := os.WriteFile(absPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to write config file %s: %w", absPath, err)
+	dir := filepath.Dir(absPath)
+	if err = os.MkdirAll(dir, 0750); err != nil {
+		return fmt.Errorf("failed to create directories %s: %w", dir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".launch-maestro-*.yaml")
+	if err != nil {
+		return fmt.Errorf("failed to create temp config file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		return fmt.Errorf("failed to write temp config file %s: %w", tmpName, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temp config file %s: %w", tmpName, err)
+	}
+	if err := os.Chmod(tmpName, 0600); err != nil {
+		return fmt.Errorf("failed to set permissions on %s: %w", tmpName, err)
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return fmt.Errorf("failed to save config file %s: %w", absPath, err)
 	}
 
 	return nil
@@ -278,7 +355,7 @@ func (c *Config) AddCommand(cmd Command) error {
 
 	c.Commands = append(c.Commands, cmd)
 
-	if err := c.validate(); err != nil {
+	if _, err := c.validate(); err != nil {
 		c.Commands = c.Commands[:len(c.Commands)-1]
 
 		return err
@@ -288,19 +365,25 @@ func (c *Config) AddCommand(cmd Command) error {
 }
 
 // RemoveCommand removes a command by name. It returns an error if no command
-// with the given name exists, or if other commands depend on it.
-func (c *Config) RemoveCommand(name string) error {
-	// Check whether other commands depend on the one being removed.
-	var dependents []string
-	for _, cmd := range c.Commands {
-		for _, dep := range cmd.DependsOn {
-			if dep == name {
-				dependents = append(dependents, cmd.Name)
+// with the given name exists, or if other commands depend on it and cascade
+// is not enabled. With cascade, the command and all commands that depend on
+// it (directly or transitively) are removed.
+func (c *Config) RemoveCommand(name string, cascade bool) error {
+	dependents := c.dependentsOf(name)
+	if len(dependents) > 0 {
+		if !cascade {
+			return errCommandCannotBeRemoved
+		}
+		// Remove dependents recursively. A dependent may already have been
+		// removed by an earlier cascade step (shared subtrees), skip those.
+		for _, dependent := range dependents {
+			if c.GetCommand(dependent) == nil {
+				continue
+			}
+			if err := c.RemoveCommand(dependent, true); err != nil {
+				return err
 			}
 		}
-	}
-	if len(dependents) > 0 {
-		return errCommandCannotBeRemoved
 	}
 
 	for i, cmd := range c.Commands {
@@ -314,34 +397,96 @@ func (c *Config) RemoveCommand(name string) error {
 	return errCommandNotFound
 }
 
-func (c *Config) validate() error {
+// dependentsOf returns the names of commands that directly depend on the
+// command with the given name.
+func (c *Config) dependentsOf(name string) []string {
+	var dependents []string
+	for _, cmd := range c.Commands {
+		for _, dep := range cmd.DependsOn {
+			if dep == name {
+				dependents = append(dependents, cmd.Name)
+			}
+		}
+	}
+
+	return dependents
+}
+
+// Validate checks the configuration and returns non-fatal warnings together
+// with any validation error. Warnings describe issues that do not block
+// execution, such as settings that have no effect.
+func (c *Config) Validate() ([]string, error) {
+	return c.validate()
+}
+
+// validate checks the configuration and returns non-fatal warnings together
+// with any validation error. Warnings describe issues that do not block
+// execution, such as settings that have no effect.
+func (c *Config) validate() ([]string, error) {
+	c.Warnings = nil
+
 	names := make(map[string]int)
 	for idx, cmd := range c.Commands {
-		if cmd.Name == "" {
-			return errCommandMissingName
+		warnings, err := c.validateCommand(idx, cmd, names)
+		if err != nil {
+			return nil, err
 		}
-		if cmd.Cmd == "" {
-			return errCommandMissingExec
-		}
-		if _, ok := names[cmd.Name]; ok {
-			return errDuplicateCommandName
-		}
-		names[cmd.Name] = idx
+		c.Warnings = append(c.Warnings, warnings...)
 	}
 
 	if err := c.checkSelfDependencies(); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := c.validateDependencies(); err != nil {
-		return err
+		return nil, err
 	}
 
 	if hasCycle(c.Commands) {
-		return errDependencyCycle
+		return nil, errDependencyCycle
 	}
 
-	return nil
+	return c.Warnings, nil
+}
+
+// validateCommand validates a single command and returns non-fatal warnings
+// for settings that have no effect. The names map is used to detect
+// duplicate command names.
+func (c *Config) validateCommand(idx int, cmd Command, names map[string]int) ([]string, error) {
+	if cmd.Name == "" {
+		return nil, errCommandMissingName
+	}
+	if cmd.Cmd == "" {
+		return nil, errCommandMissingExec
+	}
+	if _, ok := names[cmd.Name]; ok {
+		return nil, errDuplicateCommandName
+	}
+	names[cmd.Name] = idx
+
+	var warnings []string
+	if warning := timeoutIgnoredWhenDetached(cmd); warning != "" {
+		warnings = append(warnings, warning)
+	}
+
+	if cmd.HealthCheck != nil && len(cmd.HealthCheck.Command) == 0 {
+		return nil, errHealthCheckCommandRequired
+	}
+
+	return warnings, nil
+}
+
+// timeoutIgnoredWhenDetached returns a warning when a command sets a timeout
+// while running detached, in which case the timeout has no effect. An empty
+// string means there is no warning. Detach is the default, so an unset
+// detach counts as detached.
+func timeoutIgnoredWhenDetached(cmd Command) string {
+	detached := cmd.Detach == nil || *cmd.Detach
+	if cmd.Timeout.Duration > 0 && detached {
+		return fmt.Sprintf("command %q: timeout is ignored when detach is true", cmd.Name)
+	}
+
+	return ""
 }
 
 // checkSelfDependencies returns an error if any command depends on itself.
@@ -446,6 +591,14 @@ func (c *Config) setDefaults() {
 		}
 		if cmd.Env == nil {
 			cmd.Env = make(map[string]string)
+		}
+		if cmd.HealthCheck != nil {
+			if cmd.HealthCheck.Interval.Duration == 0 {
+				cmd.HealthCheck.Interval.Duration = defaultHealthCheckInterval
+			}
+			if cmd.HealthCheck.Timeout.Duration == 0 {
+				cmd.HealthCheck.Timeout.Duration = defaultHealthCheckTimeout
+			}
 		}
 	}
 }

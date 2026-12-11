@@ -26,6 +26,17 @@ var errStopGraceExpired = errors.New("stop grace period expired")
 // tracked process.
 var errCommandNotTracked = errors.New("command is not tracked: no running process")
 
+// IsProcessRunning reports whether the process with pid exists and is not a
+// zombie. A pid less than or equal to zero is not running. A process owned
+// by another user counts as running.
+func IsProcessRunning(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+
+	return !processGone(pid)
+}
+
 // PIDStore persists PIDs of detached processes so they can be stopped after
 // the CLI has exited. PIDs are keyed by command name.
 type PIDStore struct {

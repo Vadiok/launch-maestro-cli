@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,6 +252,97 @@ commands:
 	}
 }
 
+func TestLauncher_LaunchAll_WithHealthCheck(t *testing.T) {
+	// The health check probe is not ready immediately, so the dependent
+	// command must wait for the probe to pass before it is launched.
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    detach: true
+    health_check:
+      command: ["sh", "-c", "sleep 0.2 && exit 0"]
+      interval: 0.05
+      timeout: 2
+  - name: "migrations"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    depends_on: ["db"]
+    detach: true
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launch := New(logger.New(), cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("dependent started before health check passed: %v", elapsed)
+	}
+
+	pids := launch.GetPIDs()
+	if len(pids) != 2 {
+		t.Errorf("expected 2 PIDs, got %d", len(pids))
+	}
+	if _, ok := pids["migrations"]; !ok {
+		t.Error("dependent was not started after health check passed")
+	}
+}
+
+func TestLauncher_LaunchAll_HealthCheckFails(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    detach: true
+    health_check:
+      command: ["sh", "-c", "exit 1"]
+      interval: 0.05
+      timeout: 0.3
+  - name: "migrations"
+    cmd: "sleep"
+    args: ["100"]
+    depends_on: ["db"]
+    detach: false
+`
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	defer cancel()
+
+	err := launch.LaunchAll(ctx)
+	if err == nil {
+		t.Fatal("expected health check failure error")
+	}
+	if !strings.Contains(err.Error(), "health check") {
+		t.Errorf("expected health check error, got %v", err)
+	}
+
+	pids := launch.GetPIDs()
+	if _, ok := pids["migrations"]; ok {
+		t.Error("dependent started although health check failed")
+	}
+	if _, ok := pids["db"]; !ok {
+		t.Error("missing PID for db")
+	}
+}
+
 func TestLauncher_LaunchAll_DependsOnOrder(t *testing.T) {
 	// With working depends_on the commands must run sequentially.
 	// Without it they would all run in parallel.
@@ -421,4 +514,59 @@ func assertPIDStoreEntryRemoved(t *testing.T, pidFile, name string) {
 	if _, ok := remaining[name]; ok {
 		t.Errorf("pid store still contains %q after stop", name)
 	}
+}
+
+func TestLauncher_StartStopCallbacks(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "first"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    detach: false
+  - name: "second"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    detach: false
+`
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	defer cancel()
+
+	var mutex sync.Mutex
+	var started, stopped []string
+	launch.OnStart(func(name string) {
+		mutex.Lock()
+		started = append(started, name)
+		mutex.Unlock()
+	})
+	launch.OnStop(func(name string) {
+		mutex.Lock()
+		stopped = append(stopped, name)
+		mutex.Unlock()
+	})
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	if len(started) != 2 || len(stopped) != 2 {
+		t.Fatalf("expected 2 start and 2 stop events, got %d and %d", len(started), len(stopped))
+	}
+	for _, name := range []string{"first", "second"} {
+		if !contains(started, name) {
+			t.Errorf("missing start event for %q, got %v", name, started)
+		}
+		if !contains(stopped, name) {
+			t.Errorf("missing stop event for %q, got %v", name, stopped)
+		}
+	}
+}
+
+func contains(haystack []string, needle string) bool {
+	for _, item := range haystack {
+		if item == needle {
+			return true
+		}
+	}
+
+	return false
 }

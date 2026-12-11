@@ -107,7 +107,7 @@ launch-maestro-v2/
 ├── config.example.yaml    # Example configuration
 ├── bin/                   # Build output (gitignored)
 ├── cmd/
-│   └── launch-maestro/    # CLI entry point
+│   └── launch-maestro-cli/    # CLI entry point
 │       └── main.go
 ├── internal/
 │   ├── config/            # Config package (exported types)

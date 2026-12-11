@@ -54,6 +54,8 @@ cmd/
 | Linting Configuration, Enabled/Disabled Linters | [.agents/linting-config.md](.agents/linting-config.md) |
 | Contribution Guidelines, PR Process | [.agents/contributing.md](.agents/contributing.md) |
 | Quick Reference Cheat Sheet | [.agents/quick-reference.md](.agents/quick-reference.md) |
+| Process Management (PIDStore, stop) | [.agents/process-management.md](.agents/process-management.md) |
+| Public API Package | [.agents/api-package.md](.agents/api-package.md) |
 
 ---
 

@@ -5,6 +5,8 @@ package api
 
 import (
 	"context"
+	"io"
+	"log/slog"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/launcher"
@@ -42,6 +44,33 @@ func SaveConfig(cfg *Config, path string) error {
 	return cfg.Save(path)
 }
 
+// Validate checks the configuration and returns an error if it is invalid
+// (for example, a missing command name, a duplicate name, an unknown
+// dependency or a dependency cycle). Non-fatal warnings are ignored; use
+// config.Load to inspect them.
+func Validate(cfg *Config) error {
+	_, err := cfg.Validate()
+
+	return err
+}
+
+// Order returns the command names in launch order, so that dependencies come
+// before the commands that depend on them. It returns an error if a
+// dependency cycle is detected. It does not start any process.
+func Order(cfg *Config) ([]string, error) {
+	ordered, err := cfg.TopologicalOrder()
+	if err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(ordered))
+	for _, cmd := range ordered {
+		names = append(names, cmd.Name)
+	}
+
+	return names, nil
+}
+
 // AddCommand appends a command to the configuration and validates the result.
 // It returns an error if the name or cmd is missing, if a command with the
 // same name already exists, or if the dependencies are invalid.
@@ -49,22 +78,98 @@ func AddCommand(cfg *Config, cmd Command) error {
 	return cfg.AddCommand(cmd)
 }
 
-// RemoveCommand removes a command by name from the configuration.
-// It returns an error if no command with the given name exists.
-func RemoveCommand(cfg *Config, name string) error {
-	return cfg.RemoveCommand(name)
+// RemoveCommand removes a command by name from the configuration. When
+// cascade is true, all commands that depend on the removed command (directly
+// or transitively) are removed as well.
+func RemoveCommand(cfg *Config, name string, cascade bool) error {
+	return cfg.RemoveCommand(name, cascade)
+}
+
+// RunnerOption configures a Runner.
+type RunnerOption func(*Runner)
+
+// WithLogger sets the logger used by the runner. By default the runner logs
+// to io.Discard. Use this to route logs to a GUI or another consumer.
+func WithLogger(log *slog.Logger) RunnerOption {
+	return func(r *Runner) {
+		r.logger = log
+	}
+}
+
+// WithWriter sets the writer for the runner's logger. It has no effect when
+// WithLogger is also given. By default the runner logs to io.Discard.
+func WithWriter(w io.Writer) RunnerOption {
+	return func(r *Runner) {
+		r.withWriter = w
+	}
+}
+
+// WithPIDStore configures the runner to persist PIDs of detached processes
+// to the given file, so they can be stopped after the runner exits. It is
+// required for Stop and StopAll.
+func WithPIDStore(path string) RunnerOption {
+	return func(r *Runner) {
+		r.pidStorePath = path
+	}
+}
+
+// WithStartCallback sets a callback invoked when a command's process has
+// been started. It is useful for UI progress.
+func WithStartCallback(f func(name string)) RunnerOption {
+	return func(r *Runner) {
+		r.onStart = f
+	}
+}
+
+// WithStopCallback sets a callback invoked when a command's process has
+// finished. It is useful for UI progress.
+func WithStopCallback(f func(name string)) RunnerOption {
+	return func(r *Runner) {
+		r.onStop = f
+	}
 }
 
 // Runner runs commands from a configuration.
 type Runner struct {
-	launcher *launcher.Launcher
+	logger       *slog.Logger
+	withWriter   io.Writer
+	pidStorePath string
+	onStart      func(name string)
+	onStop       func(name string)
+	launcher     *launcher.Launcher
 }
 
-// NewRunner creates a new Runner for the given configuration.
-func NewRunner(cfg *Config) *Runner {
-	return &Runner{
-		launcher: launcher.New(logger.New(), cfg),
+// NewRunner creates a new Runner for the given configuration. The runner
+// stores a copy of the configuration so that later changes to the caller's
+// configuration do not affect a running runner. By default the runner logs
+// to io.Discard.
+func NewRunner(cfg *Config, opts ...RunnerOption) *Runner {
+	runner := &Runner{
+		withWriter: io.Discard,
 	}
+	for _, opt := range opts {
+		opt(runner)
+	}
+
+	log := runner.logger
+	if log == nil {
+		log = logger.New(logger.WithWriter(runner.withWriter))
+	}
+
+	launcherOpts := []launcher.Option{}
+	if runner.pidStorePath != "" {
+		launcherOpts = append(launcherOpts, launcher.WithPIDStore(runner.pidStorePath))
+	}
+
+	runner.launcher = launcher.New(log, copyConfig(cfg), launcherOpts...)
+	if runner.onStart != nil {
+		runner.launcher.OnStart(runner.onStart)
+	}
+	if runner.onStop != nil {
+		runner.launcher.OnStop(runner.onStop)
+	}
+
+	return runner
 }
 
 // Run launches all commands from the configuration.
@@ -76,4 +181,45 @@ func (r *Runner) Run(ctx context.Context) error {
 // GetPIDs returns the PIDs of the started processes.
 func (r *Runner) GetPIDs() map[string]int {
 	return r.launcher.GetPIDs()
+}
+
+// Stop stops the detached process tracked under name.
+func (r *Runner) Stop(ctx context.Context, name string) error {
+	return r.launcher.Stop(ctx, name)
+}
+
+// StopAll stops all detached processes tracked by the runner.
+func (r *Runner) StopAll(ctx context.Context) error {
+	return r.launcher.StopAll(ctx)
+}
+
+// copyConfig returns a deep copy of cfg so the runner is not affected by
+// changes to the caller's configuration after NewRunner returns. Slices,
+// maps and pointers reachable from the commands are copied as well.
+func copyConfig(cfg *Config) *Config {
+	cfgCopy := *cfg
+	cfgCopy.Commands = make([]config.Command, len(cfg.Commands))
+	for idx, cmd := range cfg.Commands {
+		cfgCopy.Commands[idx] = cmd
+		if cmd.Env != nil {
+			cfgCopy.Commands[idx].Env = make(map[string]string, len(cmd.Env))
+			for k, v := range cmd.Env {
+				cfgCopy.Commands[idx].Env[k] = v
+			}
+		}
+		cfgCopy.Commands[idx].Args = append([]string(nil), cmd.Args...)
+		cfgCopy.Commands[idx].DependsOn = append([]string(nil), cmd.DependsOn...)
+		if cmd.Detach != nil {
+			detach := *cmd.Detach
+			cfgCopy.Commands[idx].Detach = &detach
+		}
+		if cmd.HealthCheck != nil {
+			healthCheck := *cmd.HealthCheck
+			healthCheck.Command = append([]string(nil), cmd.HealthCheck.Command...)
+			cfgCopy.Commands[idx].HealthCheck = &healthCheck
+		}
+	}
+	cfgCopy.Warnings = append([]string(nil), cfg.Warnings...)
+
+	return &cfgCopy
 }

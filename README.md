@@ -5,13 +5,15 @@ Console utility for parallel command execution from YAML configuration. It launc
 ## Features
 
 - **Parallel execution** — commands run simultaneously taking dependencies into account
-- **Dependencies** — set order via `depends_on` (topological sort)
+- **Dependencies** — set order via `depends_on` (topological sort), optionally waiting for readiness via `health_check`
+- **Health checks** — `depends_on` waits until a `health_check` probe succeeds, not just until the process starts
 - **Delays** — `delay` before launching each command
 - **Timeouts** — `timeout` for commands not running detached
 - **Environment variables** — support for `${VAR}` and `$VAR` in config
 - **Working directory** — `cwd` for each command
 - **Shell mode** — `shell: true` for pipelines and complex commands
 - **Detached mode** — `detach: true` (default) launches processes detached from terminal
+- **Strict config parsing** — unknown YAML fields are rejected; non-fatal problems are reported as warnings
 
 ## Installation
 
@@ -32,9 +34,16 @@ make build
 # Run commands from a YAML configuration file
 launch-maestro-cli -config config.yaml
 launch-maestro-cli -config /path/to/config.yaml
-launch-maestro-cli -version
 
-# Configuration management
+# When -config is omitted, ./launch-maestro.yaml is used
+launch-maestro-cli
+
+# Show version (flag or subcommand)
+launch-maestro-cli -version
+launch-maestro-cli version
+
+# Configuration management (all subcommands honor the global -config flag
+# or their own -config flag; both default to ./launch-maestro.yaml)
 
 # Create a new empty config file (defaults to launch-maestro.yaml)
 launch-maestro-cli init
@@ -43,27 +52,51 @@ launch-maestro-cli init -config my-config.yaml
 launch-maestro-cli init -config config.yaml --force
 
 # Add a command to an existing config
-launch-maestro-cli add -config config.yaml -name "my-app" -cmd "./my-app" --args "--port,8080" --delay 1 --detach=false
-launch-maestro-cli add -config config.yaml -name "migrations" -cmd "goose" -args "up" --depends_on "database" --timeout 30
+launch-maestro-cli add -config config.yaml -name "my-app" -cmd "./my-app" --args "--port 8080" --delay 1 --detach=false
+launch-maestro-cli add -config config.yaml -name "migrations" -cmd "goose" --args "up" --depends_on "database" --timeout 30
+
+# List configured commands
+launch-maestro-cli list -config config.yaml
+
+# Validate a config file without launching anything
+launch-maestro-cli validate -config config.yaml
 
 # Remove a command from a config by name
 launch-maestro-cli remove -config config.yaml -name "my-app"
+# Also remove commands that depend on "my-app"
+launch-maestro-cli remove -config config.yaml -name "my-app" --cascade
+
+# Show which detached processes tracked by the PID file are still running
+launch-maestro-cli status -config config.yaml
 
 # Stop a detached command by name
 launch-maestro-cli stop -config config.yaml -name "my-app"
 
-# Stop all detached commands from the config
+# Stop all detached commands recorded in the PID file
 launch-maestro-cli stop-all -config config.yaml
 ```
+
+### Global `-config` flag
+
+The global `-config` flag can be placed before the subcommand. Subcommands
+inherit it unless they define their own `-config`:
+
+```bash
+# Equivalent:
+launch-maestro-cli -config config.yaml list
+launch-maestro-cli list -config config.yaml
+```
+
+If neither is provided, `./launch-maestro.yaml` is used.
 
 ### `add` command flags
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `-config` | string | required | Path to YAML configuration file |
+| `-config` | string | global `-config` or `./launch-maestro.yaml` | Path to YAML configuration file |
 | `-name` | string | required | Unique command name |
 | `-cmd` | string | required | Executable file or command |
-| `-args` | string | | Command arguments (single value or comma-separated list) |
+| `-args` | string | | Command arguments, parsed shell-like (quotes and backslashes supported, e.g. `--args '--msg "hello world"'`) |
 | `--delay` | number (seconds) | | Launch delay in seconds (fractions allowed, e.g. `0.5`) |
 | `--timeout` | number (seconds) | | Execution timeout in seconds (for `detach: false`) |
 | `--detach` | bool | `true` | Run in background |
@@ -72,18 +105,34 @@ launch-maestro-cli stop-all -config config.yaml
 | `-cwd` | string | | Working directory |
 | `--depends_on` | string | | Dependency names, comma-separated |
 
-### `stop` command flags
+Note: unlike `depends_on`, `--args` is not comma-separated. A comma is a literal
+character; use shell-style quoting for arguments containing spaces, e.g.
+`--args '--tags "a, b" --verbose'`.
 
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `-config` | string | ✓ | Path to YAML configuration file |
-| `-name` | string | ✓ | Command name to stop |
+### `remove` command flags
 
-### `stop-all` command flags
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `-config` | string | global `-config` or `./launch-maestro.yaml` | Path to YAML configuration file |
+| `-name` | string | required | Unique command name to remove |
+| `--cascade` | bool | `false` | Also remove commands that depend on the removed command (directly or transitively) |
 
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `-config` | string | ✓ | Path to YAML configuration file |
+### `status` command
+
+Reads the PID file (`<config>.pids.json`, written when commands are launched) and
+reports each tracked process as `running` or `stopped`. Entries for processes
+that are no longer running are removed from the PID file.
+
+### `stop` / `stop-all` commands
+
+Stop detached processes recorded in the PID file. `stop` targets one command
+by name; `stop-all` stops everything recorded for the config. Processes are
+sent `SIGTERM` first and escalated to `SIGKILL` after a grace period.
+
+### `validate` command
+
+Parses the config, reports unknown fields and validation errors, and prints
+warnings for settings that have no effect. Exits non-zero on invalid configs.
 
 ## Configuration
 
@@ -101,20 +150,61 @@ commands:
     detach: true
 ```
 
+Unknown fields (e.g. `depend_on` instead of `depends_on`) are rejected with an
+error. Settings that have no effect produce warnings, for example a `timeout`
+on a detached command (detached is the default, so it counts as a warning
+unless `detach: false` is set explicitly).
+
+Config files are written atomically (temporary file + rename) with `0600`
+permissions, since they may contain secrets in `env`.
+
 ### Command fields
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | ✓ | Unique command name |
 | `cmd` | string | ✓ | Executable file or command |
-| `args` | []string | | Command arguments |
+| `args` | []string | | Command arguments (a single string or a list) |
 | `delay` | number (seconds) | | Delay before launch in seconds (fractions allowed, e.g. `0.5`, `1.25`) |
 | `timeout` | number (seconds) | | Execution timeout in seconds (fractions allowed, e.g. `0.5`, `1.25`) (for `detach: false`) |
 | `depends_on` | []string | | Command names that must launch first |
+| `health_check` | object | | Probe used to decide when the command is *ready* (see below) |
 | `env` | map[string]string | | Environment variables |
 | `cwd` | string | | Working directory |
 | `detach` | bool | | Run in background (default `true`) |
 | `shell` | bool | | Run via shell (default `false`) |
+
+### Health checks
+
+`depends_on` waits until the dependency has *started*. Add a `health_check` to
+wait until it is actually *ready* (accepting connections, migrations applied, …)
+before launching dependent commands:
+
+```yaml
+commands:
+  - name: "database"
+    cmd: "postgres"
+    health_check:
+      command: ["pg_isready", "-h", "localhost"]   # or a single string: "pg_isready"
+      interval: 1    # seconds between probes (default 1)
+      timeout: 10    # seconds to wait for readiness (default 10)
+
+  - name: "migrations"
+    cmd: "goose"
+    args: ["up"]
+    depends_on: ["database"]
+```
+
+The probe command is executed directly (not via a shell) and is considered
+successful when it exits with code 0. If the probe does not succeed within
+`timeout`, the command is marked as failed and dependent commands are not
+launched.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `health_check.command` | string or list of strings | ✓ | Probe command (argv). A single string is executed as the binary name |
+| `health_check.interval` | number (seconds) | | Seconds between probes (default `1`) |
+| `health_check.timeout` | number (seconds) | | Seconds to wait for readiness before failing (default `10`) |
 
 ### Example with dependencies
 

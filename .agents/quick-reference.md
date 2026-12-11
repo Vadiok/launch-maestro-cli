@@ -28,14 +28,15 @@ internal/logger/              # slog wrapper, JSON output
 ```go
 // Config (internal/config/config.go)
 type Command struct {
-    Name      string            `yaml:"name"`
-    Cmd       string            `yaml:"cmd"`
-    Args      []string          `yaml:"args,omitempty"`
-    Env       map[string]string `yaml:"env,omitempty"`
-    CWD       string            `yaml:"cwd,omitempty"`
-    Delay     Duration          `yaml:"delay,omitempty"`
-    Timeout   Duration          `yaml:"timeout,omitempty"`
-    DependsOn []string          `yaml:"depends_on,omitempty"`
+    Name        string            `yaml:"name"`
+	Cmd         string            `yaml:"cmd"`
+	Args        StringOrList      `yaml:"args,omitempty"`
+	Env         map[string]string `yaml:"env,omitempty"`
+	CWD         string            `yaml:"cwd,omitempty"`
+	Delay       DelaySeconds      `yaml:"delay,omitempty"`
+	Timeout     TimeoutSeconds    `yaml:"timeout,omitempty"`
+	DependsOn   StringOrList      `yaml:"depends_on,omitempty"`
+    HealthCheck HealthCheck       `yaml:"health_check,omitempty"`
     Detach    bool              `yaml:"detach,omitempty"`  // default: true
     Shell     bool              `yaml:"shell,omitempty"`   // default: false
 }

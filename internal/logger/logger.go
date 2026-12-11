@@ -2,7 +2,6 @@
 package logger
 
 import (
-	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -14,102 +13,131 @@ var (
 	once          sync.Once
 )
 
-// getDefaultLogger returns the default logger, initializing it on first call.
-func getDefaultLogger() *slog.Logger {
+// Default returns the package-level default logger, initialized on first call.
+// It writes JSON records to stderr at the Info level. It is safe for
+// concurrent use and is shared by the package-level Debug/Info/Warn/Error
+// helpers. Library consumers that need an independent or customized logger
+// should use New instead.
+func Default() *slog.Logger {
 	once.Do(func() {
-		defaultLogger = newLogger(os.Stderr, nil)
+		defaultLogger = newLogger(os.Stderr, slog.LevelInfo, JSONFormat, nil)
 	})
 
 	return defaultLogger
 }
 
-// New creates a logger from the default logger, applying the given options.
+// Format selects the encoding used to write log records.
+type Format int
+
+const (
+	// JSONFormat encodes log records as JSON. It is the default format.
+	JSONFormat Format = iota
+	// TextFormat encodes log records as plain text, which is more convenient
+	// for local debugging during development.
+	TextFormat
+)
+
+// loggerConfig holds the effective settings used to build a logger.
+type loggerConfig struct {
+	writer io.Writer
+	level  slog.Level
+	format Format
+	attrs  []any
+}
+
+// Option customizes a logger created by New. Options compose: applying
+// WithWriter does not discard the level, format or fields set by earlier
+// options, and every call to New builds a fresh logger without touching the
+// package default logger.
+type Option func(*loggerConfig)
+
+// New creates an independent logger from the given options. The default
+// logger (stderr, JSON, Info level) is used for any setting that is not
+// configured explicitly.
 func New(opts ...Option) *slog.Logger {
-	logger := getDefaultLogger()
+	cfg := loggerConfig{
+		writer: os.Stderr,
+		level:  slog.LevelInfo,
+		format: JSONFormat,
+	}
+
 	for _, opt := range opts {
-		logger = opt(logger)
+		opt(&cfg)
 	}
 
-	return logger
+	return newLogger(cfg.writer, cfg.level, cfg.format, cfg.attrs)
 }
 
-func newLogger(w io.Writer, opts *slog.HandlerOptions) *slog.Logger {
-	handler := slog.NewJSONHandler(w, opts)
-
-	return slog.New(handler)
-}
-
-// Option customizes a logger created by New.
-type Option func(*slog.Logger) *slog.Logger
-
-// WithLevel sets the minimum log level. Records below the given level
-// are discarded.
-func WithLevel(level slog.Level) Option {
-	return func(l *slog.Logger) *slog.Logger {
-		return slog.New(levelFilter{
-			Handler: l.Handler(),
-			level:   level,
-		})
-	}
-}
-
-// levelFilter wraps a slog.Handler and filters out records below the configured level.
-type levelFilter struct {
-	slog.Handler
-	level slog.Level
-}
-
-func (f levelFilter) Enabled(_ context.Context, record slog.Level) bool {
-	return record >= f.level
-}
-
-func (f levelFilter) Handle(ctx context.Context, record slog.Record) error {
-	return f.Handler.Handle(ctx, record)
-}
-
-func (f levelFilter) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return levelFilter{Handler: f.Handler.WithAttrs(attrs), level: f.level}
-}
-
-func (f levelFilter) WithGroup(name string) slog.Handler {
-	return levelFilter{Handler: f.Handler.WithGroup(name), level: f.level}
-}
-
-// WithWriter returns an Option that writes logs to the given writer.
+// WithWriter returns an Option that writes logs to the given writer. The
+// level, format and fields configured by other options are preserved.
 func WithWriter(w io.Writer) Option {
-	return func(_ *slog.Logger) *slog.Logger {
-		return slog.New(slog.NewJSONHandler(w, nil))
+	return func(cfg *loggerConfig) {
+		cfg.writer = w
+	}
+}
+
+// WithLevel returns an Option that sets the minimum log level. Records below
+// the given level are discarded.
+func WithLevel(level slog.Level) Option {
+	return func(cfg *loggerConfig) {
+		cfg.level = level
+	}
+}
+
+// WithFormat returns an Option that selects the log encoding: "json" (the
+// default) or "text". An unknown value falls back to JSON.
+func WithFormat(format string) Option {
+	return func(cfg *loggerConfig) {
+		switch format {
+		case "text":
+			cfg.format = TextFormat
+		case "json", "":
+			cfg.format = JSONFormat
+		}
 	}
 }
 
 // WithFields returns an Option that adds the given fields to all log records.
 func WithFields(fields map[string]any) Option {
-	return func(logger *slog.Logger) *slog.Logger {
-		args := make([]any, 0, len(fields)*2)
+	return func(cfg *loggerConfig) {
 		for k, v := range fields {
-			args = append(args, k, v)
+			cfg.attrs = append(cfg.attrs, k, v)
 		}
-
-		return logger.With(args...)
 	}
+}
+
+func newLogger(w io.Writer, level slog.Level, format Format, attrs []any) *slog.Logger {
+	var handler slog.Handler
+	if format == TextFormat {
+		handler = slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})
+	} else {
+		handler = slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})
+	}
+
+	log := slog.New(handler)
+	if len(attrs) > 0 {
+		log = log.With(attrs...)
+	}
+
+	return log
 }
 
 // Debug writes a debug-level record to the default logger.
 func Debug(msg string, args ...any) {
-	getDefaultLogger().Debug(msg, args...)
+	Default().Debug(msg, args...)
 }
 
 // Info writes an info-level record to the default logger.
 func Info(msg string, args ...any) {
-	getDefaultLogger().Info(msg, args...)
+	Default().Info(msg, args...)
 }
 
 // Warn writes a warn-level record to the default logger.
 func Warn(msg string, args ...any) {
-	getDefaultLogger().Warn(msg, args...)
+	Default().Warn(msg, args...)
 }
 
 // Error writes an error-level record to the default logger.
 func Error(msg string, args ...any) {
-	getDefaultLogger().Error(msg, args...)
+	Default().Error(msg, args...)
 }

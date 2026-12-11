@@ -79,4 +79,4 @@ Report security vulnerabilities privately via email to maintainers. Do not open 
 
 ## License
 
-By contributing, you agree your contributions will be licensed under the MIT License.
+By contributing, you agree your contributions will be licensed under the GNU General Public License v3.0.

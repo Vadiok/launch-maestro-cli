@@ -65,3 +65,18 @@ commands:
       PATH: "$HOME/.local/bin:$PATH"
     cwd: "$HOME/projects/my-app"
     detach: true
+
+  # Health check: dependents wait until the probe exits with code 0
+  - name: "database"
+    cmd: "postgres"
+    health_check:
+      command: ["pg_isready", "-h", "localhost"]   # or a single string: "pg_isready"
+      interval: 1    # seconds between probes (default 1)
+      timeout: 10    # seconds to wait for readiness before failing (default 10)
+    detach: true
+
+  - name: "migrations"
+    cmd: "goose"
+    args: ["up"]
+    depends_on: ["database"]   # waits for the database health check to pass
+    detach: false

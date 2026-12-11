@@ -1,6 +1,7 @@
 // Package main is the entry point of the launch-maestro-cli command line tool.
-// It parses flags and subcommands (init, add, remove) and runs the commands
-// from a YAML configuration file through the launcher.
+// It parses flags and subcommands (init, add, remove, stop, stop-all, list,
+// status, validate, version) and runs the commands from a YAML configuration
+// file through the launcher.
 package main
 
 import (
@@ -8,13 +9,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mattn/go-shellwords"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/launcher"
@@ -26,13 +31,15 @@ var (
 	commit  = "none"
 	date    = "unknown"
 
-	errConfigPathRequired = errors.New("-config flag with path to YAML file is required")
-	errConfigFlagRequired = errors.New("-config flag is required")
-	errNameFlagRequired   = errors.New("-name flag is required")
-	errCmdFlagRequired    = errors.New("-cmd flag is required")
-	errConfigFileExists   = errors.New("config file already exists, use --force to overwrite")
-	errInvalidEnvVar      = errors.New("invalid environment variable, expected KEY=VAL")
-	errUnknownCommand     = errors.New("unknown command; available commands: init, add, remove, stop, stop-all")
+	// defaultConfigPath is the configuration file path used when -config is
+	// not provided, matching the init command default.
+	defaultConfigPath = "launch-maestro.yaml"
+
+	errNameFlagRequired = errors.New("-name flag is required")
+	errCmdFlagRequired  = errors.New("-cmd flag is required")
+	errConfigFileExists = errors.New("config file already exists, use --force to overwrite")
+	errInvalidEnvVar    = errors.New("invalid environment variable, expected KEY=VAL")
+	errUnknownCommand   = errors.New("unknown command; available commands: init, add, remove, stop, stop-all, list, status, validate, version")
 )
 
 func main() {
@@ -41,7 +48,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		_, _ = fmt.Fprint(os.Stdout, "launch-maestro-cli ", version, " (commit: ", commit, ", built: ", date, ")\n")
+		printVersion()
 		os.Exit(0)
 	}
 
@@ -51,41 +58,57 @@ func main() {
 	}
 }
 
-func runCommand(args []string, configPath string) error {
+func runCommand(args []string, globalConfigPath string) error {
 	if len(args) == 0 {
-		return run(configPath)
+		return run(configPathOrDefault(globalConfigPath))
 	}
 
-	return runSubcommand(args[0], args[1:])
+	return runSubcommand(args[0], args[1:], globalConfigPath)
 }
 
-func runSubcommand(command string, args []string) error {
-	switch command {
-	case "init":
-		return initCmd(args)
-	case "add":
-		return addCmd(args)
-	case "remove":
-		return removeCmd(args)
-	case "stop":
-		return stopCmd(args)
-	case "stop-all":
-		return stopAllCmd(args)
-	default:
+// subcommands maps subcommand names to their handlers. All handlers share
+// the same signature; version is wrapped because it does not use the config
+// path or its arguments.
+var subcommands = map[string]func([]string, string) error{
+	"init":     initCmd,
+	"add":      addCmd,
+	"remove":   removeCmd,
+	"stop":     stopCmd,
+	"stop-all": stopAllCmd,
+	"list":     listCmd,
+	"status":   statusCmd,
+	"validate": validateCmd,
+	"version":  func(_ []string, _ string) error { return versionCmd() },
+}
+
+func runSubcommand(command string, args []string, globalConfigPath string) error {
+	fn, ok := subcommands[command]
+	if !ok {
 		return errUnknownCommand
 	}
+
+	return fn(args, globalConfigPath)
+}
+
+// configPathOrDefault returns the given config path, or the default config
+// path when none was provided.
+func configPathOrDefault(configPath string) string {
+	if configPath == "" {
+		return defaultConfigPath
+	}
+
+	return configPath
 }
 
 func run(configPath string) error {
-	if configPath == "" {
-		return errConfigPathRequired
-	}
-
 	log := logger.New()
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
+	}
+	for _, warning := range cfg.Warnings {
+		log.Warn(warning)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -107,12 +130,15 @@ func run(configPath string) error {
 	return nil
 }
 
-func initCmd(args []string) error {
+func initCmd(args []string, globalConfigPath string) error {
 	initFlags := flag.NewFlagSet("init", flag.ExitOnError)
-	configPath := initFlags.String("config", "launch-maestro.yaml", "Path to YAML configuration file to create")
+	configPath := initFlags.String("config", globalConfigPath, "Path to YAML configuration file to create")
 	force := initFlags.Bool("force", false, "Overwrite existing config file")
 	if err := initFlags.Parse(args); err != nil {
 		return err
+	}
+	if *configPath == "" {
+		*configPath = defaultConfigPath
 	}
 
 	if _, err := os.Stat(*configPath); err == nil && !*force {
@@ -129,12 +155,12 @@ func initCmd(args []string) error {
 	return nil
 }
 
-func addCmd(args []string) error {
+func addCmd(args []string, globalConfigPath string) error {
 	addFlags := flag.NewFlagSet("add", flag.ExitOnError)
-	configPath := addFlags.String("config", "", "Path to YAML configuration file")
+	configPath := addFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	name := addFlags.String("name", "", "Command name")
 	cmdStr := addFlags.String("cmd", "", "Command executable")
-	argsStr := addFlags.String("args", "", "Command arguments (single string or comma-separated list)")
+	argsStr := addFlags.String("args", "", "Command arguments (shell-like parsing; use quotes for spaces)")
 	delayStr := addFlags.String("delay", "", "Launch delay in seconds")
 	timeoutStr := addFlags.String("timeout", "", "Execution timeout in seconds")
 	detach := addFlags.Bool("detach", true, "Run in background")
@@ -145,10 +171,10 @@ func addCmd(args []string) error {
 	if err := addFlags.Parse(args); err != nil {
 		return err
 	}
-
 	if *configPath == "" {
-		return errConfigFlagRequired
+		*configPath = defaultConfigPath
 	}
+
 	if *name == "" {
 		return errNameFlagRequired
 	}
@@ -198,6 +224,11 @@ func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, sh
 		timeout = time.Duration(int64(seconds*1000)) * time.Millisecond
 	}
 
+	args, err := shellwords.Parse(argsStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --args %q: %w", argsStr, err)
+	}
+
 	env, err := parseEnv(envStr)
 	if err != nil {
 		return nil, err
@@ -206,7 +237,7 @@ func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, sh
 	return &config.Command{
 		Name:      name,
 		Cmd:       cmdStr,
-		Args:      parseStringList(argsStr),
+		Args:      args,
 		Env:       env,
 		CWD:       cwd,
 		Delay:     config.DelaySeconds{Duration: delay},
@@ -252,17 +283,18 @@ func parseEnv(s string) (map[string]string, error) {
 	return env, nil
 }
 
-func removeCmd(args []string) error {
+func removeCmd(args []string, globalConfigPath string) error {
 	removeFlags := flag.NewFlagSet("remove", flag.ExitOnError)
-	configPath := removeFlags.String("config", "", "Path to YAML configuration file")
+	configPath := removeFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	name := removeFlags.String("name", "", "Command name to remove")
+	cascade := removeFlags.Bool("cascade", false, "Also remove commands that depend on the removed command")
 	if err := removeFlags.Parse(args); err != nil {
 		return err
 	}
-
 	if *configPath == "" {
-		return errConfigFlagRequired
+		*configPath = defaultConfigPath
 	}
+
 	if *name == "" {
 		return errNameFlagRequired
 	}
@@ -272,7 +304,7 @@ func removeCmd(args []string) error {
 		return err
 	}
 
-	if err := cfg.RemoveCommand(*name); err != nil {
+	if err := cfg.RemoveCommand(*name, *cascade); err != nil {
 		return err
 	}
 
@@ -285,26 +317,22 @@ func removeCmd(args []string) error {
 	return nil
 }
 
-func stopCmd(args []string) error {
+func stopCmd(args []string, globalConfigPath string) error {
 	stopFlags := flag.NewFlagSet("stop", flag.ExitOnError)
-	configPath := stopFlags.String("config", "", "Path to YAML configuration file")
+	configPath := stopFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	name := stopFlags.String("name", "", "Command name to stop")
 	if err := stopFlags.Parse(args); err != nil {
 		return err
 	}
-
 	if *configPath == "" {
-		return errConfigFlagRequired
+		*configPath = defaultConfigPath
 	}
+
 	if *name == "" {
 		return errNameFlagRequired
 	}
 
 	log := logger.New()
-
-	if _, err := config.Load(*configPath); err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
 
 	absPath, err := filepath.Abs(*configPath)
 	if err != nil {
@@ -325,22 +353,17 @@ func stopCmd(args []string) error {
 	return nil
 }
 
-func stopAllCmd(args []string) error {
+func stopAllCmd(args []string, globalConfigPath string) error {
 	stopAllFlags := flag.NewFlagSet("stop-all", flag.ExitOnError)
-	configPath := stopAllFlags.String("config", "", "Path to YAML configuration file")
+	configPath := stopAllFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	if err := stopAllFlags.Parse(args); err != nil {
 		return err
 	}
-
 	if *configPath == "" {
-		return errConfigFlagRequired
+		*configPath = defaultConfigPath
 	}
 
 	log := logger.New()
-
-	if _, err := config.Load(*configPath); err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
 
 	absPath, err := filepath.Abs(*configPath)
 	if err != nil {
@@ -359,4 +382,263 @@ func stopAllCmd(args []string) error {
 	_, _ = fmt.Fprint(os.Stdout, "all commands stopped\n")
 
 	return nil
+}
+
+// commandRow is a preformatted row for the `list` command table.
+type commandRow struct {
+	name      string
+	cmd       string
+	args      string
+	delay     string
+	timeout   string
+	dependsOn string
+	detach    string
+	shell     string
+	health    string
+}
+
+func listCmd(args []string, globalConfigPath string) error {
+	listFlags := flag.NewFlagSet("list", flag.ExitOnError)
+	configPath := listFlags.String("config", globalConfigPath, "Path to YAML configuration file")
+	if err := listFlags.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		*configPath = defaultConfigPath
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+
+	if len(cfg.Commands) == 0 {
+		_, _ = fmt.Fprint(os.Stdout, "no commands\n")
+
+		return nil
+	}
+
+	rows := make([]commandRow, 0, len(cfg.Commands))
+	for _, cmd := range cfg.Commands {
+		detach := "true"
+		if cmd.Detach != nil && !*cmd.Detach {
+			detach = "false"
+		}
+		health := "-"
+		if cmd.HealthCheck != nil {
+			health = strings.Join([]string(cmd.HealthCheck.Command), " ")
+		}
+		rows = append(rows, commandRow{
+			name:      cmd.Name,
+			cmd:       cmd.Cmd,
+			args:      strings.Join([]string(cmd.Args), " "),
+			delay:     formatSeconds(cmd.Delay.Duration),
+			timeout:   formatSeconds(cmd.Timeout.Duration),
+			dependsOn: strings.Join(cmd.DependsOn, ","),
+			detach:    detach,
+			shell:     formatBool(cmd.Shell),
+			health:    health,
+		})
+	}
+
+	printCommandTable(os.Stdout, rows)
+
+	return nil
+}
+
+func statusCmd(args []string, globalConfigPath string) error {
+	statusFlags := flag.NewFlagSet("status", flag.ExitOnError)
+	configPath := statusFlags.String("config", globalConfigPath, "Path to YAML configuration file")
+	if err := statusFlags.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		*configPath = defaultConfigPath
+	}
+
+	log := logger.New()
+
+	absPath, err := filepath.Abs(*configPath)
+	if err != nil {
+		return err
+	}
+
+	store := launcher.NewPIDStore(absPath+".pids.json", log)
+	if err := store.Load(); err != nil {
+		return fmt.Errorf("failed to load pid store: %w", err)
+	}
+
+	all := store.All()
+	if len(all) == 0 {
+		_, _ = fmt.Fprint(os.Stdout, "no running processes\n")
+
+		return nil
+	}
+
+	statuses := make([]procStatus, 0, len(all))
+	for name, pid := range all {
+		statuses = append(statuses, procStatus{name: name, pid: pid, running: launcher.IsProcessRunning(pid)})
+	}
+	sort.Slice(statuses, func(i, j int) bool {
+		return statuses[i].name < statuses[j].name
+	})
+
+	pruneStopped(store, statuses)
+	printStatusTable(os.Stdout, statuses)
+
+	return nil
+}
+
+// procStatus is the liveness state of a tracked process.
+type procStatus struct {
+	name    string
+	pid     int
+	running bool
+}
+
+// pruneStopped deletes entries for processes that are no longer running, so
+// stale PIDs do not pile up in the store.
+func pruneStopped(store *launcher.PIDStore, statuses []procStatus) {
+	for _, s := range statuses {
+		if !s.running {
+			store.Delete(s.name)
+		}
+	}
+}
+
+// printStatusTable renders the status table for tracked processes.
+func printStatusTable(out io.Writer, statuses []procStatus) {
+	rows := make([][]string, 0, len(statuses)+1)
+	rows = append(rows, []string{"NAME", "PID", "STATUS"})
+	for _, s := range statuses {
+		status := "running"
+		if !s.running {
+			status = "stopped"
+		}
+		rows = append(rows, []string{s.name, strconv.Itoa(s.pid), status})
+	}
+
+	printTable(out, rows)
+}
+
+func validateCmd(args []string, globalConfigPath string) error {
+	validateFlags := flag.NewFlagSet("validate", flag.ExitOnError)
+	configPath := validateFlags.String("config", globalConfigPath, "Path to YAML configuration file")
+	if err := validateFlags.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		*configPath = defaultConfigPath
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+
+	for _, warning := range cfg.Warnings {
+		_, _ = fmt.Fprintf(os.Stdout, "warning: %s\n", warning)
+	}
+
+	_, _ = fmt.Fprintln(os.Stdout, "configuration is valid")
+
+	return nil
+}
+
+func versionCmd() error {
+	printVersion()
+
+	return nil
+}
+
+func printVersion() {
+	_, _ = fmt.Fprint(os.Stdout, "launch-maestro-cli ", version, " (commit: ", commit, ", built: ", date, ")\n")
+}
+
+// formatSeconds formats a duration as seconds, or "-" when it is zero.
+func formatSeconds(d time.Duration) string {
+	if d == 0 {
+		return "-"
+	}
+
+	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
+}
+
+func formatBool(b bool) string {
+	if b {
+		return "true"
+	}
+
+	return "false"
+}
+
+// columnWidths returns the widest cell width for each column.
+func columnWidths(rows [][]string) []int {
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for i, cell := range row {
+			if len(cell) > widths[i] {
+				widths[i] = len(cell)
+			}
+		}
+	}
+
+	return widths
+}
+
+// printTableSeparator prints a row of dashes matching the column widths.
+func printTableSeparator(out io.Writer, widths []int) {
+	for j, width := range widths {
+		if j > 0 {
+			_, _ = fmt.Fprint(out, "  ")
+		}
+		_, _ = fmt.Fprint(out, strings.Repeat("-", width))
+	}
+	_, _ = fmt.Fprint(out, "\n")
+}
+
+// printTable prints a text table with the given rows, where the first row is
+// the header. Columns are padded with two spaces.
+func printTable(out io.Writer, rows [][]string) {
+	if len(rows) == 0 {
+		return
+	}
+
+	widths := columnWidths(rows)
+	for idx, row := range rows {
+		for j, cell := range row {
+			if j > 0 {
+				_, _ = fmt.Fprint(out, "  ")
+			}
+			_, _ = fmt.Fprint(out, cell)
+			if pad := widths[j] - len(cell); pad > 0 {
+				_, _ = fmt.Fprint(out, strings.Repeat(" ", pad))
+			}
+		}
+		_, _ = fmt.Fprint(out, "\n")
+		if idx == 0 {
+			printTableSeparator(out, widths)
+		}
+	}
+}
+
+func printCommandTable(out io.Writer, rows []commandRow) {
+	header := []string{"NAME", "CMD", "ARGS", "DELAY", "TIMEOUT", "DEPENDS_ON", "DETACH", "SHELL", "HEALTH_CHECK"}
+	table := make([][]string, 0, len(rows)+1)
+	table = append(table, header)
+	for _, row := range rows {
+		table = append(table, []string{
+			row.name,
+			row.cmd,
+			row.args,
+			row.delay,
+			row.timeout,
+			row.dependsOn,
+			row.detach,
+			row.shell,
+			row.health,
+		})
+	}
+
+	printTable(out, table)
 }

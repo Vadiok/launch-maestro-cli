@@ -2,28 +2,6 @@
 
 This file lists features and improvements identified during the code review that are **not bugs** — they are new functionality or enhancements. They are tracked here for future work.
 
-## Config / Validation
-
-### Health-check for dependencies
-**Description:** Add `health_check` configuration (command, interval, timeout) so `depends_on` waits for readiness, not just process start.
-**Why:** `depends_on` currently only waits for the process to launch, not for it to be ready to serve requests.
-
-### Unknown YAML fields rejection
-**Description:** Use `yaml.NewDecoder` with `KnownFields(true)` so typos like `depend_on` instead of `depends_on` are caught.
-**Why:** Unknown fields are silently ignored today, which can lead to confusing behavior.
-
-### Timeout with detach: true warning
-**Description:** Emit a validation warning when `timeout` is set together with `detach: true`, since timeout is ignored for detached processes.
-**Why:** Users may set `timeout` expecting it to apply, but it has no effect for detached commands.
-
-### Atomic config Save with safer permissions
-**Description:** Write to a temp file + `os.Rename`, use `0600` permissions (config may contain secrets in `env`), and `MkdirAll` for parent directories.
-**Why:** A crash mid-write can leave a corrupt config file; `0644` is too permissive for files containing secrets.
-
-### RemoveCommand cascade option
-**Description:** Add `--cascade` to remove a command together with all commands that depend on it.
-**Why:** Currently `RemoveCommand` errors if other commands depend on the target; a cascade option would make the UX friendlier.
-
 ## Logger
 
 ### Text log format option
