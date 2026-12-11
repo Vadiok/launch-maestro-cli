@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -181,8 +180,8 @@ func (s *PIDStore) Stop(ctx context.Context, name string) error {
 		return fmt.Errorf("command %q: %w", name, errCommandNotTracked)
 	}
 
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
+	if err := terminateProcess(pid); err != nil {
+		if errors.Is(err, os.ErrProcessDone) {
 			_ = s.remove(name)
 			s.log.Info("process already stopped", "name", name, "pid", pid)
 
@@ -198,7 +197,7 @@ func (s *PIDStore) Stop(ctx context.Context, name string) error {
 		}
 
 		// Grace period expired: force kill the process.
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := forceKillProcess(pid); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return fmt.Errorf("kill command %q (pid %d): %w", name, pid, err)
 		}
 		if err := s.waitUntilExit(ctx, pid, stopGracePeriod); err != nil {
