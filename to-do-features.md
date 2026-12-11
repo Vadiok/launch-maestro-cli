@@ -2,20 +2,6 @@
 
 This file lists features and improvements identified during the code review that are **not bugs** — they are new functionality or enhancements. They are tracked here for future work.
 
-## Logger
-
-### Text log format option
-**Description:** Add support for `slog.NewTextHandler` alongside `slog.NewJSONHandler` for human-readable output during development.
-**Why:** JSON is great for production but less convenient for local debugging.
-
-### Logger options architecture
-**Description:** Decouple the singleton from options so `WithWriter` / `WithLevel` / `WithFields` compose predictably and do not reset previously set options.
-**Why:** Currently `WithWriter` creates a new handler with `nil` options, discarding previously applied options.
-
-### Logger singleton vs DI contradiction
-**Description:** Decide whether `logger` should be a package-level singleton or a pure DI package (`New(w, opts)` without global state).
-**Why:** The current mix of global state and functional options is confusing for library consumers (e.g., the public `api` package).
-
 ## CLI / UX
 
 ### Commands: list, status, validate

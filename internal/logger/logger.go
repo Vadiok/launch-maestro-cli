@@ -1,30 +1,14 @@
 // Package logger provides structured logging for launch-maestro CLI.
+// The package is pure dependency injection: it holds no global state, and
+// every caller constructs its own logger with New and passes it down to the
+// components that need it.
 package logger
 
 import (
 	"io"
 	"log/slog"
 	"os"
-	"sync"
 )
-
-var (
-	defaultLogger *slog.Logger
-	once          sync.Once
-)
-
-// Default returns the package-level default logger, initialized on first call.
-// It writes JSON records to stderr at the Info level. It is safe for
-// concurrent use and is shared by the package-level Debug/Info/Warn/Error
-// helpers. Library consumers that need an independent or customized logger
-// should use New instead.
-func Default() *slog.Logger {
-	once.Do(func() {
-		defaultLogger = newLogger(os.Stderr, slog.LevelInfo, JSONFormat, nil)
-	})
-
-	return defaultLogger
-}
 
 // Format selects the encoding used to write log records.
 type Format int
@@ -47,12 +31,12 @@ type loggerConfig struct {
 
 // Option customizes a logger created by New. Options compose: applying
 // WithWriter does not discard the level, format or fields set by earlier
-// options, and every call to New builds a fresh logger without touching the
-// package default logger.
+// options, and every call to New builds a fresh logger without sharing
+// state with any other logger.
 type Option func(*loggerConfig)
 
-// New creates an independent logger from the given options. The default
-// logger (stderr, JSON, Info level) is used for any setting that is not
+// New creates an independent logger from the given options. The defaults
+// (stderr, JSON, Info level) are used for any setting that is not
 // configured explicitly.
 func New(opts ...Option) *slog.Logger {
 	cfg := loggerConfig{
@@ -120,24 +104,4 @@ func newLogger(w io.Writer, level slog.Level, format Format, attrs []any) *slog.
 	}
 
 	return log
-}
-
-// Debug writes a debug-level record to the default logger.
-func Debug(msg string, args ...any) {
-	Default().Debug(msg, args...)
-}
-
-// Info writes an info-level record to the default logger.
-func Info(msg string, args ...any) {
-	Default().Info(msg, args...)
-}
-
-// Warn writes a warn-level record to the default logger.
-func Warn(msg string, args ...any) {
-	Default().Warn(msg, args...)
-}
-
-// Error writes an error-level record to the default logger.
-func Error(msg string, args ...any) {
-	Default().Error(msg, args...)
 }

@@ -23,14 +23,6 @@ func TestNew_ReturnsIndependentLoggers(t *testing.T) {
 	}
 }
 
-func TestDefault_IsSingleton(t *testing.T) {
-	first := Default()
-	second := Default()
-	if first != second {
-		t.Error("Default() should return the same logger instance on every call")
-	}
-}
-
 func TestNewLogger_WritesJSONToWriter(t *testing.T) {
 	var buf bytes.Buffer
 	log := newLogger(&buf, slog.LevelInfo, JSONFormat, nil)
@@ -160,13 +152,4 @@ func TestNew_WithFormat_UnknownFallsBackToJSON(t *testing.T) {
 	if entry["msg"] != "event" {
 		t.Errorf("expected msg 'event', got %v", entry["msg"])
 	}
-}
-
-func TestPackageLevelFunctions_DoNotPanic(_ *testing.T) {
-	Default() // initialize the package-level defaultLogger
-
-	Debug("debug message", "key", "value")
-	Info("info message", "key", "value")
-	Warn("warn message", "key", "value")
-	Error("error message", "key", "value")
 }
