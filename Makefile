@@ -95,7 +95,11 @@ run: build
 
 # Normalise TAG / VERSION: accept either, auto-prefix `v` if missing.
 # `release` is the canonical entry point; other targets just call it.
-TAG ?= $(if $(VERSION),$(VERSION),)
+# Only an explicit TAG= or VERSION= selects the release version: the build
+# VERSION below is derived from git describe and must not become a tag.
+ifneq ($(filter command line environment,$(origin VERSION)),)
+TAG ?= $(VERSION)
+endif
 
 # Strip a leading `v` for validation, then re-add it — we always use vX.Y.Z.
 RELEASE_VER := $(patsubst v%,%,$(TAG))
@@ -142,8 +146,9 @@ release-dry: release-check
 
 release: release-check
 	@echo ""
-	@read -r -p "Create and push '$(RELEASE_TAG)'? [y/N] " ans && \
-		case "$$ans" in [yY]|[yY][eE][sS]) ;; *) echo "Aborted."; exit 1 ;; esac
+	@printf "Create and push '%s'? [y/N] " "$(RELEASE_TAG)"; \
+	read -r ans; \
+	case "$$ans" in [yY]|[yY][eE][sS]) ;; *) echo "Aborted."; exit 1 ;; esac
 	git tag -a $(RELEASE_TAG) -m "Release $(RELEASE_TAG)"
 	git push origin $(RELEASE_TAG)
 	@echo ""

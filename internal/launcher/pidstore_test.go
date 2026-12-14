@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -218,6 +219,41 @@ func TestPIDStore_Stop_AlreadyGone(t *testing.T) {
 	}
 	if _, ok := store.Get("gone"); ok {
 		t.Error("expected entry to be removed when process is already gone")
+	}
+}
+
+func TestPIDStore_ConcurrentSaves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	const count = 20
+	// The store is filled with entries, so that every save writes a file
+	// big enough for the writes of the goroutines to overlap.
+	for i := range 100 {
+		store.Put(fmt.Sprintf("filler-%d", i), i+1)
+	}
+
+	var waitGroup sync.WaitGroup
+	for i := range count {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			store.Put(fmt.Sprintf("cmd-%d", i), i+1)
+		}()
+	}
+	waitGroup.Wait()
+
+	// Every entry must be persisted: a save that commits stale data would
+	// drop the entries of the other goroutines.
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(reloaded.All()) != count+100 {
+		t.Errorf("expected %d entries, got %d", count+100, len(reloaded.All()))
 	}
 }
 

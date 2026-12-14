@@ -9,71 +9,6 @@ Severity: **Critical** (safety / data loss / races) · **High** (broken behavior
 
 ---
 
-## High
-
-### B6. Shell mode is broken on Windows and mishandles quoted args
-**File:** `internal/config/config.go` (`FullCommand`)
-- Uses `$SHELL` / `/bin/sh`, which do not exist on Windows → `shell: true` fails.
-- Args are joined with spaces **without quoting**, so an arg containing spaces is
-  split into multiple words on every platform.
-**Fix:** select `cmd /C` / `powershell -Command` on Windows; shell-quote each arg
-(or document that shell-mode args are a raw command string).
-
-### B7. Public API cannot express health checks
-**File:** `api/api.go`
-`Command.HealthCheck` is `*config.HealthCheck` (an `internal/` type). The `api`
-package aliases `Config`, `Command`, `StringOrList`, `DelaySeconds`,
-`TimeoutSeconds` but **not** `HealthCheck`, so external consumers (e.g. a Wails
-GUI) cannot construct one.
-**Fix:** add `type HealthCheck = config.HealthCheck`.
-
-### B8. API editing bakes expanded env vars into the saved file
-**File:** `api/api.go`
-Only `LoadConfig` (which expands `$VAR` and applies defaults) is exposed. A
-consumer doing `LoadConfig → AddCommand → SaveConfig` writes resolved values back,
-destroying the original `${VAR}` placeholders. The CLI avoided this via `LoadRaw`,
-but the API has no equivalent.
-**Fix:** expose `LoadConfigRaw` (edit mode) and document the load/edit/save flow.
-
-### B9. CLI `--delay` / `--timeout` skip validation and lose precision
-**File:** `cmd/launch-maestro-cli/main.go` (`buildCommand`)
-Uses raw `strconv.ParseFloat` with no NaN/Inf/negative checks (unlike
-`config.parseSeconds`), and truncates to milliseconds while the YAML path keeps
-nanoseconds. `--delay NaN` or `--delay -5` is silently accepted.
-**Fix:** reuse an exported `config.ParseSeconds`/constructor in both paths.
-
-### B10. PID store write race and unlocked `Load`
-**File:** `internal/launcher/pidstore.go`
-`save()` marshals under `mu` but writes/renames the file **outside** the lock, so
-concurrent saves can commit stale data (last rename wins). `Load()` mutates
-`s.data` without holding `mu`. Mostly hidden by the launcher's lock today, but
-real for concurrent `api` use.
-**Fix:** hold a dedicated file mutex across the whole write; lock `Load`.
-
-### B11. Corrupt PID store is silently discarded
-**File:** `internal/launcher/launcher.go` (`WithPIDStore`)
-A JSON parse error only logs a warning; the next `Put` overwrites the file, losing
-track of still-running detached processes (they become unstoppable orphans).
-**Fix:** fail hard or back up the corrupt file before overwriting.
-
-### B12. `StopAll` is alphabetical and sequential
-**File:** `internal/launcher/pidstore.go` (`StopAll`)
-Stops in `sort.Strings` order, one at a time (up to ~20 s each). Dependents may be
-stopped after their dependencies, and large configs take N×grace.
-**Fix:** stop in reverse topological order and parallelize with a bounded wait.
-
-### B13. `make release` is broken for the documented `VERSION=` form and non-bash shells
-**File:** `Makefile`
-- `TAG ?= $(if $(VERSION),$(VERSION),)` combined with `ifeq ($(origin TAG),file)
-  $(error …)` means `make release VERSION=1.3.0` always errors (TAG origin is
-  `file`). The `ifndef TAG` guard in `release-check` can never fire.
-- The confirmation uses `read -r -p`, which is bash-only; under `/bin/sh` = dash
-  (Ubuntu default) it fails. `SHELL` is not set to bash.
-**Fix:** resolve TAG/VERSION explicitly, drop the `origin` guard, set
-`SHELL := /bin/bash` or use a POSIX `printf`+`read` prompt.
-
----
-
 ## Medium
 
 ### B14. Validation errors omit the offending name
@@ -169,6 +104,5 @@ SIGKILLing an already-dead process.
 ---
 
 ## Suggested fix order
-1. B6–B13 (broken or fragile behavior).
-2. B14–B22 (robustness / CI / release).
-3. B23–B26 (docs / polish).
+1. B14–B22 (robustness / CI / release).
+2. B23–B26 (docs / polish).

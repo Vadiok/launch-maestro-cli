@@ -17,6 +17,9 @@ import (
 // SIGTERM before escalating to SIGKILL.
 const stopGracePeriod = 10 * time.Second
 
+// maxStopConcurrency limits how many processes are stopped at the same time.
+const maxStopConcurrency = 8
+
 // errStopGraceExpired is returned when a process is still running after the
 // stop grace period.
 var errStopGraceExpired = errors.New("stop grace period expired")
@@ -65,10 +68,14 @@ func IsProcessRunning(pid int) bool {
 // PIDStore persists PIDs of detached processes so they can be stopped after
 // the CLI has exited. PIDs are keyed by command name.
 type PIDStore struct {
-	log  *slog.Logger
-	mu   sync.Mutex
-	path string
-	data map[string]trackedProcess
+	log *slog.Logger
+	mu  sync.Mutex
+	// fileMu serializes the access to the store file, so that concurrent
+	// saves cannot commit stale data and a load cannot discard entries that
+	// were written in the meantime.
+	fileMu sync.Mutex
+	path   string
+	data   map[string]trackedProcess
 }
 
 // NewPIDStore creates a PIDStore backed by the given file. The store is
@@ -84,6 +91,9 @@ func NewPIDStore(path string, log *slog.Logger) *PIDStore {
 // Load reads the persisted PIDs from the store file. A missing or empty
 // file is not an error and results in an empty store.
 func (s *PIDStore) Load() error {
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -254,8 +264,12 @@ func checkIdentity(entry trackedProcess) identityState {
 	return identityTracked
 }
 
-// save writes the store atomically to its file.
+// save writes the store atomically to its file. The whole write is
+// serialized, so that concurrent saves cannot commit stale data.
 func (s *PIDStore) save() error {
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
 	s.mu.Lock()
 	data, err := json.Marshal(s.data)
 	s.mu.Unlock()
@@ -385,7 +399,9 @@ func (s *PIDStore) stopUntracked(entry trackedProcess, name string) bool {
 	return false
 }
 
-// StopAll stops all tracked processes and returns all errors combined.
+// StopAll stops all tracked processes and returns all errors combined. The
+// processes are stopped in parallel, so the total wait is bounded by the
+// stop grace period instead of growing with the number of processes.
 func (s *PIDStore) StopAll(ctx context.Context) error {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.data))
@@ -396,11 +412,37 @@ func (s *PIDStore) StopAll(ctx context.Context) error {
 
 	sort.Strings(names)
 
-	var errs []error
+	return s.stopAll(ctx, names)
+}
+
+// stopAll stops the given processes in parallel and returns all errors
+// combined. At most maxStopConcurrency processes are stopped at the same
+// time.
+func (s *PIDStore) stopAll(ctx context.Context, names []string) error {
+	var waitGroup sync.WaitGroup
+	errCh := make(chan error, len(names))
+	semaphore := make(chan struct{}, maxStopConcurrency)
+
 	for _, name := range names {
-		if err := s.Stop(ctx, name); err != nil {
-			errs = append(errs, fmt.Errorf("stop %q: %w", name, err))
-		}
+		waitGroup.Add(1)
+		go func(name string) {
+			defer waitGroup.Done()
+
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			if err := s.Stop(ctx, name); err != nil {
+				errCh <- fmt.Errorf("stop %q: %w", name, err)
+			}
+		}(name)
+	}
+
+	waitGroup.Wait()
+	close(errCh)
+
+	var errs []error
+	for err := range errCh {
+		errs = append(errs, err)
 	}
 
 	return errors.Join(errs...)

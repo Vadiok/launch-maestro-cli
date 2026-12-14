@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -97,7 +96,7 @@ func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := parseSeconds(s)
+	seconds, err := ParseSeconds(s)
 	if err != nil {
 		return err
 	}
@@ -117,7 +116,7 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := parseSeconds(s)
+	seconds, err := ParseSeconds(s)
 	if err != nil {
 		return err
 	}
@@ -128,13 +127,18 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 
 // Sentinel errors returned by the configuration parsing and validation.
 var (
-	errInvalidStringOrListType    = errors.New("invalid type: expected a string or a list of strings")
-	errInvalidDelayType           = errors.New("invalid delay type: expected a number or a string with seconds")
-	errInvalidTimeoutType         = errors.New("invalid timeout type: expected a number or a string with seconds")
-	errInvalidSecondsFormat       = errors.New("invalid seconds format")
-	errSecondsNotANumber          = errors.New("seconds must be a number")
-	errSecondsInfinite            = errors.New("seconds must be finite")
-	errSecondsNegative            = errors.New("seconds must be non-negative")
+	errInvalidStringOrListType = errors.New("invalid type: expected a string or a list of strings")
+	errInvalidDelayType        = errors.New("invalid delay type: expected a number or a string with seconds")
+	errInvalidTimeoutType      = errors.New("invalid timeout type: expected a number or a string with seconds")
+
+	// ErrInvalidSecondsFormat is returned when a value is not a valid number.
+	ErrInvalidSecondsFormat = errors.New("invalid seconds format")
+	// ErrSecondsNotANumber is returned when a value is NaN.
+	ErrSecondsNotANumber = errors.New("seconds must be a number")
+	// ErrSecondsInfinite is returned when a value is infinite.
+	ErrSecondsInfinite = errors.New("seconds must be finite")
+	// ErrSecondsNegative is returned when a value is negative.
+	ErrSecondsNegative            = errors.New("seconds must be non-negative")
 	errCommandNameRequired        = errors.New("command name is required")
 	errCommandMissingExec         = errors.New("command is missing executable file (cmd)")
 	errHealthCheckCommandRequired = errors.New("health check command is required")
@@ -148,21 +152,23 @@ var (
 	errTopologicalIncomplete      = errors.New("cycle in dependencies (topological sort incomplete)")
 )
 
-// parseSeconds parses a string into a number of seconds (float64),
-// rejecting NaN, Inf and negative values.
-func parseSeconds(value string) (float64, error) {
+// ParseSeconds parses a string into a number of seconds (float64),
+// rejecting NaN, Inf and negative values. The YAML configuration and the
+// --delay and --timeout flags of the CLI share it, so both accept exactly
+// the same values.
+func ParseSeconds(value string) (float64, error) {
 	seconds, err := strconv.ParseFloat(value, 64)
 	if err != nil {
-		return 0, fmt.Errorf("invalid seconds format: %w", errInvalidSecondsFormat)
+		return 0, fmt.Errorf("%w: %w", ErrInvalidSecondsFormat, err)
 	}
 	if math.IsNaN(seconds) {
-		return 0, fmt.Errorf("invalid seconds: %w", errSecondsNotANumber)
+		return 0, ErrSecondsNotANumber
 	}
 	if math.IsInf(seconds, 0) {
-		return 0, fmt.Errorf("invalid seconds: %w", errSecondsInfinite)
+		return 0, ErrSecondsInfinite
 	}
 	if seconds < 0 {
-		return 0, fmt.Errorf("invalid seconds: %w", errSecondsNegative)
+		return 0, ErrSecondsNegative
 	}
 
 	return seconds, nil
@@ -665,19 +671,10 @@ func (c *Config) TopologicalOrder() ([]*Command, error) {
 
 // FullCommand returns the command line to execute: the command and its
 // arguments. When shell mode is enabled, they are joined into a single command
-// string executed through the user's shell.
+// string executed through the shell of the platform.
 func (c *Command) FullCommand() []string {
 	if c.Shell {
-		shell := os.Getenv("SHELL")
-		if shell == "" {
-			shell = "/bin/sh"
-		}
-		fullCmd := c.Cmd
-		if len(c.Args) > 0 {
-			fullCmd += " " + strings.Join([]string(c.Args), " ")
-		}
-
-		return []string{shell, "-c", fullCmd}
+		return shellCommand(c.Cmd, c.Args)
 	}
 	result := make([]string, 1+len(c.Args))
 	result[0] = c.Cmd

@@ -29,6 +29,10 @@ type Launcher struct {
 	pids     map[string]int
 	failed   map[string]bool
 	pidStore *PIDStore
+	// pidStoreErr is the error of a failed load of the PID store. While it
+	// is set, the launcher refuses to launch or stop, so that a corrupt
+	// store cannot orphan the processes it tracks.
+	pidStoreErr error
 	// onStart is invoked when a command's process has been started.
 	onStart func(name string)
 	// onStop is invoked when a command's process has finished.
@@ -38,13 +42,22 @@ type Launcher struct {
 // Option configures a Launcher.
 type Option func(*Launcher)
 
+// ErrPIDStoreLoad is returned when the PID store cannot be loaded. The store
+// file is left untouched in that case, so that the processes it tracks are
+// not orphaned.
+var ErrPIDStoreLoad = errors.New("failed to load pid store")
+
 // WithPIDStore configures the launcher to persist PIDs of detached
 // processes to the given file, so they can be stopped after the CLI exits.
+// A store that cannot be loaded is not overwritten: the launcher remembers
+// the error and refuses to launch until the file is fixed.
 func WithPIDStore(path string) Option {
 	return func(l *Launcher) {
-		l.pidStore = NewPIDStore(path, l.log)
-		if err := l.pidStore.Load(); err != nil {
-			l.log.Warn("failed to load pid store", "path", path, "error", err)
+		store := NewPIDStore(path, l.log)
+		l.pidStore = store
+		if err := store.Load(); err != nil {
+			l.pidStoreErr = fmt.Errorf("%w %s: %w; the file is left untouched, so the tracked processes are not orphaned", ErrPIDStoreLoad, path, err)
+			l.log.Error("failed to load pid store", "path", path, "error", err)
 		}
 	}
 }
@@ -81,6 +94,10 @@ func (l *Launcher) OnStop(f func(name string)) {
 // LaunchAll launches all commands from the configuration, respecting
 // dependencies, delays and timeouts.
 func (l *Launcher) LaunchAll(ctx context.Context) error {
+	if l.pidStoreErr != nil {
+		return l.pidStoreErr
+	}
+
 	ordered, err := l.cfg.TopologicalOrder()
 	if err != nil {
 		return fmt.Errorf("topological sort error: %w", err)
@@ -529,6 +546,9 @@ func (l *Launcher) Stop(ctx context.Context, name string) error {
 	if l.pidStore == nil {
 		return errPIDStoreNotConfigured
 	}
+	if l.pidStoreErr != nil {
+		return l.pidStoreErr
+	}
 	if err := l.pidStore.Stop(ctx, name); err != nil {
 		return err
 	}
@@ -540,13 +560,22 @@ func (l *Launcher) Stop(ctx context.Context, name string) error {
 	return nil
 }
 
-// StopAll stops all detached processes tracked by the launcher.
+// StopAll stops all detached processes tracked by the launcher. The commands
+// are stopped in reverse dependency order, so a command is stopped before the
+// commands it depends on. The commands of one dependency level are stopped in
+// parallel.
 func (l *Launcher) StopAll(ctx context.Context) error {
 	if l.pidStore == nil {
 		return errPIDStoreNotConfigured
 	}
-	if err := l.pidStore.StopAll(ctx); err != nil {
-		return err
+	if l.pidStoreErr != nil {
+		return l.pidStoreErr
+	}
+
+	for _, group := range l.stopGroups() {
+		if err := l.pidStore.stopAll(ctx, group); err != nil {
+			return err
+		}
 	}
 
 	l.mu.Lock()
@@ -554,6 +583,65 @@ func (l *Launcher) StopAll(ctx context.Context) error {
 	l.mu.Unlock()
 
 	return nil
+}
+
+// stopGroups returns the tracked processes, grouped by their dependency
+// level. The groups are ordered from the highest level to the lowest one, so
+// that the commands that depend on other commands are stopped before the
+// commands they depend on.
+func (l *Launcher) stopGroups() [][]string {
+	levels := l.dependencyLevels()
+	tracked := l.pidStore.All()
+
+	groupLevels := make(map[int][]string)
+	maxLevel := 0
+	for name := range tracked {
+		level := levels[name]
+		groupLevels[level] = append(groupLevels[level], name)
+		if level > maxLevel {
+			maxLevel = level
+		}
+	}
+
+	groups := make([][]string, 0, maxLevel+1)
+	for level := maxLevel; level >= 0; level-- {
+		names := groupLevels[level]
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		groups = append(groups, names)
+	}
+
+	return groups
+}
+
+// dependencyLevels returns the dependency level of every command of the
+// configuration: a command without dependencies has the level 0, a command
+// that depends on the commands of the highest level has the level one above
+// it. A dependency that is not part of the configuration counts as the level
+// 0.
+func (l *Launcher) dependencyLevels() map[string]int {
+	levels := make(map[string]int)
+
+	ordered, err := l.cfg.TopologicalOrder()
+	if err != nil {
+		// The configuration has a dependency cycle, so the levels cannot be
+		// computed and all commands are stopped as one group.
+		return levels
+	}
+
+	for _, cmd := range ordered {
+		level := 0
+		for _, dep := range cmd.DependsOn {
+			if depLevel := levels[dep]; depLevel+1 > level {
+				level = depLevel + 1
+			}
+		}
+		levels[cmd.Name] = level
+	}
+
+	return levels
 }
 
 // markFailed records that the command under name failed to launch or run.

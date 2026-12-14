@@ -251,6 +251,39 @@ commands:
 	}
 }
 
+func TestLauncher_LaunchAll_ShellModeQuotesArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell quoting test uses a POSIX shell")
+	}
+
+	// The argument contains a space, so it must reach printf as a single
+	// word. Without quoting printf would receive two words and print only
+	// the first one.
+	outFile := filepath.Join(t.TempDir(), "out.txt")
+	yamlContent := `
+commands:
+  - name: "shell-test"
+    cmd: "printf '%s' > ` + outFile + `"
+    args: ["hello world"]
+    shell: true
+    detach: false
+`
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	content, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if string(content) != "hello world" {
+		t.Errorf("output: got %q, want %q", content, "hello world")
+	}
+}
+
 func TestLauncher_LaunchAll_WithHealthCheck(t *testing.T) {
 	// The health check probe is not ready immediately, so the dependent
 	// command must wait for the probe to pass before it is launched.
@@ -639,6 +672,145 @@ commands:
 		if !contains(stopped, name) {
 			t.Errorf("missing stop event for %q, got %v", name, stopped)
 		}
+	}
+}
+
+func TestLauncher_LaunchAll_CorruptPIDStore(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	if err := os.WriteFile(pidFile, []byte("not json"), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	detach := true
+	cfg := &config.Config{Commands: []config.Command{{
+		Name:   "sleeper",
+		Cmd:    "sleep",
+		Args:   config.StringOrList{"100"},
+		Detach: &detach,
+	}}}
+	launch := New(logger.New(), cfg, WithPIDStore(pidFile))
+
+	err := launch.LaunchAll(context.Background())
+	if err == nil {
+		t.Fatal("expected the launcher to refuse to launch with a corrupt pid store")
+	}
+	if !errors.Is(err, ErrPIDStoreLoad) {
+		t.Errorf("expected ErrPIDStoreLoad, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "pid store") {
+		t.Errorf("expected the error to mention the pid store, got %v", err)
+	}
+
+	// The corrupt file must not be overwritten, so that the processes it
+	// tracks can still be recovered.
+	content, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("read pid store: %v", readErr)
+	}
+	if string(content) != "not json" {
+		t.Errorf("the corrupt pid store was overwritten: %q", content)
+	}
+}
+
+func TestLauncher_StopGroups_ReverseDependencyOrder(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "database"
+    cmd: "sleep"
+  - name: "migrations"
+    cmd: "sleep"
+    depends_on: ["database"]
+  - name: "api"
+    cmd: "sleep"
+    depends_on: ["migrations"]
+  - name: "worker"
+    cmd: "sleep"
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launch := New(logger.New(), cfg, WithPIDStore(filepath.Join(tmpDir, "pids.json")))
+	for _, name := range []string{"database", "migrations", "api", "worker"} {
+		launch.pidStore.Put(name, 424242)
+	}
+
+	groups := launch.stopGroups()
+	want := [][]string{{"api"}, {"migrations"}, {"database", "worker"}}
+	if len(groups) != len(want) {
+		t.Fatalf("groups: got %v, want %v", groups, want)
+	}
+	for idx, group := range groups {
+		if len(group) != len(want[idx]) {
+			t.Fatalf("group %d: got %v, want %v", idx, group, want[idx])
+		}
+		for i, name := range want[idx] {
+			if group[i] != name {
+				t.Errorf("group %d: got %v, want %v", idx, group, want[idx])
+			}
+		}
+	}
+}
+
+func TestLauncher_StopAll_StopsEveryProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("stop test requires Linux process signaling")
+	}
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "first"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+  - name: "second"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launch := New(logger.New(), cfg, WithPIDStore(filepath.Join(tmpDir, "pids.json")))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	pids := launch.GetPIDs()
+	if len(pids) != 2 {
+		t.Fatalf("expected 2 PIDs, got %d", len(pids))
+	}
+
+	ctxStop, cancelStop := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelStop()
+
+	if err := launch.StopAll(ctxStop); err != nil {
+		t.Fatalf("StopAll: %v", err)
+	}
+
+	for name, pid := range pids {
+		assertProcessStopped(t, pid)
+		assertPIDStoreEntryRemoved(t, filepath.Join(tmpDir, "pids.json"), name)
 	}
 }
 

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -422,6 +424,86 @@ func TestFullCommand_Shell(t *testing.T) {
 	}
 	if full[2] != "echo hello && echo world" {
 		t.Errorf("arg[2]: got %q, want 'echo hello && echo world'", full[2])
+	}
+}
+
+func TestFullCommand_Shell_QuotedArgs(t *testing.T) {
+	// The arguments must be quoted, so that each of them stays a single
+	// word and the shell does not interpret their content.
+	cmd := Command{
+		Cmd:   "echo",
+		Args:  []string{"hello world", "it's"},
+		Shell: true,
+	}
+
+	full := cmd.FullCommand()
+
+	// The shell and its flags differ per platform, the command string with
+	// the quoted arguments is the last element.
+	commandString := full[len(full)-1]
+	want := `echo 'hello world' 'it'\''s'`
+	if runtime.GOOS == "windows" {
+		want = `echo "hello world" "it's"`
+	}
+	if commandString != want {
+		t.Errorf("command string: got %q, want %q", commandString, want)
+	}
+}
+
+func TestFullCommand_ShellWindowsUsesCmd(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows shell test")
+	}
+
+	cmd := Command{
+		Cmd:   "echo",
+		Args:  []string{"hello"},
+		Shell: true,
+	}
+
+	full := cmd.FullCommand()
+	if len(full) != 4 {
+		t.Fatalf("len: got %d, want 4", len(full))
+	}
+	if full[1] != "/S" || full[2] != "/C" {
+		t.Errorf("flags: got %q %q, want /S /C", full[1], full[2])
+	}
+}
+
+func TestParseSeconds(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected float64
+		wantErr  error
+	}{
+		{"integer", "5", 5, nil},
+		{"fraction", "0.25", 0.25, nil},
+		{"zero", "0", 0, nil},
+		{"invalid format", "abc", 0, ErrInvalidSecondsFormat},
+		{"empty", "", 0, ErrInvalidSecondsFormat},
+		{"not a number", "NaN", 0, ErrSecondsNotANumber},
+		{"infinite", "Inf", 0, ErrSecondsInfinite},
+		{"negative", "-5", 0, ErrSecondsNegative},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			seconds, err := ParseSeconds(testCase.input)
+			if testCase.wantErr != nil {
+				if !errors.Is(err, testCase.wantErr) {
+					t.Fatalf("error: got %v, want %v", err, testCase.wantErr)
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseSeconds: %v", err)
+			}
+			if seconds != testCase.expected {
+				t.Errorf("seconds: got %v, want %v", seconds, testCase.expected)
+			}
+		})
 	}
 }
 

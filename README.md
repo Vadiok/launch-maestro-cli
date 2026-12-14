@@ -11,7 +11,7 @@ Console utility for parallel command execution from YAML configuration. It launc
 - **Timeouts** — `timeout` for commands not running detached
 - **Environment variables** — support for `${VAR}` and `$VAR` in config
 - **Working directory** — `cwd` for each command
-- **Shell mode** — `shell: true` for pipelines and complex commands
+- **Shell mode** — `shell: true` for pipelines and complex commands (the shell of the platform: `sh`/`bash` on Unix, `cmd.exe` on Windows)
 - **Detached mode** — `detach: true` (default) launches processes detached from terminal
 - **Strict config parsing** — unknown YAML fields are rejected; non-fatal problems are reported as warnings
 
@@ -151,9 +151,18 @@ process group of a command is signaled, so its children are stopped as well.
 Processes are sent `SIGTERM` first and escalated to `SIGKILL` after a grace
 period.
 
+`stop-all` stops the commands in reverse dependency order, so a command is
+stopped before the commands it depends on. The commands of one dependency
+level are stopped in parallel, so the total wait does not grow with the
+number of commands.
+
 The PID file records the start time of every process, so a PID that was
 reused by an unrelated process after the tracked one exited is never
 signaled.
+
+If the PID file cannot be parsed, the launch is refused and the file is left
+untouched, so that the processes it tracks are not orphaned. Fix or remove
+the file to launch again.
 
 ### `validate` command
 
@@ -198,7 +207,7 @@ permissions, since they may contain secrets in `env`.
 | `env` | map[string]string | | Environment variables |
 | `cwd` | string | | Working directory |
 | `detach` | bool | | Run in background (default `true`) |
-| `shell` | bool | | Run via shell (default `false`) |
+| `shell` | bool | | Run via shell (default `false`). The `cmd` field is passed to the shell as a raw command string, the `args` are quoted for the shell of the platform, so an argument with spaces stays a single word |
 
 ### Health checks
 

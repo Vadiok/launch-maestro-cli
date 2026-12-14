@@ -56,6 +56,49 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 	}
 }
 
+func TestBuildCommand_DelayAndTimeout(t *testing.T) {
+	tests := []struct {
+		name        string
+		delay       string
+		timeout     string
+		wantDelay   time.Duration
+		wantTimeout time.Duration
+		wantErr     bool
+	}{
+		{"empty", "", "", 0, 0, false},
+		{"fraction", "0.5", "1.25", 500 * time.Millisecond, 1250 * time.Millisecond, false},
+		{"sub-millisecond", "0.0005", "", 500 * time.Microsecond, 0, false},
+		{"invalid delay", "abc", "", 0, 0, true},
+		{"negative delay", "-5", "", 0, 0, true},
+		{"not a number delay", "NaN", "", 0, 0, true},
+		{"infinite delay", "Inf", "", 0, 0, true},
+		{"invalid timeout", "", "abc", 0, 0, true},
+		{"negative timeout", "", "-1", 0, 0, true},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			cmd, err := buildCommand("test", "echo", "", testCase.delay, testCase.timeout, true, false, "", "", "")
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildCommand: %v", err)
+			}
+			if cmd.Delay.Duration != testCase.wantDelay {
+				t.Errorf("delay: got %v, want %v", cmd.Delay.Duration, testCase.wantDelay)
+			}
+			if cmd.Timeout.Duration != testCase.wantTimeout {
+				t.Errorf("timeout: got %v, want %v", cmd.Timeout.Duration, testCase.wantTimeout)
+			}
+		})
+	}
+}
+
 // writeSleeperConfig writes a configuration with a detached command that
 // keeps running and returns its path.
 func writeSleeperConfig(t *testing.T) string {

@@ -29,9 +29,28 @@ type DelaySeconds = config.DelaySeconds
 // TimeoutSeconds is an alias for config.TimeoutSeconds.
 type TimeoutSeconds = config.TimeoutSeconds
 
+// HealthCheck is an alias for config.HealthCheck, so API consumers can
+// configure a readiness probe for a command.
+type HealthCheck = config.HealthCheck
+
 // LoadConfig reads and parses a YAML configuration file from the given path.
+// Environment variables are expanded and the defaults are applied, so the
+// result is ready to be launched.
+//
+// To edit a configuration, use LoadConfigRaw, add or remove commands and
+// save the result: LoadConfig replaces the ${VAR} placeholders of the file
+// with the values of the current environment.
 func LoadConfig(path string) (*Config, error) {
 	return config.Load(path)
+}
+
+// LoadConfigRaw reads and parses a YAML configuration file from the given
+// path without expanding environment variables and without applying the
+// defaults. It is meant for editing a configuration: the ${VAR} placeholders
+// of the file are kept, so saving the result does not bake the values of the
+// current environment into the file.
+func LoadConfigRaw(path string) (*Config, error) {
+	return config.LoadRaw(path)
 }
 
 // NewConfig creates a new empty configuration.
@@ -40,6 +59,9 @@ func NewConfig() *Config {
 }
 
 // SaveConfig writes the configuration to a YAML file at the given path.
+// It is the last step of the load, edit and save flow: load the file with
+// LoadConfigRaw, change it with AddCommand or RemoveCommand and save it with
+// SaveConfig.
 func SaveConfig(cfg *Config, path string) error {
 	return cfg.Save(path)
 }

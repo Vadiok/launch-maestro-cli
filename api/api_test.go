@@ -492,6 +492,92 @@ func TestApi_Runner_ConfigCopy(t *testing.T) {
 	}
 }
 
+func TestApi_LoadConfigRaw_KeepsPlaceholders(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	yamlContent := `
+commands:
+  - name: "server"
+    cmd: "my-server"
+    args: ["--port", "${APP_PORT}"]
+    env:
+      TOKEN: "${APP_TOKEN}"
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("APP_PORT", "8080")
+	t.Setenv("APP_TOKEN", "secret")
+
+	// The raw load keeps the placeholders of the file, so that editing and
+	// saving the config does not bake the values of the current environment
+	// into it.
+	cfg, err := LoadConfigRaw(configPath)
+	if err != nil {
+		t.Fatalf("LoadConfigRaw: %v", err)
+	}
+	if got := cfg.Commands[0].Args[1]; got != "${APP_PORT}" {
+		t.Errorf("arg: got %q, want %q", got, "${APP_PORT}")
+	}
+	if got := cfg.Commands[0].Env["TOKEN"]; got != "${APP_TOKEN}" {
+		t.Errorf("env: got %q, want %q", got, "${APP_TOKEN}")
+	}
+
+	if addErr := AddCommand(cfg, Command{
+		Name:   "worker",
+		Cmd:    "my-worker",
+		Detach: boolPtr(true),
+	}); addErr != nil {
+		t.Fatalf("AddCommand: %v", addErr)
+	}
+
+	if saveErr := SaveConfig(cfg, configPath); saveErr != nil {
+		t.Fatalf("SaveConfig: %v", saveErr)
+	}
+
+	saved, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !strings.Contains(string(saved), "${APP_PORT}") || !strings.Contains(string(saved), "${APP_TOKEN}") {
+		t.Errorf("the placeholders were replaced in the saved config:\n%s", saved)
+	}
+}
+
+func TestApi_CommandWithHealthCheck(t *testing.T) {
+	cfg := NewConfig()
+
+	err := AddCommand(cfg, Command{
+		Name:   "database",
+		Cmd:    "postgres",
+		Detach: boolPtr(true),
+		HealthCheck: &HealthCheck{
+			Command:  StringOrList{"pg_isready", "-h", "localhost"},
+			Interval: DelaySeconds{Duration: 500 * time.Millisecond},
+			Timeout:  TimeoutSeconds{Duration: 5 * time.Second},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	healthCheck := cfg.Commands[0].HealthCheck
+	if healthCheck == nil {
+		t.Fatal("missing health check")
+	}
+	if len(healthCheck.Command) != 3 || healthCheck.Command[0] != "pg_isready" {
+		t.Errorf("health check command: got %v", healthCheck.Command)
+	}
+	if healthCheck.Interval.Duration != 500*time.Millisecond {
+		t.Errorf("health check interval: got %v", healthCheck.Interval.Duration)
+	}
+	if healthCheck.Timeout.Duration != 5*time.Second {
+		t.Errorf("health check timeout: got %v", healthCheck.Timeout.Duration)
+	}
+}
+
 func boolPtr(b bool) *bool {
 	return &b
 }

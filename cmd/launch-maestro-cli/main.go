@@ -145,6 +145,10 @@ func run(configPath string, restart bool) error {
 	}
 
 	if err := runner.LaunchAll(ctx); err != nil {
+		if errors.Is(err, launcher.ErrPIDStoreLoad) {
+			return fmt.Errorf("refusing to launch: %w", err)
+		}
+
 		return fmt.Errorf("error running commands: %w", err)
 	}
 
@@ -231,20 +235,20 @@ func addCmd(args []string, globalConfigPath string) error {
 func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, envStr, cwd, dependsOnStr string) (*config.Command, error) {
 	var delay time.Duration
 	if delayStr != "" {
-		seconds, err := strconv.ParseFloat(delayStr, 64)
+		seconds, err := config.ParseSeconds(delayStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid delay %q: %w", delayStr, err)
 		}
-		delay = time.Duration(int64(seconds*1000)) * time.Millisecond
+		delay = time.Duration(seconds * float64(time.Second))
 	}
 
 	var timeout time.Duration
 	if timeoutStr != "" {
-		seconds, err := strconv.ParseFloat(timeoutStr, 64)
+		seconds, err := config.ParseSeconds(timeoutStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid timeout %q: %w", timeoutStr, err)
 		}
-		timeout = time.Duration(int64(seconds*1000)) * time.Millisecond
+		timeout = time.Duration(seconds * float64(time.Second))
 	}
 
 	args, err := shellwords.Parse(argsStr)
@@ -392,14 +396,27 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 	if err != nil {
 		return err
 	}
+	pidFile := absPath + ".pids.json"
 
-	store := launcher.NewPIDStore(absPath+".pids.json", log)
-	if err := store.Load(); err != nil {
-		return fmt.Errorf("failed to load pid store: %w", err)
-	}
+	// The config is only needed to stop the commands in reverse dependency
+	// order. Without it the tracked processes are still stopped, but
+	// without that order.
+	cfg, cfgErr := config.Load(*configPath)
+	if cfgErr != nil {
+		log.Warn("failed to load config, stopping the tracked processes without dependency order", "error", cfgErr)
 
-	if err := store.StopAll(context.Background()); err != nil {
-		return err
+		store := launcher.NewPIDStore(pidFile, log)
+		if err := store.Load(); err != nil {
+			return fmt.Errorf("failed to load pid store: %w", err)
+		}
+		if err := store.StopAll(context.Background()); err != nil {
+			return err
+		}
+	} else {
+		runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
+		if err := runner.StopAll(context.Background()); err != nil {
+			return err
+		}
 	}
 
 	_, _ = fmt.Fprint(os.Stdout, "all commands stopped\n")
