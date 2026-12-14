@@ -95,10 +95,7 @@ run: build
 
 # Normalise TAG / VERSION: accept either, auto-prefix `v` if missing.
 # `release` is the canonical entry point; other targets just call it.
-TAG     ?= $(if $(VERSION),$(VERSION),)
-ifeq ($(origin TAG),file)
-  $(error Usage: make release TAG=vX.Y.Z  or  make release VERSION=X.Y.Z)
-endif
+TAG ?= $(if $(VERSION),$(VERSION),)
 
 # Strip a leading `v` for validation, then re-add it — we always use vX.Y.Z.
 RELEASE_VER := $(patsubst v%,%,$(TAG))
@@ -109,8 +106,8 @@ RELEASE_TAG := v$(RELEASE_VER)
 RELEASE_SEMVER_RE := ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$$
 
 release-check:
-ifndef TAG
-	$(error TAG is required. Usage: make release TAG=vX.Y.Z)
+ifeq ($(TAG),)
+	$(error TAG is required. Usage: make release TAG=vX.Y.Z  or  make release VERSION=X.Y.Z)
 endif
 	@if ! echo '$(RELEASE_VER)' | grep -Eq '$(RELEASE_SEMVER_RE)'; then \
 		echo "Error: '$(RELEASE_TAG)' is not a valid semver tag." >&2; \
@@ -154,7 +151,7 @@ release: release-check
 	@echo "  https://github.com/Vadiok/launch-maestro-cli/actions"
 
 release-push-only:
-ifndef TAG
+ifeq ($(TAG),)
 	$(error TAG is required. Usage: make release-push-only TAG=vX.Y.Z)
 endif
 	@if ! git show-ref --tags --quiet --verify refs/tags/$(RELEASE_TAG); then \
