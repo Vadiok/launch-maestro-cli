@@ -387,6 +387,287 @@ commands:
 	}
 }
 
+func TestValidationErrorsNameTheCommand(t *testing.T) {
+	tests := []struct {
+		name     string
+		yaml     string
+		contains []string
+	}{
+		{
+			name: "duplicate name",
+			yaml: `
+commands:
+  - name: "web"
+    cmd: "app"
+  - name: "web"
+    cmd: "app2"
+`,
+			contains: []string{"duplicate command name", "web"},
+		},
+		{
+			name: "missing cmd",
+			yaml: `
+commands:
+  - name: "web"
+`,
+			contains: []string{"missing executable file", "web"},
+		},
+		{
+			name: "missing dependency",
+			yaml: `
+commands:
+  - name: "api"
+    cmd: "app"
+    depends_on: ["db"]
+`,
+			contains: []string{"dependency not found", "api", "db"},
+		},
+		{
+			name: "self dependency",
+			yaml: `
+commands:
+  - name: "api"
+    cmd: "app"
+    depends_on: ["api"]
+`,
+			contains: []string{"depends on itself", "api"},
+		},
+		{
+			name: "health check without command",
+			yaml: `
+commands:
+  - name: "db"
+    cmd: "postgres"
+    health_check:
+      interval: 1
+`,
+			contains: []string{"health check command is required", "db"},
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(configPath, []byte(testCase.yaml), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected a validation error")
+			}
+			for _, want := range testCase.contains {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveCommand_ErrorsNameTheCommand(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "db", Cmd: "postgres"},
+		{Name: "api", Cmd: "app", DependsOn: StringOrList{"db"}},
+	}}
+
+	err := cfg.RemoveCommand("db", false)
+	if err == nil {
+		t.Fatal("expected an error for a command with dependents")
+	}
+	if !strings.Contains(err.Error(), "db") || !strings.Contains(err.Error(), "api") {
+		t.Errorf("expected the error to name the command and its dependents, got %v", err)
+	}
+
+	err = cfg.RemoveCommand("missing", false)
+	if err == nil {
+		t.Fatal("expected an error for an unknown command")
+	}
+	if !strings.Contains(err.Error(), "missing") {
+		t.Errorf("expected the error to name the command, got %v", err)
+	}
+}
+
+func TestLoad_RejectsMultipleDocuments(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+commands:
+  - name: "second"
+    cmd: "app2"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for a file with several documents")
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestLoad_AcceptsTrailingDocumentSeparator(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Commands) != 1 {
+		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+	}
+}
+
+func TestResolveEnvVars_CrossReferences(t *testing.T) {
+	t.Setenv("TEST_HOST", "localhost")
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "$TEST_HOST"
+    args: ["--url", "http://$HOST:$PORT"]
+    env:
+      HOST: "$TEST_HOST"
+      PORT: "8080"
+      URL: "http://$HOST:$PORT"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	cmd := cfg.Commands[0]
+	if cmd.Env["HOST"] != "localhost" {
+		t.Errorf("env HOST: got %q, want %q", cmd.Env["HOST"], "localhost")
+	}
+	if cmd.Env["URL"] != "http://localhost:8080" {
+		t.Errorf("env URL: got %q, want %q", cmd.Env["URL"], "http://localhost:8080")
+	}
+	// The arguments are resolved against the env map of the command and
+	// against the environment of the process.
+	if cmd.Args[1] != "http://localhost:8080" {
+		t.Errorf("arg: got %q, want %q", cmd.Args[1], "http://localhost:8080")
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("unexpected warnings: %v", cfg.Warnings)
+	}
+}
+
+func TestResolveEnvVars_MissingVariableIsReported(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "app"
+    args: ["--port", "${TEST_MISSING_PORT}"]
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Commands[0].Args[1] != "" {
+		t.Errorf("arg: got %q, want an empty string", cfg.Commands[0].Args[1])
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %v", cfg.Warnings)
+	}
+	if !strings.Contains(cfg.Warnings[0], "TEST_MISSING_PORT") {
+		t.Errorf("expected the warning to name the variable, got %q", cfg.Warnings[0])
+	}
+}
+
+func TestResolveEnvVars_RequiredVariable(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "app"
+    args: ["--port", "${TEST_REQUIRED_PORT:?the port is required}"]
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for a missing required variable")
+	}
+	if !strings.Contains(err.Error(), "the port is required") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestResolveEnvVars_SelfReferenceUsesInheritedValue(t *testing.T) {
+	t.Setenv("TEST_PATH", "/usr/bin")
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "app"
+    env:
+      TEST_PATH: "/opt/bin:$TEST_PATH"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Commands[0].Env["TEST_PATH"]; got != "/opt/bin:/usr/bin" {
+		t.Errorf("env TEST_PATH: got %q, want %q", got, "/opt/bin:/usr/bin")
+	}
+}
+
+func TestResolveEnvVars_Cycle(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "app"
+    env:
+      A: "$B"
+      B: "$A"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for a cycle in the env map")
+	}
+	if !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
 func TestFullCommand(t *testing.T) {
 	cmd := Command{
 		Cmd:   "echo",

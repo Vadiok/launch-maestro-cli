@@ -209,6 +209,34 @@ permissions, since they may contain secrets in `env`.
 | `detach` | bool | | Run in background (default `true`) |
 | `shell` | bool | | Run via shell (default `false`). The `cmd` field is passed to the shell as a raw command string, the `args` are quoted for the shell of the platform, so an argument with spaces stays a single word |
 
+### Environment variables
+
+`$VAR` and `${VAR}` are expanded in `cmd`, `args`, `cwd` and in the values of
+the `env` map. A reference is resolved against the environment of the process
+and against the `env` map of the command, where the map takes precedence:
+
+```yaml
+commands:
+  - name: "app"
+    cmd: "$HOME/.local/bin/my-app"
+    env:
+      HOST: "localhost"                 # a plain value
+      PORT: "8080"
+      URL: "http://$HOST:$PORT"         # refers to the other keys of the map
+      PATH: "$HOME/.local/bin:$PATH"    # refers to the inherited value
+```
+
+A reference to a variable that is not set expands to an empty string and is
+reported as a warning. Use `${VAR:?message}` to make the configuration fail
+instead:
+
+```yaml
+    args: ["--port", "${APP_PORT:?the port is required}"]
+```
+
+A file with several YAML documents is rejected: the configuration must be a
+single document.
+
 ### Health checks
 
 `depends_on` waits until the dependency has *started*. Add a `health_check` to
@@ -272,6 +300,21 @@ In this example:
 1. `database` starts first
 2. Then `migrations` (waits for completion, since `detach: false`)
 3. `api-server` and `worker` start in parallel
+
+## Docker
+
+```bash
+make docker-build                                    # Build the image
+docker run --rm -v "$PWD:/work" launch-maestro-cli -config /work/config.yaml
+```
+
+The version of the binary is passed to the image as a build argument, so
+`launch-maestro-cli -version` reports the version the image was built from
+instead of `dev`.
+
+The CLI is the entry point of the container: when it exits, the container
+stops and the detached commands it started die with it. Use commands with
+`detach: false` for the ones that must keep running in the container.
 
 ## Development
 

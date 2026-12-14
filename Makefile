@@ -5,7 +5,7 @@ BUILD_DIR=./bin
 DIST_DIR=./dist
 MAIN_PATH=./cmd/launch-maestro-cli
 
-PLATFORMS = linux/amd64 linux/arm64 darwin/amd64 windows/amd64
+PLATFORMS = linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
 default: help
 
@@ -57,17 +57,18 @@ coverage:
 	@echo "HTML report: go tool cover -html=coverage.out"
 
 cross-build:
+	@mkdir -p $(BUILD_DIR)
 	@for platform in $(PLATFORMS); do \
 		goos=$${platform%%/*}; \
 		goarch=$${platform##*/}; \
 		ext=""; \
 		if [ "$$goos" = "windows" ]; then ext=".exe"; fi; \
 		echo "building $(BINARY_NAME) for $$goos/$$goarch..."; \
-		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$(BUILD_DIR)/$(BINARY_NAME)-$$goos-$$goarch$$ext" $(MAIN_PATH); \
+		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)" -o "$(BUILD_DIR)/$(BINARY_NAME)-$$goos-$$goarch$$ext" $(MAIN_PATH); \
 	done
 
 docker-build:
-	docker build -t $(BINARY_NAME) .
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) -t $(BINARY_NAME) .
 
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR)
@@ -142,15 +143,17 @@ release-dry: release-check
 	@echo ""
 	@echo "Dry run — nothing was pushed."
 	@echo "  git tag -a $(RELEASE_TAG) -m 'Release $(RELEASE_TAG)'"
-	@echo "  git push origin $(RELEASE_TAG)"
+	@echo "  git push origin HEAD $(RELEASE_TAG)"
 
-release: release-check
+# The checks run before the tag is created: the CI workflow does not run on
+# tags, so a broken commit would never be caught.
+release: release-check test lint
 	@echo ""
 	@printf "Create and push '%s'? [y/N] " "$(RELEASE_TAG)"; \
 	read -r ans; \
 	case "$$ans" in [yY]|[yY][eE][sS]) ;; *) echo "Aborted."; exit 1 ;; esac
 	git tag -a $(RELEASE_TAG) -m "Release $(RELEASE_TAG)"
-	git push origin $(RELEASE_TAG)
+	git push origin HEAD $(RELEASE_TAG)
 	@echo ""
 	@echo "✓ Tag pushed. CI will now run release.yml."
 	@echo "  https://github.com/Vadiok/launch-maestro-cli/actions"
@@ -163,7 +166,7 @@ endif
 		echo "Error: local tag '$(RELEASE_TAG)' does not exist." >&2; \
 		exit 1; \
 	fi
-	git push origin $(RELEASE_TAG)
+	git push origin HEAD $(RELEASE_TAG)
 
 release-latest:
 	$(eval LATEST := $(shell git describe --tags --abbrev=0 2>/dev/null))

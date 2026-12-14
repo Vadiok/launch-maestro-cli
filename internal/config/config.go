@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -150,6 +151,7 @@ var (
 	errCommandMissingDependency   = errors.New("command dependency not found")
 	errDependencyCycle            = errors.New("cycle detected in dependencies")
 	errTopologicalIncomplete      = errors.New("cycle in dependencies (topological sort incomplete)")
+	errMultipleYAMLDocuments      = errors.New("multiple YAML documents are not supported, the file must contain a single document")
 )
 
 // ParseSeconds parses a string into a number of seconds (float64),
@@ -222,7 +224,9 @@ const (
 
 // unmarshalConfig decodes YAML into Config, rejecting unknown fields so that
 // typos (e.g. "depend_on" instead of "depends_on") are reported as errors
-// instead of being silently ignored.
+// instead of being silently ignored. A file with more than one document is
+// rejected as well, because everything but the first document would be
+// silently dropped.
 func unmarshalConfig(data []byte) (*Config, error) {
 	var cfg Config
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -232,6 +236,17 @@ func unmarshalConfig(data []byte) (*Config, error) {
 			return &cfg, nil
 		}
 
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+
+	var extra Config
+	switch err := decoder.Decode(&extra); {
+	case err == nil:
+		if len(extra.Commands) > 0 {
+			return nil, errMultipleYAMLDocuments
+		}
+	case errors.Is(err, io.EOF):
+	default:
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
@@ -262,7 +277,9 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Warnings = warnings
 
-	cfg.resolveEnvVars()
+	if err := cfg.resolveEnvVars(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
 	cfg.setDefaults()
 
 	return cfg, nil
@@ -353,10 +370,10 @@ func (c *Config) AddCommand(cmd Command) error {
 		return errCommandNameRequired
 	}
 	if cmd.Cmd == "" {
-		return errCommandMissingExec
+		return fmt.Errorf("%w: %q", errCommandMissingExec, cmd.Name)
 	}
 	if c.GetCommand(cmd.Name) != nil {
-		return errDuplicateCommandName
+		return fmt.Errorf("%w: %q", errDuplicateCommandName, cmd.Name)
 	}
 
 	c.Commands = append(c.Commands, cmd)
@@ -378,7 +395,7 @@ func (c *Config) RemoveCommand(name string, cascade bool) error {
 	dependents := c.dependentsOf(name)
 	if len(dependents) > 0 {
 		if !cascade {
-			return errCommandCannotBeRemoved
+			return fmt.Errorf("%w: %q is required by %s", errCommandCannotBeRemoved, name, strings.Join(dependents, ", "))
 		}
 		// Remove dependents recursively. A dependent may already have been
 		// removed by an earlier cascade step (shared subtrees), skip those.
@@ -400,7 +417,7 @@ func (c *Config) RemoveCommand(name string, cascade bool) error {
 		}
 	}
 
-	return errCommandNotFound
+	return fmt.Errorf("%w: %q", errCommandNotFound, name)
 }
 
 // dependentsOf returns the names of commands that directly depend on the
@@ -463,10 +480,10 @@ func (c *Config) validateCommand(idx int, cmd Command, names map[string]int) ([]
 		return nil, errCommandMissingName
 	}
 	if cmd.Cmd == "" {
-		return nil, errCommandMissingExec
+		return nil, fmt.Errorf("%w: %q", errCommandMissingExec, cmd.Name)
 	}
 	if _, ok := names[cmd.Name]; ok {
-		return nil, errDuplicateCommandName
+		return nil, fmt.Errorf("%w: %q", errDuplicateCommandName, cmd.Name)
 	}
 	names[cmd.Name] = idx
 
@@ -476,7 +493,7 @@ func (c *Config) validateCommand(idx int, cmd Command, names map[string]int) ([]
 	}
 
 	if cmd.HealthCheck != nil && len(cmd.HealthCheck.Command) == 0 {
-		return nil, errHealthCheckCommandRequired
+		return nil, fmt.Errorf("%w: %q", errHealthCheckCommandRequired, cmd.Name)
 	}
 
 	return warnings, nil
@@ -500,7 +517,7 @@ func (c *Config) checkSelfDependencies() error {
 	for _, cmd := range c.Commands {
 		for _, dep := range cmd.DependsOn {
 			if dep == cmd.Name {
-				return errCommandDependsOnSelf
+				return fmt.Errorf("%w: %q", errCommandDependsOnSelf, cmd.Name)
 			}
 		}
 	}
@@ -513,7 +530,7 @@ func (c *Config) validateDependencies() error {
 	for _, cmd := range c.Commands {
 		for _, dep := range cmd.DependsOn {
 			if !c.hasCommand(dep) {
-				return errCommandMissingDependency
+				return fmt.Errorf("%w: %q depends on %q", errCommandMissingDependency, cmd.Name, dep)
 			}
 		}
 	}
@@ -572,20 +589,50 @@ func hasCycle(commands []Command) bool {
 	return false
 }
 
-func (c *Config) resolveEnvVars() {
+// resolveEnvVars expands the environment variable references of the commands.
+// The values of the env map of a command can refer to each other and to the
+// environment of the process. A reference to a variable that is not set
+// expands to an empty string and is reported as a warning. A reference of the
+// form ${VAR:?message} fails with the given message.
+func (c *Config) resolveEnvVars() error {
 	for i := range c.Commands {
 		cmd := &c.Commands[i]
-		cmd.Cmd = os.ExpandEnv(cmd.Cmd)
+		expander := newEnvExpander(cmd.Env)
+
+		env, err := expander.expandEnv()
+		if err != nil {
+			return fmt.Errorf("command %q: %w", cmd.Name, err)
+		}
+		cmd.Env = env
+
+		expanded, err := expander.expandString(cmd.Cmd)
+		if err != nil {
+			return fmt.Errorf("command %q: cmd: %w", cmd.Name, err)
+		}
+		cmd.Cmd = expanded
+
 		for j := range cmd.Args {
-			cmd.Args[j] = os.ExpandEnv(cmd.Args[j])
+			expanded, err := expander.expandString(cmd.Args[j])
+			if err != nil {
+				return fmt.Errorf("command %q: argument %d: %w", cmd.Name, j, err)
+			}
+			cmd.Args[j] = expanded
 		}
-		for k, v := range cmd.Env {
-			cmd.Env[k] = os.ExpandEnv(v)
-		}
+
 		if cmd.CWD != "" {
-			cmd.CWD = os.ExpandEnv(cmd.CWD)
+			expanded, err := expander.expandString(cmd.CWD)
+			if err != nil {
+				return fmt.Errorf("command %q: cwd: %w", cmd.Name, err)
+			}
+			cmd.CWD = expanded
+		}
+
+		for _, name := range expander.missingNames() {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("command %q: environment variable %q is not set", cmd.Name, name))
 		}
 	}
+
+	return nil
 }
 
 func (c *Config) setDefaults() {

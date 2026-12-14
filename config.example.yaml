@@ -58,6 +58,9 @@ commands:
     detach: true
 
   # Environment variable support in config (${VAR} or $VAR)
+  # The values of the env map can refer to each other and to the environment
+  # of the process. A reference to a variable that is not set expands to an
+  # empty string and is reported as a warning; ${VAR:?message} fails instead.
   - name: "with-expand"
     cmd: "$HOME/.local/bin/my-app"
     args: ["--config", "$HOME/config.yaml"]
