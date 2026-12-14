@@ -175,13 +175,12 @@ func (s *PIDStore) Get(name string) (int, bool) {
 	return entry.PID, ok
 }
 
-// Delete removes name from the store and persists the change.
+// Delete removes name from the store and persists the change. A failure to
+// persist the change is logged, because the caller cannot handle it.
 func (s *PIDStore) Delete(name string) {
-	s.mu.Lock()
-	delete(s.data, name)
-	s.mu.Unlock()
-
-	_ = s.save()
+	if err := s.remove(name); err != nil {
+		s.log.Warn("failed to persist pid store", "path", s.path, "error", err)
+	}
 }
 
 // All returns a copy of all tracked PIDs.

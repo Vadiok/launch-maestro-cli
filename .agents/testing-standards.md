@@ -51,36 +51,45 @@ go tool cover -html=coverage.out
 ### 1. Table-Driven Tests (Preferred)
 
 ```go
-func TestDuration_UnmarshalYAML(t *testing.T) {
+func TestDelaySeconds_UnmarshalYAML(t *testing.T) {
     tests := []struct {
         name     string
         input    string
         expected time.Duration
         wantErr  bool
     }{
-        {"milliseconds", "100ms", 100 * time.Millisecond, false},
-        {"seconds", "1s", 1 * time.Second, false},
-        {"compound", "1m30s", 90 * time.Second, false},
+        {"fraction", "1.5", 1500 * time.Millisecond, false},
         {"zero", "0", 0, false},
+        {"negative", "-1", 0, true},
         {"invalid", "invalid", 0, true},
     }
 
-    for _, tc := range tests {
-        t.Run(tc.name, func(t *testing.T) {
-            var d Duration
-            node := &yaml.Node{Kind: yaml.ScalarNode, Value: tc.input}
-            err := d.UnmarshalYAML(node)
+    for _, testCase := range tests {
+        t.Run(testCase.name, func(t *testing.T) {
+            var delay DelaySeconds
+            node := &yaml.Node{Kind: yaml.ScalarNode, Value: testCase.input}
+            err := delay.UnmarshalYAML(node)
 
-            if tc.wantErr {
-                assert.Error(t, err)
-            } else {
-                assert.NoError(t, err)
-                assert.Equal(t, tc.expected, d.Duration)
+            if testCase.wantErr {
+                if err == nil {
+                    t.Fatal("expected an error")
+                }
+                return
+            }
+            if err != nil {
+                t.Fatalf("UnmarshalYAML: %v", err)
+            }
+            if delay.Duration != testCase.expected {
+                t.Errorf("duration: got %v, want %v", delay.Duration, testCase.expected)
             }
         })
     }
 }
 ```
+
+The durations of the configuration are numbers of seconds (`delay: 1.5`), not
+Go duration strings: `parseSeconds` (exported as `config.ParseSeconds`)
+rejects values like `50ms`.
 
 ### 2. Integration Tests with Temp Dir
 
@@ -95,10 +104,14 @@ commands:
 `
     tmpDir := t.TempDir()
     configPath := filepath.Join(tmpDir, "config.yaml")
-    require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0644))
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
 
     cfg, err := config.Load(configPath)
-    require.NoError(t, err)
+    if err != nil {
+        t.Fatalf("Load config: %v", err)
+    }
 
     log := logger.New()
     l := launcher.New(log, cfg)
@@ -106,11 +119,17 @@ commands:
     ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
     defer cancel()
 
-    require.NoError(t, l.LaunchAll(ctx))
+    if err := l.LaunchAll(ctx); err != nil {
+        t.Fatalf("LaunchAll: %v", err)
+    }
 
     pids := l.GetPIDs()
-    assert.Len(t, pids, 1)
-    assert.Contains(t, pids, "sleep-1")
+    if len(pids) != 1 {
+        t.Errorf("expected 1 PID, got %d", len(pids))
+    }
+    if _, ok := pids["sleep-1"]; !ok {
+        t.Error("missing PID for sleep-1")
+    }
 }
 ```
 
@@ -135,8 +154,11 @@ commands:
     }()
 
     err := l.LaunchAll(ctx)
-    require.Error(t, err)
-    assert.Equal(t, context.Canceled, err)
+    // The error is wrapped with the name of the command, so it is checked
+    // with errors.Is instead of a comparison.
+    if !errors.Is(err, context.Canceled) {
+        t.Fatalf("expected context.Canceled, got %v", err)
+    }
 }
 ```
 
@@ -144,12 +166,13 @@ commands:
 
 ```go
 func TestLauncher_Timeout(t *testing.T) {
+    // The timeout is a number of seconds, not a Go duration string.
     yamlContent := `
 commands:
   - name: "sleep-long"
     cmd: "sleep"
     args: ["100"]
-    timeout: "50ms"
+    timeout: 0.05
     detach: false
 `
     // ... setup ...
@@ -158,8 +181,12 @@ commands:
     defer cancel()
 
     err := l.LaunchAll(ctx)
-    require.Error(t, err)
-    assert.Contains(t, err.Error(), "timeout")
+    if err == nil {
+        t.Fatal("expected a timeout error")
+    }
+    if !strings.Contains(err.Error(), "timeout") {
+        t.Errorf("expected a timeout error, got %v", err)
+    }
 }
 ```
 
@@ -167,24 +194,30 @@ commands:
 
 ### Assertion Library
 
-We use standard library assertions. Consider `testify` if needed:
+We use the standard library only; `testify` is not a dependency of the
+project:
 
 ```go
-import (
-    "testing"
-    "github.com/stretchr/testify/assert"
-    "github.com/stretchr/testify/require"
-)
+if err != nil {
+    t.Fatalf("Load config: %v", err)
+}
+if !errors.Is(err, context.Canceled) {
+    t.Fatalf("expected context.Canceled, got %v", err)
+}
+if !strings.Contains(err.Error(), "timeout") {
+    t.Errorf("unexpected error: %v", err)
+}
 ```
 
 ### Common Patterns
 
 | Pattern | Usage |
 |---------|-------|
-| `require.NoError(t, err)` | Fail fast on setup errors |
-| `assert.Equal(t, expected, actual)` | Continue on assertion failure |
-| `assert.Contains(t, s, substr)` | String/substring checks |
-| `assert.Len(t, slice, n)` | Slice/map length |
+| `t.Fatalf` | Fail fast on setup errors |
+| `t.Errorf` | Continue on assertion failure |
+| `errors.Is(err, target)` | Check a wrapped error |
+| `strings.Contains(s, substr)` | String/substring checks |
+| `len(x)` | Slice/map length |
 | `t.Cleanup(fn)` | Cleanup after test |
 
 ## Coverage Goals
@@ -235,7 +268,7 @@ TestLoad_MissingName
 TestLauncher_LaunchAll_Simple
 TestLauncher_LaunchAll_WithDependencies
 TestLauncher_LaunchAll_ContextCancelled
-TestDuration_UnmarshalYAML
+TestDelaySeconds_UnmarshalYAML
 TestConfig_TopologicalOrder
 ```
 
@@ -274,11 +307,17 @@ testdata/
 ```go
 func TestGoldenConfig(t *testing.T) {
     golden, err := os.ReadFile("testdata/golden_config.yaml")
-    require.NoError(t, err)
+    if err != nil {
+        t.Fatalf("read golden file: %v", err)
+    }
 
     cfg := createTestConfig()
     output, err := yaml.Marshal(cfg)
-    require.NoError(t, err)
+    if err != nil {
+        t.Fatalf("marshal config: %v", err)
+    }
 
-    assert.Equal(t, string(golden), string(output))
+    if string(golden) != string(output) {
+        t.Errorf("output does not match the golden file:\n%s", output)
+    }
 }

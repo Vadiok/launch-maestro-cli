@@ -151,7 +151,7 @@ launch-maestro-cli/
 
 ```bash
 # Build with debug symbols
-go build -gcflags="all=-N -l" -o bin/launch-maestro ./cmd/launch-maestro-cli
+go build -gcflags="all=-N -l" -o bin/launch-maestro-cli ./cmd/launch-maestro-cli
 
 # Debug with dlv
 dlv exec bin/launch-maestro-cli -- -config config.yaml
@@ -161,7 +161,7 @@ dlv exec bin/launch-maestro-cli -- -config config.yaml
 
 ```bash
 # The logger uses JSON output by default
-./bin/launch-maestro -config config.yaml 2>&1 | jq
+./bin/launch-maestro-cli -config config.yaml 2>&1 | jq
 ```
 
 ## Profiling
@@ -192,10 +192,22 @@ go mod verify
 
 ## Release Process
 
-1. Update version in `cmd/launch-maestro-cli/main.go` (or use ldflags)
-2. Tag release: `git tag v1.0.0`
-3. Build: `make build`
-4. Test binary: `./bin/launch-maestro-cli -version`
-5. Push tag: `git push origin v1.0.0`
+The release is done with the `release` target of the Makefile: it validates
+the version, checks that the working tree is clean, runs the tests and the
+linter, creates the tag and pushes the branch and the tag.
+
+```bash
+# Create and push the release v1.0.0
+make release TAG=v1.0.0
+
+# The same, the `v` is added automatically
+make release VERSION=1.0.0
+
+# Show what would happen without pushing anything
+make release-dry TAG=v1.0.0
+```
+
+The version of the binary comes from the git tag (`make build` uses
+`git describe`), so it does not have to be updated in the source.
 
 The GoReleaser (if configured) will handle cross-compilation and GitHub release.

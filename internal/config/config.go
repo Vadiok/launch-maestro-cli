@@ -70,46 +70,24 @@ func (s *StringOrList) UnmarshalYAML(value *yaml.Node) error {
 	return errInvalidStringOrListType
 }
 
-// DelaySeconds represents a command launch delay in seconds, stored internally
-// as milliseconds (time.Duration). It accepts either a number (int or float) or
-// a string with seconds, allowing fractional values up to milliseconds
-// (e.g. 1.5 or "0.25").
+// DelaySeconds represents a duration in seconds, stored internally as a
+// time.Duration. It accepts either a number (int or float) or a string with
+// seconds, allowing fractional values (e.g. 1.5 or "0.25"). It is used for
+// the launch delay of a command.
 type DelaySeconds struct {
 	time.Duration
 }
 
-// TimeoutSeconds represents a command execution timeout in seconds, stored
-// internally as milliseconds (time.Duration). It accepts either a number
-// (int or float) or a string with seconds, allowing fractional values up to
-// milliseconds (e.g. 1.5 or "0.25").
-type TimeoutSeconds struct {
-	time.Duration
-}
+// TimeoutSeconds represents a duration in seconds, used for the execution
+// timeout of a command. It is the same type as DelaySeconds: both hold a
+// number of seconds and are parsed and written the same way.
+type TimeoutSeconds = DelaySeconds
 
 // UnmarshalYAML decodes a YAML scalar node into a DelaySeconds duration.
 func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.ScalarNode {
-		return errInvalidDelayType
-	}
-
-	var s string
-	if err := value.Decode(&s); err != nil {
-		return err
-	}
-
-	seconds, err := ParseSeconds(s)
-	if err != nil {
-		return err
-	}
-	d.Duration = time.Duration(seconds * float64(time.Second))
-
-	return nil
-}
-
-// UnmarshalYAML decodes a YAML scalar node into a TimeoutSeconds duration.
-func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
-	if value.Kind != yaml.ScalarNode {
-		return errInvalidTimeoutType
+		// The line points to the field that holds the invalid value.
+		return fmt.Errorf("%w (line %d)", errInvalidDurationType, value.Line)
 	}
 
 	var s string
@@ -129,8 +107,7 @@ func (d *TimeoutSeconds) UnmarshalYAML(value *yaml.Node) error {
 // Sentinel errors returned by the configuration parsing and validation.
 var (
 	errInvalidStringOrListType = errors.New("invalid type: expected a string or a list of strings")
-	errInvalidDelayType        = errors.New("invalid delay type: expected a number or a string with seconds")
-	errInvalidTimeoutType      = errors.New("invalid timeout type: expected a number or a string with seconds")
+	errInvalidDurationType     = errors.New("invalid duration type: expected a number or a string with seconds")
 
 	// ErrInvalidSecondsFormat is returned when a value is not a valid number.
 	ErrInvalidSecondsFormat = errors.New("invalid seconds format")
@@ -176,23 +153,10 @@ func ParseSeconds(value string) (float64, error) {
 	return seconds, nil
 }
 
-// MarshalYAML serializes the delay as a number of seconds so it can be written
-// back to a YAML config file (e.g. 500ms becomes 0.5). A zero value is
-// omitted from the output.
+// MarshalYAML serializes the duration as a number of seconds so it can be
+// written back to a YAML config file (e.g. 500ms becomes 0.5). A zero value
+// is omitted from the output.
 func (d DelaySeconds) MarshalYAML() (interface{}, error) {
-	if d.Duration == 0 {
-		var omitted interface{}
-
-		return omitted, nil
-	}
-
-	return float64(d.Duration) / float64(time.Second), nil
-}
-
-// MarshalYAML serializes the timeout as a number of seconds so it can be
-// written back to a YAML config file (e.g. 5s becomes 5). A zero value is
-// omitted from the output.
-func (d TimeoutSeconds) MarshalYAML() (interface{}, error) {
 	if d.Duration == 0 {
 		var omitted interface{}
 
@@ -465,7 +429,9 @@ func (c *Config) validate() ([]string, error) {
 		return nil, err
 	}
 
-	if hasCycle(c.Commands) {
+	// TopologicalOrder detects the cycles of the dependency graph, so the
+	// graph does not need a second traversal for them.
+	if _, err := c.TopologicalOrder(); err != nil {
 		return nil, errDependencyCycle
 	}
 
@@ -543,46 +509,6 @@ func (c *Config) hasCommand(name string) bool {
 	for _, other := range c.Commands {
 		if other.Name == name {
 			return true
-		}
-	}
-
-	return false
-}
-
-func hasCycle(commands []Command) bool {
-	graph := make(map[string][]string)
-	for _, cmd := range commands {
-		graph[cmd.Name] = cmd.DependsOn
-	}
-
-	visited := make(map[string]bool)
-	recStack := make(map[string]bool)
-
-	var dfs func(string) bool
-	dfs = func(node string) bool {
-		visited[node] = true
-		recStack[node] = true
-
-		for _, neighbor := range graph[node] {
-			if !visited[neighbor] {
-				if dfs(neighbor) {
-					return true
-				}
-			} else if recStack[neighbor] {
-				return true
-			}
-		}
-
-		recStack[node] = false
-
-		return false
-	}
-
-	for node := range graph {
-		if !visited[node] {
-			if dfs(node) {
-				return true
-			}
 		}
 	}
 

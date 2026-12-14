@@ -188,11 +188,7 @@ func (l *Launcher) collectLaunchErrors(errCh <-chan error) error {
 		}
 	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("%w", errors.Join(errs...))
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // launchCommand launches a single command, waiting for its delay and

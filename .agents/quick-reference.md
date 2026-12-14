@@ -11,7 +11,7 @@ make build
 ./bin/launch-maestro-cli -config config.yaml
 
 # Version info
-./bin/launch-maestro -version
+./bin/launch-maestro-cli -version
 ```
 
 ## Project Structure
@@ -29,19 +29,20 @@ internal/logger/              # slog wrapper, JSON output
 // Config (internal/config/config.go)
 type Command struct {
     Name        string            `yaml:"name"`
-	Cmd         string            `yaml:"cmd"`
-	Args        StringOrList      `yaml:"args,omitempty"`
-	Env         map[string]string `yaml:"env,omitempty"`
-	CWD         string            `yaml:"cwd,omitempty"`
-	Delay       DelaySeconds      `yaml:"delay,omitempty"`
-	Timeout     TimeoutSeconds    `yaml:"timeout,omitempty"`
-	DependsOn   StringOrList      `yaml:"depends_on,omitempty"`
-    HealthCheck HealthCheck       `yaml:"health_check,omitempty"`
-    Detach    bool              `yaml:"detach,omitempty"`  // default: true
-    Shell     bool              `yaml:"shell,omitempty"`   // default: false
+    Cmd         string            `yaml:"cmd"`
+    Args        StringOrList      `yaml:"args,omitempty"`
+    Env         map[string]string `yaml:"env,omitempty"`
+    CWD         string            `yaml:"cwd,omitempty"`
+    Delay       DelaySeconds      `yaml:"delay,omitempty"`
+    Timeout     TimeoutSeconds    `yaml:"timeout,omitempty"`
+    DependsOn   StringOrList      `yaml:"depends_on,omitempty"`
+    HealthCheck *HealthCheck      `yaml:"health_check,omitempty"`
+    Detach      *bool             `yaml:"detach,omitempty"`  // default: true
+    Shell       bool              `yaml:"shell,omitempty"`   // default: false
 }
 
-// Duration wraps time.Duration with YAML unmarshaling
+// DelaySeconds and TimeoutSeconds wrap time.Duration with YAML
+// unmarshaling; TimeoutSeconds is an alias of DelaySeconds.
 ```
 
 ## Common Tasks
@@ -107,6 +108,11 @@ go mod tidy
 ## Release
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+# Creates the tag, runs the tests and the linter, and pushes the branch
+# and the tag. VERSION= is accepted as well, the `v` is added automatically.
+make release TAG=v1.0.0
+make release VERSION=1.0.0
+
+# Show what would happen without pushing anything
+make release-dry TAG=v1.0.0
 ```

@@ -668,6 +668,28 @@ commands:
 	}
 }
 
+func TestDuration_InvalidTypeReportsLine(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "web"
+    cmd: "app"
+    timeout:
+      a: b
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for a duration that is not a number")
+	}
+	if !strings.Contains(err.Error(), "line 6") {
+		t.Errorf("expected the error to point to the line, got %v", err)
+	}
+}
+
 func TestFullCommand(t *testing.T) {
 	cmd := Command{
 		Cmd:   "echo",

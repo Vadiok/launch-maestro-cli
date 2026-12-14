@@ -24,7 +24,7 @@ commands:
     cmd: "sleep"
     args: "10"          # Single string instead of array
     timeout: 1          # Kill process after 1 second (fractions allowed, e.g. 0.5)
-    detach: false       # Wait for completion (default false if timeout is set)
+    detach: false       # Wait for completion (detach defaults to true)
 
   # Dependencies: depends_on as a single string
   - name: "depends-on-simple"

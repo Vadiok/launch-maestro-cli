@@ -10,3 +10,5 @@ Tracks detached processes in `config.yaml.pids.json` for later stopping.
 ## Files
 - `internal/launcher/pidstore.go` — atomic JSON store
 - `internal/launcher/sysproc_linux.go` — Setsid, process group signals
+- `internal/launcher/sysproc_darwin.go` — zombie detection via the kernel process table
+- `internal/launcher/sysproc_otherunix.go` — zombie detection fallback (not supported, a zombie counts as running)
