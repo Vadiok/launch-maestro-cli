@@ -38,6 +38,9 @@ launch-maestro-cli -config /path/to/config.yaml
 # When -config is omitted, ./launch-maestro.yaml is used
 launch-maestro-cli
 
+# Stop the processes that are already running for the config and launch it again
+launch-maestro-cli -config config.yaml -restart
+
 # Show version (flag or subcommand)
 launch-maestro-cli -version
 launch-maestro-cli version
@@ -89,6 +92,23 @@ launch-maestro-cli list -config config.yaml
 
 If neither is provided, `./launch-maestro.yaml` is used.
 
+### Global `-restart` flag
+
+A configuration whose processes are still running is not launched a second
+time, because that would overwrite the PID file and orphan the running
+processes. The launch is refused with a hint to stop the processes first:
+
+```bash
+launch-maestro-cli -config config.yaml stop-all
+```
+
+The global `-restart` flag stops the running processes of the configuration
+and launches it again:
+
+```bash
+launch-maestro-cli -config config.yaml -restart
+```
+
 ### `add` command flags
 
 | Flag | Type | Default | Description |
@@ -126,8 +146,14 @@ that are no longer running are removed from the PID file.
 ### `stop` / `stop-all` commands
 
 Stop detached processes recorded in the PID file. `stop` targets one command
-by name; `stop-all` stops everything recorded for the config. Processes are
-sent `SIGTERM` first and escalated to `SIGKILL` after a grace period.
+by name; `stop-all` stops everything recorded for the config. The whole
+process group of a command is signaled, so its children are stopped as well.
+Processes are sent `SIGTERM` first and escalated to `SIGKILL` after a grace
+period.
+
+The PID file records the start time of every process, so a PID that was
+reused by an unrelated process after the tracked one exited is never
+signaled.
 
 ### `validate` command
 

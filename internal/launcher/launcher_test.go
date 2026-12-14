@@ -2,7 +2,6 @@ package launcher
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -343,6 +342,93 @@ commands:
 	}
 }
 
+func TestLauncher_LaunchAll_HealthCheckProbeTimeout(t *testing.T) {
+	// The probe never finishes, so only the timeout of the health check can
+	// stop it: a hanging probe must not block the health check forever.
+	yamlContent := `
+commands:
+  - name: "db"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    detach: true
+    health_check:
+      command: ["sleep", "100"]
+      interval: 0.05
+      timeout: 0.5
+`
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	defer cancel()
+
+	start := time.Now()
+	err := launch.LaunchAll(ctx)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected health check timeout error")
+	}
+	if !strings.Contains(err.Error(), "health check") {
+		t.Errorf("expected health check error, got %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("health check timeout was not enforced, the probe blocked for %v", elapsed)
+	}
+}
+
+func TestLauncher_LaunchAll_TimeoutKillsStubbornCommand(t *testing.T) {
+	// The command ignores SIGTERM, so it must be killed when the timeout
+	// expires.
+	yamlContent := `
+commands:
+  - name: "stubborn"
+    cmd: "sh"
+    args: ["-c", "trap '' TERM; while :; do sleep 0.05; done"]
+    timeout: 0.2
+    detach: false
+`
+	restore := commandTerminationGrace
+	commandTerminationGrace = 200 * time.Millisecond
+	defer func() { commandTerminationGrace = restore }()
+
+	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	defer cancel()
+
+	err := launch.LaunchAll(ctx)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("expected timeout error, got %v", err)
+	}
+
+	pid, ok := launch.GetPIDs()["stubborn"]
+	if !ok {
+		t.Fatal("missing PID for stubborn")
+	}
+	if !processGone(pid) {
+		t.Errorf("process %d survived the timeout", pid)
+	}
+}
+
+func TestLauncher_RunningProcesses(t *testing.T) {
+	launch, pid, _ := startSleeper(t)
+
+	if pid <= 0 {
+		t.Fatalf("expected a valid PID, got %d", pid)
+	}
+
+	running := launch.RunningProcesses()
+	if len(running) != 1 || running[0] != "sleeper" {
+		t.Errorf("expected [sleeper], got %v", running)
+	}
+
+	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStop()
+
+	if err := launch.Stop(ctxStop, "sleeper"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestLauncher_LaunchAll_DependsOnOrder(t *testing.T) {
 	// With working depends_on the commands must run sequentially.
 	// Without it they would all run in parallel.
@@ -421,8 +507,7 @@ func TestLauncher_Stop(t *testing.T) {
 		t.Skip("stop test requires Linux process signaling")
 	}
 
-	launch, _, cancel, pid, pidFile := startSleeper(t)
-	defer cancel()
+	launch, pid, pidFile := startSleeper(t)
 
 	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelStop()
@@ -440,8 +525,8 @@ func TestLauncher_Stop(t *testing.T) {
 }
 
 // startSleeper sets up a config with a detached sleep command, launches it,
-// and returns the launcher, context, cancel function, PID, and PID store path.
-func startSleeper(t *testing.T) (*Launcher, context.Context, context.CancelFunc, int, string) {
+// and returns the launcher, the PID and the PID store path.
+func startSleeper(t *testing.T) (*Launcher, int, string) {
 	t.Helper()
 
 	tmpDir := t.TempDir()
@@ -478,7 +563,7 @@ commands:
 		t.Fatal("missing PID for sleeper")
 	}
 
-	return launch, ctx, cancel, pid, pidFile
+	return launch, pid, pidFile
 }
 
 // assertProcessStopped waits for the process with pid to exit and fails the
@@ -503,15 +588,11 @@ func assertProcessStopped(t *testing.T, pid int) {
 func assertPIDStoreEntryRemoved(t *testing.T, pidFile, name string) {
 	t.Helper()
 
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("read pid store: %v", err)
+	store := NewPIDStore(pidFile, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
 	}
-	var remaining map[string]int
-	if err := json.Unmarshal(data, &remaining); err != nil {
-		t.Fatalf("parse pid store: %v", err)
-	}
-	if _, ok := remaining[name]; ok {
+	if _, ok := store.Get(name); ok {
 		t.Errorf("pid store still contains %q after stop", name)
 	}
 }

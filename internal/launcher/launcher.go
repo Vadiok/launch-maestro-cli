@@ -9,13 +9,17 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 )
+
+// commandTerminationGrace is how long a terminated command may take to exit
+// after it received the termination signal, before it is killed.
+var commandTerminationGrace = 5 * time.Second
 
 // Launcher launches the commands from a configuration.
 type Launcher struct {
@@ -186,20 +190,12 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	fullCmd := cmd.FullCommand()
 	l.log.Info("launching", "name", cmd.Name, "full_cmd", fullCmd, "cwd", cmd.CWD, "detach", cmd.Detach)
 
-	var execCmd *exec.Cmd
-	if cmd.Detach != nil && *cmd.Detach {
-		//nolint:gosec,noctx // Commands are provided by the user through the config file;
-		// launching them is the purpose of this tool. Detached processes must
-		// outlive the context, so CommandContext's watchdog is not used.
-		execCmd = exec.Command(fullCmd[0], fullCmd[1:]...)
-		execCmd.SysProcAttr = sysProcAttr(true)
-		// Stdin/Stdout/Stderr are nil, so exec connects them to /dev/null.
-		// A detached process must not keep the CLI's stdio open after exit.
-	} else {
-		//nolint:gosec // Commands are provided by the user through the config file;
-		// launching them is the purpose of this tool.
-		execCmd = exec.CommandContext(ctx, fullCmd[0], fullCmd[1:]...)
-		execCmd.SysProcAttr = sysProcAttr(false)
+	// cancelCommand stops the command when its timeout expires or the
+	// context is canceled. It is nil for detached commands, which outlive
+	// the launcher.
+	execCmd, cancelCommand := newCommand(ctx, cmd, fullCmd)
+	if cancelCommand != nil {
+		defer cancelCommand()
 	}
 	execCmd.Dir = cmd.CWD
 	execCmd.Env = l.buildEnv(cmd.Env)
@@ -231,7 +227,54 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 		return nil
 	}
 
-	return l.waitForCommand(ctx, execCmd, cmd, pid)
+	err := l.waitForCommand(ctx, execCmd, cmd, pid, cancelCommand)
+	// The command has finished, so it must not be tracked as a running
+	// process anymore.
+	if l.pidStore != nil {
+		l.pidStore.Delete(cmd.Name)
+	}
+
+	return err
+}
+
+// newCommand creates the command that runs the given configuration. The
+// returned cancel function stops the command and is nil for detached
+// commands, which outlive the launcher.
+func newCommand(ctx context.Context, cmd *config.Command, fullCmd []string) (*exec.Cmd, context.CancelFunc) {
+	if cmd.Detach != nil && *cmd.Detach {
+		//nolint:gosec,noctx // Commands are provided by the user through the config file;
+		// launching them is the purpose of this tool. Detached processes must
+		// outlive the context, so CommandContext's watchdog is not used.
+		execCmd := exec.Command(fullCmd[0], fullCmd[1:]...)
+		execCmd.SysProcAttr = sysProcAttr(true)
+		// Stdin/Stdout/Stderr are nil, so exec connects them to /dev/null.
+		// A detached process must not keep the CLI's stdio open after exit.
+
+		return execCmd, nil
+	}
+
+	commandCtx, cancel := context.WithCancel(ctx)
+	//nolint:gosec // Commands are provided by the user through the config file;
+	// launching them is the purpose of this tool.
+	execCmd := exec.CommandContext(commandCtx, fullCmd[0], fullCmd[1:]...)
+	execCmd.SysProcAttr = sysProcAttr(false)
+	// On cancellation the process group is terminated with SIGTERM and
+	// killed when it does not exit within the grace period.
+	execCmd.Cancel = func() error { return terminateCommand(execCmd) }
+	execCmd.WaitDelay = commandTerminationGrace
+
+	return execCmd, cancel
+}
+
+// terminateCommand terminates the process of the given command gracefully.
+// The whole process group is signaled, so the children of the command die
+// as well.
+func terminateCommand(execCmd *exec.Cmd) error {
+	if execCmd.Process == nil {
+		return os.ErrProcessDone
+	}
+
+	return terminateProcess(execCmd.Process.Pid)
 }
 
 // waitForDelay waits for the launch delay, returning early on context cancellation.
@@ -251,8 +294,9 @@ func (l *Launcher) waitForDelay(ctx context.Context, name string, delay time.Dur
 }
 
 // waitForCommand waits for a non-detached command to finish, enforcing its
-// timeout and context cancellation.
-func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *config.Command, pid int) error {
+// timeout and context cancellation. A command that does not stop within the
+// grace period after the termination signal is killed.
+func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *config.Command, pid int, cancelCommand context.CancelFunc) error {
 	if l.onStop != nil {
 		defer l.onStop(cmd.Name)
 	}
@@ -270,12 +314,17 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 	select {
 	case <-ctx.Done():
 		l.log.Warn("context canceled, terminating process group", "name", cmd.Name, "pid", pid)
-		_ = killProcessGroup(pid, syscall.SIGTERM)
+		// Canceling the command context makes the runtime terminate the
+		// process group and kill the process when it does not exit within
+		// the grace period.
+		cancelCommand()
+		l.waitForTermination(cmd.Name, pid, done)
 
 		return ctx.Err()
 	case <-timeoutCh:
 		l.log.Warn("command timeout, terminating process group", "name", cmd.Name, "pid", pid, "timeout", cmd.Timeout.Duration)
-		_ = killProcessGroup(pid, syscall.SIGTERM)
+		cancelCommand()
+		l.waitForTermination(cmd.Name, pid, done)
 
 		return errCommandTimeout
 	case err := <-done:
@@ -290,6 +339,14 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 	}
 }
 
+// waitForTermination waits for the terminated command to exit, so that no
+// process of the command is left running when the launcher returns.
+func (l *Launcher) waitForTermination(name string, pid int, done <-chan error) {
+	if err := <-done; err != nil {
+		l.log.Debug("command terminated", "name", name, "pid", pid, "error", err)
+	}
+}
+
 // errHealthCheckTimeout is returned when a command does not become ready
 // within its health check timeout.
 var errHealthCheckTimeout = errors.New("health check timeout exceeded")
@@ -297,6 +354,14 @@ var errHealthCheckTimeout = errors.New("health check timeout exceeded")
 // errHealthCheckCommandRequired is returned when a command configures a
 // health check without a probe command.
 var errHealthCheckCommandRequired = errors.New("health check command is required")
+
+// healthCheckProbeTimeout is the maximum time a single health check probe may
+// run when the health check has no overall timeout.
+const healthCheckProbeTimeout = 10 * time.Second
+
+// healthCheckProbeGrace is how long a canceled probe may take to exit before
+// it is killed.
+const healthCheckProbeGrace = 2 * time.Second
 
 // waitForHealthCheck runs the command's health check probe repeatedly until
 // it exits with code 0 or the timeout expires or the context is canceled.
@@ -311,64 +376,104 @@ func (l *Launcher) waitForHealthCheck(ctx context.Context, cmd *config.Command) 
 		interval = time.Second
 	}
 
-	var deadline time.Time
-	if healthCheck.Timeout.Duration > 0 {
-		deadline = time.Now().Add(healthCheck.Timeout.Duration)
-	}
+	// The health check timeout bounds the whole probing loop, so a probe
+	// that hangs cannot postpone the timeout indefinitely.
+	healthCtx, cancelHealth := healthCheckContext(ctx, healthCheck.Timeout.Duration)
+	defer cancelHealth()
 
 	for {
-		if err := l.runHealthCheck(ctx, cmd, healthCheck.Command); err == nil {
+		probeErr := l.runHealthCheck(healthCtx, cmd, healthCheck.Command)
+		if probeErr == nil {
 			l.log.Info("health check passed", "name", cmd.Name)
 
 			return nil
 		}
-
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return errHealthCheckTimeout
+		if err := healthCheckResult(ctx, healthCtx); err != nil {
+			return err
 		}
+		l.log.Debug("health check probe failed", "name", cmd.Name, "error", probeErr)
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-healthCtx.Done():
+			return errHealthCheckTimeout
 		case <-time.After(interval):
 		}
 	}
 }
 
+// healthCheckContext returns the context that bounds the health check. The
+// returned cancel function must always be called.
+func healthCheckContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+
+	return context.WithTimeout(ctx, timeout)
+}
+
+// healthCheckResult returns the error that ends the health check, or nil when
+// the next probe may be started.
+func healthCheckResult(ctx context.Context, healthCtx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if healthCtx.Err() != nil {
+		return errHealthCheckTimeout
+	}
+
+	return nil
+}
+
 // runHealthCheck runs a single health check probe. The probe passes when it
-// exits with code 0.
+// exits with code 0. Every probe is bounded by its own timeout, so a probe
+// that hangs is killed instead of blocking the health check forever.
 func (l *Launcher) runHealthCheck(ctx context.Context, cmd *config.Command, probe config.StringOrList) error {
 	if len(probe) == 0 {
 		return fmt.Errorf("health check command is required for %q: %w", cmd.Name, errHealthCheckCommandRequired)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout(ctx))
+	defer cancel()
 
 	//nolint:gosec // The health check command is provided by the user through the config file.
-	execCmd := exec.CommandContext(ctx, probe[0], probe[1:]...)
+	execCmd := exec.CommandContext(probeCtx, probe[0], probe[1:]...)
 	execCmd.Dir = cmd.CWD
 	execCmd.Env = l.buildEnv(cmd.Env)
+	execCmd.SysProcAttr = sysProcAttr(false)
+	// On timeout the probe is terminated with SIGTERM and killed when it does
+	// not exit within the grace period.
+	execCmd.Cancel = func() error { return terminateCommand(execCmd) }
+	execCmd.WaitDelay = healthCheckProbeGrace
 
 	if err := execCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start health check: %w", err)
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- execCmd.Wait()
-	}()
-
-	select {
-	case <-ctx.Done():
-		_ = execCmd.Process.Kill()
-		_ = execCmd.Wait()
-
-		return ctx.Err()
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("health check exited with error: %w", err)
-		}
-
-		return nil
+	// Wait is called exactly once: the command context cancels the probe and
+	// the runtime kills it when it does not exit within the grace period.
+	if err := execCmd.Wait(); err != nil {
+		return fmt.Errorf("health check exited with error: %w", err)
 	}
+
+	return nil
+}
+
+// probeTimeout returns the timeout of a single health check probe: the time
+// left until ctx expires, limited by healthCheckProbeTimeout.
+func probeTimeout(ctx context.Context) time.Duration {
+	timeout := healthCheckProbeTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
+	}
+
+	return timeout
 }
 
 func (l *Launcher) buildEnv(customEnv map[string]string) []string {
@@ -397,6 +502,24 @@ func (l *Launcher) GetPIDs() map[string]int {
 	}
 
 	return result
+}
+
+// RunningProcesses returns the names of the tracked processes that are still
+// running, sorted by name. It is used to detect a configuration that is
+// already running before it is launched a second time.
+func (l *Launcher) RunningProcesses() []string {
+	if l.pidStore == nil {
+		return nil
+	}
+
+	running := l.pidStore.Running()
+	names := make([]string, 0, len(running))
+	for name := range running {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	return names
 }
 
 // Stop stops the detached process tracked under name. It sends SIGTERM,

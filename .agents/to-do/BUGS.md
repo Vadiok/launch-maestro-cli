@@ -9,55 +9,6 @@ Severity: **Critical** (safety / data loss / races) · **High** (broken behavior
 
 ---
 
-## Critical
-
-### B1. Health check: double `exec.Cmd.Wait()` and unenforced timeout
-**File:** `internal/launcher/launcher.go` (`runHealthCheck`, `waitForHealthCheck`)
-- On `ctx.Done()` the code calls `execCmd.Process.Kill()` **and** `execCmd.Wait()`,
-  while a goroutine is already blocked in `execCmd.Wait()`. `exec.Cmd.Wait` must be
-  called exactly once; this is a data race / invalid usage (`Wait was already called`).
-- There is no per-probe timeout. `waitForHealthCheck` checks the overall deadline
-  only *between* probes, so a probe that hangs (e.g. `pg_isready` waiting on a dead
-  network) blocks forever and `health_check.timeout` is never enforced.
-**Fix:** give each probe its own `context.WithTimeout`; remove the manual
-`Kill()+Wait()` and rely on `CommandContext` + a single `Wait()`; use
-`exec.Cmd.Cancel`/`WaitDelay` for cleanup.
-
-### B2. PID reuse can terminate an unrelated process
-**File:** `internal/launcher/pidstore.go` (`Stop`, `StopAll`)
-PIDs are persisted across CLI invocations with no identity check. If a tracked
-process dies and the OS reuses its PID, `stop`/`stop-all` will SIGTERM/SIGKILL an
-innocent process.
-**Fix:** store process start time (Linux `/proc/<pid>/stat` field 22) or a pidfd /
-cmdline fingerprint at `Put` time and verify it before signaling.
-
-### B3. `stop` / `stop-all` kill only the leader, not the process group
-**File:** `internal/launcher/pidstore.go` (`Stop` → `terminateProcess`)
-Detached processes are session/group leaders (`Setsid`). Signaling a single PID
-leaves children alive (e.g. `shell: true` pipelines, `sh -c 'a & b'`). This is
-inconsistent with `killProcessGroup` used on timeout.
-**Fix:** signal the group (`kill(-pid, …)`) with a fallback to the single PID;
-on Windows use Job Objects (see F15).
-
-### B4. Timeout / cancellation never escalates to SIGKILL
-**File:** `internal/launcher/launcher.go` (`waitForCommand`)
-On timeout or ctx-cancel the code sends SIGTERM to the group and returns
-immediately. A process that ignores SIGTERM survives even with `detach: false`.
-On ctx-cancel the `CommandContext` watchdog also SIGKILLs the leader, undermining
-the "graceful" SIGTERM. The `Wait()` goroutine leaks for long-lived `api.Runner`.
-**Fix:** set `execCmd.Cancel = group SIGTERM` and `execCmd.WaitDelay = grace`, or
-wait with a grace period and escalate to SIGKILL (mirroring `PIDStore.Stop`).
-
-### B5. No guard against launching an already-running config
-**Files:** `cmd/launch-maestro-cli/main.go` (`run`), `internal/launcher/launcher.go`
-`run()` loads the PID store but never checks whether tracked processes are still
-alive. A second `launch-maestro-cli -config x.yaml` overwrites PIDs and orphans the
-first set of processes.
-**Fix:** before launching, check `IsProcessRunning` for each tracked name; refuse
-with a hint to `stop`/`stop-all`, or add `--restart`.
-
----
-
 ## High
 
 ### B6. Shell mode is broken on Windows and mishandles quoted args
@@ -218,7 +169,6 @@ SIGKILLing an already-dead process.
 ---
 
 ## Suggested fix order
-1. B1, B2, B3, B4, B5 (safety / correctness).
-2. B6–B13 (broken or fragile behavior).
-3. B14–B22 (robustness / CI / release).
-4. B23–B26 (docs / polish).
+1. B6–B13 (broken or fragile behavior).
+2. B14–B22 (robustness / CI / release).
+3. B23–B26 (docs / polish).

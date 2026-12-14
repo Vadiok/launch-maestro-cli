@@ -40,11 +40,16 @@ var (
 	errConfigFileExists = errors.New("config file already exists, use --force to overwrite")
 	errInvalidEnvVar    = errors.New("invalid environment variable, expected KEY=VAL")
 	errUnknownCommand   = errors.New("unknown command; available commands: init, add, remove, stop, stop-all, list, status, validate, version")
+
+	// errConfigAlreadyRunning is returned when the processes of the config
+	// are still running, so launching it again would orphan them.
+	errConfigAlreadyRunning = errors.New("configuration is already running")
 )
 
 func main() {
 	configPath := flag.String("config", "", "Path to YAML configuration file")
 	showVersion := flag.Bool("version", false, "Show version and exit")
+	restart := flag.Bool("restart", false, "Stop the processes that are already running for the config before launching it")
 	flag.Parse()
 
 	if *showVersion {
@@ -52,15 +57,15 @@ func main() {
 		os.Exit(0)
 	}
 
-	if err := runCommand(flag.Args(), *configPath); err != nil {
+	if err := runCommand(flag.Args(), *configPath, *restart); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
 
-func runCommand(args []string, globalConfigPath string) error {
+func runCommand(args []string, globalConfigPath string, restart bool) error {
 	if len(args) == 0 {
-		return run(configPathOrDefault(globalConfigPath))
+		return run(configPathOrDefault(globalConfigPath), restart)
 	}
 
 	return runSubcommand(args[0], args[1:], globalConfigPath)
@@ -100,7 +105,7 @@ func configPathOrDefault(configPath string) string {
 	return configPath
 }
 
-func run(configPath string) error {
+func run(configPath string, restart bool) error {
 	log := logger.New()
 
 	cfg, err := config.Load(configPath)
@@ -120,8 +125,26 @@ func run(configPath string) error {
 	}
 	pidFile := absPath + ".pids.json"
 
-	l := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
-	if err := l.LaunchAll(ctx); err != nil {
+	runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
+
+	// Launching a config whose processes are still running would overwrite
+	// the PID store and orphan those processes, so the launch is refused
+	// unless the running processes are stopped first.
+	running := runner.RunningProcesses()
+	if len(running) > 0 {
+		if !restart {
+			return fmt.Errorf("%w: %s; stop them with %q or relaunch with -restart",
+				errConfigAlreadyRunning,
+				strings.Join(running, ", "),
+				"launch-maestro-cli stop-all -config "+configPath)
+		}
+		log.Info("stopping the processes that are already running", "commands", running)
+		if err := runner.StopAll(ctx); err != nil {
+			return fmt.Errorf("failed to stop the running processes: %w", err)
+		}
+	}
+
+	if err := runner.LaunchAll(ctx); err != nil {
 		return fmt.Errorf("error running commands: %w", err)
 	}
 
@@ -477,7 +500,7 @@ func statusCmd(args []string, globalConfigPath string) error {
 
 	statuses := make([]procStatus, 0, len(all))
 	for name, pid := range all {
-		statuses = append(statuses, procStatus{name: name, pid: pid, running: launcher.IsProcessRunning(pid)})
+		statuses = append(statuses, procStatus{name: name, pid: pid, running: store.IsRunning(name)})
 	}
 	sort.Slice(statuses, func(i, j int) bool {
 		return statuses[i].name < statuses[j].name

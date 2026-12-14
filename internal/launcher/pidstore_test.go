@@ -3,6 +3,7 @@ package launcher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,6 +99,96 @@ func TestPIDStore_Load_CorruptFile(t *testing.T) {
 	err := store.Load()
 	if err == nil {
 		t.Error("expected error for corrupt pid store")
+	}
+}
+
+func TestPIDStore_Load_LegacyFormat(t *testing.T) {
+	// Older versions stored the PIDs without the start time of the process.
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte(`{"first":123,"second":456}`), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if pid, ok := store.Get("first"); !ok || pid != 123 {
+		t.Errorf("Get first: got %d, %v, want 123, true", pid, ok)
+	}
+	if pid, ok := store.Get("second"); !ok || pid != 456 {
+		t.Errorf("Get second: got %d, %v, want 456, true", pid, ok)
+	}
+}
+
+func TestPIDStore_Stop_PIDReused(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	cmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// A start time that does not match the process simulates a PID that was
+	// reused by an unrelated process.
+	path := filepath.Join(t.TempDir(), "pids.json")
+	content := fmt.Sprintf(`{"reused":{"pid":%d,"startTime":1}}`, cmd.Process.Pid)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if err := store.Stop(context.Background(), "reused"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// The unrelated process must not be terminated.
+	if err := syscall.Kill(cmd.Process.Pid, syscall.Signal(0)); err != nil {
+		t.Errorf("the unrelated process was terminated: %v", err)
+	}
+	if _, ok := store.Get("reused"); ok {
+		t.Error("expected the stale entry to be removed")
+	}
+}
+
+func TestPIDStore_Running(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process liveness test requires Linux process inspection")
+	}
+
+	cmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	store.Put("alive", cmd.Process.Pid)
+	store.Put("dead", 123456789)
+
+	running := store.Running()
+	if pid, ok := running["alive"]; !ok || pid != cmd.Process.Pid {
+		t.Errorf("Running alive: got %d, %v, want %d, true", pid, ok, cmd.Process.Pid)
+	}
+	if _, ok := running["dead"]; ok {
+		t.Error("a process that does not exist must not be reported as running")
+	}
+	if !store.IsRunning("alive") {
+		t.Error("expected alive to be running")
+	}
+	if store.IsRunning("dead") {
+		t.Error("expected dead not to be running")
 	}
 }
 

@@ -25,6 +25,32 @@ var errStopGraceExpired = errors.New("stop grace period expired")
 // tracked process.
 var errCommandNotTracked = errors.New("command is not tracked: no running process")
 
+// trackedProcess is a process tracked in the store.
+type trackedProcess struct {
+	// PID is the process ID of the tracked process.
+	PID int `json:"pid"`
+	// StartTime identifies the process instance, so a PID that was reused
+	// by another process is not mistaken for the tracked one. It is zero
+	// when the start time could not be determined.
+	StartTime uint64 `json:"startTime,omitempty"`
+}
+
+// identityState is the result of comparing a tracked process with the
+// process that currently owns its PID.
+type identityState int
+
+const (
+	// identityTracked means the PID still belongs to the tracked process.
+	identityTracked identityState = iota
+	// identityGone means the tracked process no longer exists.
+	identityGone
+	// identityReused means the PID is owned by an unrelated process.
+	identityReused
+	// identityUnverifiable means the process exists, but its identity could
+	// not be confirmed.
+	identityUnverifiable
+)
+
 // IsProcessRunning reports whether the process with pid exists and is not a
 // zombie. A pid less than or equal to zero is not running. A process owned
 // by another user counts as running.
@@ -42,7 +68,7 @@ type PIDStore struct {
 	log  *slog.Logger
 	mu   sync.Mutex
 	path string
-	data map[string]int
+	data map[string]trackedProcess
 }
 
 // NewPIDStore creates a PIDStore backed by the given file. The store is
@@ -51,7 +77,7 @@ func NewPIDStore(path string, log *slog.Logger) *PIDStore {
 	return &PIDStore{
 		log:  log,
 		path: path,
-		data: make(map[string]int),
+		data: make(map[string]trackedProcess),
 	}
 }
 
@@ -61,7 +87,7 @@ func (s *PIDStore) Load() error {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			s.data = make(map[string]int)
+			s.setData(make(map[string]trackedProcess))
 
 			return nil
 		}
@@ -69,24 +95,60 @@ func (s *PIDStore) Load() error {
 		return fmt.Errorf("read pid store %s: %w", s.path, err)
 	}
 	if len(data) == 0 {
-		s.data = make(map[string]int)
+		s.setData(make(map[string]trackedProcess))
 
 		return nil
 	}
 
-	var dataMap map[string]int
-	if err := json.Unmarshal(data, &dataMap); err != nil {
+	entries, err := unmarshalEntries(data)
+	if err != nil {
 		return fmt.Errorf("parse pid store %s: %w", s.path, err)
 	}
-	s.data = dataMap
+	s.setData(entries)
 
 	return nil
 }
 
-// Put records the pid of the process launched under name and persists it.
-func (s *PIDStore) Put(name string, pid int) {
+// unmarshalEntries parses the store file. Both the current format, a map of
+// command name to process details, and the legacy format, a map of command
+// name to PID, are supported.
+func unmarshalEntries(data []byte) (map[string]trackedProcess, error) {
+	var entries map[string]trackedProcess
+	if err := json.Unmarshal(data, &entries); err == nil {
+		return entries, nil
+	}
+
+	var legacy map[string]int
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, fmt.Errorf("unsupported pid store format: %w", err)
+	}
+
+	entries = make(map[string]trackedProcess, len(legacy))
+	for name, pid := range legacy {
+		entries[name] = trackedProcess{PID: pid}
+	}
+
+	return entries, nil
+}
+
+// setData replaces the tracked processes.
+func (s *PIDStore) setData(data map[string]trackedProcess) {
 	s.mu.Lock()
-	s.data[name] = pid
+	defer s.mu.Unlock()
+	s.data = data
+}
+
+// Put records the pid of the process launched under name and persists it.
+// The start time of the process is recorded as well, so that a PID reused
+// by an unrelated process is not terminated later on.
+func (s *PIDStore) Put(name string, pid int) {
+	entry := trackedProcess{PID: pid}
+	if startTime, ok := processStartTime(pid); ok {
+		entry.StartTime = startTime
+	}
+
+	s.mu.Lock()
+	s.data[name] = entry
 	s.mu.Unlock()
 
 	if err := s.save(); err != nil {
@@ -98,9 +160,9 @@ func (s *PIDStore) Put(name string, pid int) {
 func (s *PIDStore) Get(name string) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pid, ok := s.data[name]
+	entry, ok := s.data[name]
 
-	return pid, ok
+	return entry.PID, ok
 }
 
 // Delete removes name from the store and persists the change.
@@ -119,10 +181,77 @@ func (s *PIDStore) All() map[string]int {
 
 	result := make(map[string]int, len(s.data))
 	for k, v := range s.data {
-		result[k] = v
+		result[k] = v.PID
 	}
 
 	return result
+}
+
+// Running returns the tracked processes that are still running, keyed by
+// command name. A process whose PID was reused by an unrelated process is
+// not reported as running.
+func (s *PIDStore) Running() map[string]int {
+	s.mu.Lock()
+	entries := make(map[string]trackedProcess, len(s.data))
+	for name, entry := range s.data {
+		entries[name] = entry
+	}
+	s.mu.Unlock()
+
+	running := make(map[string]int)
+	for name, entry := range entries {
+		if checkIdentity(entry) == identityTracked {
+			running[name] = entry.PID
+		}
+	}
+
+	return running
+}
+
+// IsRunning reports whether the process tracked under name is still running.
+func (s *PIDStore) IsRunning(name string) bool {
+	s.mu.Lock()
+	entry, ok := s.data[name]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+
+	return checkIdentity(entry) == identityTracked
+}
+
+// checkIdentity compares the tracked process with the process that currently
+// owns its PID. It reports whether the tracked process is still the owner of
+// the PID, whether it is gone, whether the PID was reused by an unrelated
+// process, or whether the identity could not be confirmed.
+func checkIdentity(entry trackedProcess) identityState {
+	if entry.PID <= 0 {
+		return identityGone
+	}
+
+	if entry.StartTime == 0 {
+		// The start time was not recorded, so only the liveness of the PID
+		// can be checked.
+		if IsProcessRunning(entry.PID) {
+			return identityTracked
+		}
+
+		return identityGone
+	}
+
+	startTime, ok := processStartTime(entry.PID)
+	if !ok {
+		if IsProcessRunning(entry.PID) {
+			return identityUnverifiable
+		}
+
+		return identityGone
+	}
+	if startTime != entry.StartTime {
+		return identityReused
+	}
+
+	return identityTracked
 }
 
 // save writes the store atomically to its file.
@@ -169,48 +298,91 @@ func (s *PIDStore) remove(name string) error {
 	return s.save()
 }
 
-// Stop stops the process tracked under name: it sends SIGTERM, waits for
-// the process to exit within the grace period, and escalates to SIGKILL
-// otherwise. The entry is removed from the store once the process is gone.
+// Stop stops the process tracked under name: it sends SIGTERM to the process
+// group, waits for the process to exit within the grace period, and escalates
+// to SIGKILL otherwise. The entry is removed from the store once the process
+// is gone. A PID that is owned by an unrelated process is never signaled.
 func (s *PIDStore) Stop(ctx context.Context, name string) error {
 	s.mu.Lock()
-	pid, ok := s.data[name]
+	entry, ok := s.data[name]
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("command %q: %w", name, errCommandNotTracked)
 	}
 
-	if err := terminateProcess(pid); err != nil {
+	if s.stopUntracked(entry, name) {
+		return nil
+	}
+
+	if err := terminateProcess(entry.PID); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
 			_ = s.remove(name)
-			s.log.Info("process already stopped", "name", name, "pid", pid)
+			s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 
 			return nil
 		}
 
-		return fmt.Errorf("stop command %q (pid %d): %w", name, pid, err)
+		return fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, err)
 	}
 
-	if err := s.waitUntilExit(ctx, pid, stopGracePeriod); err != nil {
-		if !errors.Is(err, errStopGraceExpired) {
-			return err
-		}
-
-		// Grace period expired: force kill the process.
-		if err := forceKillProcess(pid); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return fmt.Errorf("kill command %q (pid %d): %w", name, pid, err)
-		}
-		if err := s.waitUntilExit(ctx, pid, stopGracePeriod); err != nil {
-			return fmt.Errorf("command %q (pid %d) did not stop: %w", name, pid, err)
-		}
+	if err := s.waitForStop(ctx, entry, name); err != nil {
+		return err
 	}
 
 	if err := s.remove(name); err != nil {
 		return err
 	}
-	s.log.Info("process stopped", "name", name, "pid", pid)
+	s.log.Info("process stopped", "name", name, "pid", entry.PID)
 
 	return nil
+}
+
+// waitForStop waits for the terminated process to exit and escalates to
+// SIGKILL when it does not stop within the grace period.
+func (s *PIDStore) waitForStop(ctx context.Context, entry trackedProcess, name string) error {
+	if err := s.waitUntilExit(ctx, entry.PID, stopGracePeriod); err != nil {
+		if !errors.Is(err, errStopGraceExpired) {
+			return err
+		}
+
+		// Grace period expired: force kill the process group.
+		if err := forceKillProcess(entry.PID); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return fmt.Errorf("kill command %q (pid %d): %w", name, entry.PID, err)
+		}
+		if err := s.waitUntilExit(ctx, entry.PID, stopGracePeriod); err != nil {
+			return fmt.Errorf("command %q (pid %d) did not stop: %w", name, entry.PID, err)
+		}
+	}
+
+	return nil
+}
+
+// stopUntracked removes the entry of a process that is not running anymore
+// and reports whether the stop is finished. A process that cannot be
+// identified is never signaled, so an unrelated process is not terminated.
+func (s *PIDStore) stopUntracked(entry trackedProcess, name string) bool {
+	switch checkIdentity(entry) {
+	case identityReused:
+		// The PID was reused by an unrelated process: signaling it would
+		// terminate a process that was never launched by launch-maestro.
+		_ = s.remove(name)
+		s.log.Warn("pid reused by another process, leaving it untouched", "name", name, "pid", entry.PID)
+
+		return true
+	case identityUnverifiable:
+		_ = s.remove(name)
+		s.log.Warn("cannot verify the process identity, leaving it untouched", "name", name, "pid", entry.PID)
+
+		return true
+	case identityGone:
+		_ = s.remove(name)
+		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
+
+		return true
+	case identityTracked:
+	}
+
+	return false
 }
 
 // StopAll stops all tracked processes and returns all errors combined.

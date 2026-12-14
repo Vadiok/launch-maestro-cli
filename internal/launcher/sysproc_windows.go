@@ -3,8 +3,13 @@
 package launcher
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -18,10 +23,46 @@ func sysProcAttr(detached bool) *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: flags}
 }
 
-// Windows doesn't has POSIX signals & process groups - finishing the process directly
+// killProcessGroup terminates the process and its descendants. Windows has
+// no POSIX process groups, so the whole tree is terminated with taskkill.
 func killProcessGroup(pid int, _ syscall.Signal) error { return terminateProcess(pid) }
-func terminateProcess(pid int) error                   { return killWindows(pid) }
-func forceKillProcess(pid int) error                   { return killWindows(pid) }
+
+// terminateProcess terminates the process and all of its descendants.
+func terminateProcess(pid int) error { return killProcessTree(pid, false) }
+
+// forceKillProcess terminates the process and all of its descendants without
+// giving them a chance to clean up.
+func forceKillProcess(pid int) error { return killProcessTree(pid, true) }
+
+// killProcessTree terminates the process with pid and all of its descendants
+// using taskkill. When taskkill is not available, the process itself is
+// terminated directly.
+func killProcessTree(pid int, force bool) error {
+	args := []string{"/PID", strconv.Itoa(pid), "/T"}
+	if force {
+		args = append(args, "/F")
+	}
+
+	//nolint:gosec,noctx // The command is a fixed executable and the only
+	// variable argument is the PID of the process to terminate. The context
+	// must not be canceled: the kill has to be carried out.
+	cmd := exec.CommandContext(context.Background(), "taskkill", args...)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+
+	// Fall back to terminating the process itself when taskkill failed.
+	killErr := killWindows(pid)
+	if killErr == nil {
+		return nil
+	}
+	if errors.Is(killErr, os.ErrProcessDone) {
+		return os.ErrProcessDone
+	}
+
+	return fmt.Errorf("taskkill failed: %w: %s", err, strings.TrimSpace(string(output)))
+}
 
 func killWindows(pid int) error {
 	h, err := windows.OpenProcess(
