@@ -5,7 +5,7 @@
 ```bash
 # Clone and enter project
 git clone <repo-url>
-cd launch-maestro-v2
+cd launch-maestro-cli
 
 # Install dev tools
 make install-tools  # installs golangci-lint, goimports
@@ -96,7 +96,7 @@ Install extensions:
 ## Project Structure Details
 
 ```
-launch-maestro-v2/
+launch-maestro-cli/
 ├── AGENTS.md              # AI agent instructions (this file)
 ├── DEVELOPMENT.md         # This file
 ├── CONTRIBUTING.md        # Contribution guidelines
@@ -118,7 +118,7 @@ launch-maestro-v2/
 │   │   └── launcher_test.go
 │   └── logger/            # Logging abstraction
 │       └── logger.go
-└── README.md              # User documentation (Russian)
+└── README.md              # User documentation
 ```
 
 ## Adding New Features
