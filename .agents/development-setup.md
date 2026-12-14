@@ -20,7 +20,7 @@ make build
 
 | Tool | Version | Install Command |
 |------|---------|-----------------|
-| Go | 1.23+ | [go.dev](https://go.dev/dl/) |
+| Go | 1.27+ | [go.dev](https://go.dev/dl/) |
 | golangci-lint | latest | `go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest` |
 | goimports | latest | `go install golang.org/x/tools/cmd/goimports@latest` |
 

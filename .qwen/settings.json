@@ -1,7 +1,12 @@
 {
   "permissions": {
     "allow": [
-      "Skill(speckit.constitution)"
+      "Skill(speckit.constitution)",
+      "Bash(cd *)",
+      "Bash(git status *)",
+      "Bash(echo *)",
+      "Bash(git diff *)",
+      "Bash(grep *)"
     ]
   },
   "$version": 4

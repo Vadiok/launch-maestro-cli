@@ -150,10 +150,6 @@ document the PID file location/lifecycle and Windows stop semantics.
 GPL-3.0 forces any GUI linking `api/` to be GPL. If a proprietary/commercial
 frontend is planned, consider MIT/Apache-2.0 for the project or LGPL for `api/`.
 
-### F29. Lower the minimum Go version for library consumers — P3
-`go.mod` requires `go 1.27.5`; the code only needs ~1.21–1.22 (slog, errors.Join,
-exec.Cancel/WaitDelay). Lowering the floor broadens `api/` adoption.
-
 ### F30. Testing depth — P2
 Add tests for SIGTERM-ignoring escalation, group-kill of shell children,
 double-launch guard, corrupt PID store, concurrent `Put`/`Stop` under `-race`,
@@ -164,4 +160,4 @@ plus fuzzing of the YAML parser and benchmarks for large configs.
 ## Suggested roadmap
 - **P1:** F1, F2, F3, F8, F13, F15, F17, F24, F26, F27.
 - **P2:** F4, F5, F6, F7, F9, F10, F11, F14, F16, F18, F22, F25, F28, F30.
-- **P3:** F12, F19, F20, F21, F23, F29.
+- **P3:** F12, F19, F20, F21, F23.
