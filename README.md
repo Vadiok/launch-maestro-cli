@@ -272,7 +272,8 @@ instead:
 ```
 
 A file with several YAML documents is rejected: the configuration must be a
-single document.
+single document. A `---` separator as the final line of the file is tolerated
+and does not count as a second document.
 
 ### Health checks
 

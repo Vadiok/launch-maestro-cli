@@ -57,6 +57,8 @@ commands:
 ---
 ```
 
+The `---` is the final line of the file and nothing follows it.
+
 Expected: exit zero; the single command is loaded/started (existing test `TestLoad_AcceptsTrailingDocumentSeparator` covers this).
 
 ### 4. Two command-carrying documents rejected
@@ -81,10 +83,29 @@ Create `config.yaml` with one `commands:` document only.
 
 Expected: exit zero; commands loaded/started exactly as before the fix.
 
+### 6. Two trailing separators rejected
+
+Create `config.yaml`:
+
+```yaml
+commands:
+  - name: "app"
+    cmd: "bin"
+---
+---
+```
+
+Expected: exit non-zero with multiple-documents error; the second `---` starts a second, empty document.
+
+### 7. Rejection names the file
+
+Run scenario 1 and confirm the error message contains the absolute path of
+`config.yaml` in addition to "multiple YAML documents are not supported".
+
 ## Full test suite
 
 ```sh
-go test -race ./internal/config/...
+make fmt && make vet && make test && make lint
 ```
 
 The new regression test for an empty second document (`commands: []`) must fail before the fix and pass after it; all existing config tests must continue to pass.
@@ -95,4 +116,4 @@ The new regression test for an empty second document (`commands: []`) must fail 
 - Plan: `plan.md`
 - Research: `research.md`
 - Data model: `data-model.md`
-- Implementation target: `internal/config/config.go` (`unmarshalConfig`), `internal/config/config_test.go`
+- Implementation target: `internal/config/config.go` (`unmarshalConfig`, `Load`, `LoadRaw`), `internal/config/config_test.go`

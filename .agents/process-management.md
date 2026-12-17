@@ -4,10 +4,12 @@
 Tracks detached processes in `config.yaml.pids.json` for later stopping.
 
 The file is read as raw JSON entries, so a file that holds the JSON value
-`null`, or an entry whose value is `null`, is recognized as unusable. It is
-treated as an empty set of tracked processes, the entries without a process
-identity are dropped, and a warning naming the file is logged on standard
-error. The file is repaired when the store is written (recording or removing
+`null`, or an entry whose value is `null`, is recognized as unusable. Such a
+file contributes no tracking data of its own: the entries without a process
+identity are dropped, the remaining entries of the file are loaded, and a
+warning naming the file is logged on standard error. The processes the store
+already knows are kept, so that an unusable file never costs it a tracked
+process. The file is repaired when the store is written (recording or removing
 a process); reading it never modifies it.
 
 A file that is not valid JSON, or not a JSON object, is an explicit error.

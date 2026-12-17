@@ -5,13 +5,14 @@
 
 ## Decision
 
-Reject any second YAML document except a bare `---` separator followed by EOF, by treating any non-EOF result from the second `decoder.Decode` call in `unmarshalConfig` as `errMultipleYAMLDocuments`, regardless of whether the second document contains commands.
+Reject any second YAML document. The tolerated trailing separator is identified in the raw file text — a final line that is exactly `---` (optionally followed by spaces or tabs) with nothing after it — and removed before decoding. If the remainder still ends with a `---` separator line, the file holds more than one document and is rejected. Otherwise the remainder is decoded and more than one document is an error. Any document after the first is decoded into `yaml.Node`, so that an unknown field in a second document cannot mask the multiple-documents error.
 
 ## Rationale
 
-- Brings `internal/config/config.go` into alignment with README.md:237-238 ("A file with several YAML documents is rejected: the configuration must be a single document.") and with the bug tracker's recommended fix.
-- Preserves the existing trailing-separator acceptance (`TestLoad_AcceptsTrailingDocumentSeparator`): a single document followed by `---` and EOF decodes the second document as `io.EOF`, which is not an error.
-- Minimal, single-function change confined to `unmarshalConfig`; no new runtime dependency; no change to YAML schema, CLI flags, or public API.
+- Brings `internal/config/config.go` into alignment with README.md:274-275 ("A file with several YAML documents is rejected: the configuration must be a single document.") and with the bug tracker's recommended fix.
+- Preserves the existing trailing-separator acceptance (`TestLoad_AcceptsTrailingDocumentSeparator`): a single document followed by a final `---` line and EOF stays accepted.
+- The raw-text step is required, not optional: a YAML parser reports a trailing `---` and a `---` followed by a second document with the same signal — both decode as a successful second (null) document — so decoder results and document counting alone cannot distinguish the accepted case from the rejected ones.
+- Minimal change confined to `internal/config` (`unmarshalConfig` and the error path in `Load`/`LoadRaw`); no new runtime dependency; no change to YAML schema, CLI flags, or public API.
 - A regression test covers the empty second document (`commands: []`) while the existing trailing-separator test continues to pass.
 
 ## Alternatives considered
@@ -20,7 +21,9 @@ Reject any second YAML document except a bare `---` separator followed by EOF, b
 
 2. **Reject only non-empty second documents** (keep current `len(extra.Commands) > 0` check) — rejected. This is the buggy behavior being fixed; `commands: []` and empty/whitespace/comments-only second documents would still be silently accepted.
 
-3. **Introduce a second YAML parser or a pre-scan for `---`** — rejected. Would add a dependency and complexity; the existing `yaml.v3` decoder already detects multiple documents via repeated `Decode` calls.
+3. **Introduce a second YAML parser** — rejected. It would add a dependency; the existing `yaml.v3` decoder already parses the documents.
+
+4. **Pre-scan the raw file for `---` separators** — adopted. The scan is required because the decoder cannot distinguish a tolerated trailing separator from a second document; it stays in `internal/config` and uses no new dependency.
 
 ## Supporting evidence
 
