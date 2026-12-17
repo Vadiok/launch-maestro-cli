@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/launcher"
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
@@ -97,6 +102,538 @@ func TestBuildCommand_DelayAndTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAddCmd_RejectsOutOfRangeDuration verifies that a command-line duration
+// outside the representable range is refused and that the configuration file
+// on disk is left exactly as it was.
+func TestAddCmd_RejectsOutOfRangeDuration(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"delay", []string{"--delay", "1e10"}},
+		{"timeout", []string{"--timeout", "1e10"}},
+		{"delay below one nanosecond", []string{"--delay", "0.0000000005"}},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := writeSleeperConfig(t)
+			before, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+
+			args := append([]string{"-config", configPath, "-name", "other", "-cmd", "echo"}, testCase.args...)
+			err = addCmd(args, "")
+			if err == nil {
+				t.Fatal("expected an error for an out-of-range duration")
+			}
+			if !strings.Contains(err.Error(), "out of range") {
+				t.Errorf("expected the error to report the range, got %v", err)
+			}
+
+			after, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("expected the configuration file to stay unchanged, got %q", after)
+			}
+		})
+	}
+}
+
+// TestStopAllCmd_StopsWithRefusedConfig verifies that a configuration with a
+// duration outside the representable range does not prevent the operator from
+// stopping the tracked processes, and that the refused value is reported as a
+// warning.
+func TestStopAllCmd_StopsWithRefusedConfig(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	defer stopTrackedProcesses(t, configPath)
+
+	if err := run(configPath, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	pid := trackedPID(t, configPath)
+
+	content := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+    delay: 1e10
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stopErr error
+	_, stderr := captureOutput(t, func() {
+		stopErr = stopAllCmd([]string{"-config", configPath}, "")
+	})
+	if stopErr != nil {
+		t.Fatalf("stop-all: %v", stopErr)
+	}
+	if !strings.Contains(stderr, "1e10") {
+		t.Errorf("expected the warning to name the refused value, got %q", stderr)
+	}
+	if launcher.IsProcessRunning(pid) {
+		t.Error("the tracked process was not stopped")
+	}
+}
+
+// TestStopCmd_UntrackedCommand verifies that stopping a command that is not
+// tracked is reported as a warning and ends successfully.
+func TestStopCmd_UntrackedCommand(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+
+	stdout, stderr := captureOutput(t, func() {
+		if err := stopCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "stopped") {
+		t.Errorf("expected no success line on standard output, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "not tracked") {
+		t.Errorf("expected a warning about the untracked command, got %q", stderr)
+	}
+	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected the tracking file to stay absent, got %v", err)
+	}
+}
+
+// TestStopAllCmd_NothingTracked verifies that stopping everything with
+// nothing tracked reports it instead of claiming that all commands stopped.
+func TestStopAllCmd_NothingTracked(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+
+	stdout, stderr := captureOutput(t, func() {
+		if err := stopAllCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("stop-all: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "all commands stopped") {
+		t.Errorf("expected no success line on standard output, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "nothing to stop") {
+		t.Errorf("expected a report that there is nothing to stop, got %q", stderr)
+	}
+}
+
+// TestStopCmd_BrokenPIDStore verifies that a broken tracking file is still
+// refused with an explicit error.
+func TestStopCmd_BrokenPIDStore(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+	if err := os.WriteFile(pidFile, []byte("not json"), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	var stopErr error
+	_, _ = captureOutput(t, func() {
+		stopErr = stopCmd([]string{"-config", configPath, "-name", "sleeper"}, "")
+	})
+
+	if stopErr == nil {
+		t.Fatal("expected an error for a broken tracking file")
+	}
+	if !strings.Contains(stopErr.Error(), pidFile) {
+		t.Errorf("expected the error to name the file %q, got %v", pidFile, stopErr)
+	}
+}
+
+// TestInitCmd_CreatesConfig verifies that the init command creates a
+// configuration file and refuses to overwrite an existing one.
+func TestInitCmd_CreatesConfig(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	stdout, _ := captureOutput(t, func() {
+		if err := initCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("init: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "created config file") {
+		t.Errorf("expected the created file to be reported, got %q", stdout)
+	}
+	if _, err := os.Stat(configPath); err != nil {
+		t.Fatalf("expected the config file to exist: %v", err)
+	}
+
+	// An existing file is not overwritten without --force.
+	if err := initCmd([]string{"-config", configPath}, ""); !errors.Is(err, errConfigFileExists) {
+		t.Errorf("expected errConfigFileExists, got %v", err)
+	}
+
+	// With --force the file is overwritten.
+	if err := initCmd([]string{"-config", configPath, "-force"}, ""); err != nil {
+		t.Errorf("init with force: %v", err)
+	}
+}
+
+// TestRemoveCmd_RemovesCommand verifies that the remove command takes a
+// command out of the configuration file.
+func TestRemoveCmd_RemovesCommand(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+
+	// A missing name is refused.
+	if err := removeCmd([]string{"-config", configPath}, ""); !errors.Is(err, errNameFlagRequired) {
+		t.Errorf("expected errNameFlagRequired, got %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := removeCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
+			t.Errorf("remove: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "removed from") {
+		t.Errorf("expected the removal to be reported, got %q", stdout)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if len(cfg.Commands) != 0 {
+		t.Errorf("expected the command to be removed, got %d commands", len(cfg.Commands))
+	}
+
+	// A command that is not in the configuration is refused.
+	if err := removeCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err == nil {
+		t.Error("expected an error for a command that is not in the configuration")
+	}
+}
+
+// TestListCmd_ListsCommands verifies that the list command reports the
+// commands of the configuration.
+func TestListCmd_ListsCommands(t *testing.T) {
+	emptyPath := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(emptyPath, []byte("commands: []\n"), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	stdout, _ := captureOutput(t, func() {
+		if err := listCmd([]string{"-config", emptyPath}, ""); err != nil {
+			t.Errorf("list: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "no commands") {
+		t.Errorf("expected the empty configuration to be reported, got %q", stdout)
+	}
+
+	configPath := writeSleeperConfig(t)
+	stdout, _ = captureOutput(t, func() {
+		if err := listCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("list: %v", err)
+		}
+	})
+	for _, want := range []string{"NAME", "sleeper", "sleep", "100", "true"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("expected the table to contain %q, got %q", want, stdout)
+		}
+	}
+
+	// A configuration that cannot be read is refused.
+	missingPath := filepath.Join(t.TempDir(), "missing.yaml")
+	if err := listCmd([]string{"-config", missingPath}, ""); err == nil {
+		t.Error("expected an error for a configuration that cannot be read")
+	}
+}
+
+// TestStatusCmd_ReportsTrackedProcesses verifies that the status command
+// reports the tracked processes.
+func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+
+	stdout, _ := captureOutput(t, func() {
+		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("status: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "no running processes") {
+		t.Errorf("expected the empty store to be reported, got %q", stdout)
+	}
+
+	if err := run(configPath, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	defer stopTrackedProcesses(t, configPath)
+
+	stdout, _ = captureOutput(t, func() {
+		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("status: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "sleeper") || !strings.Contains(stdout, "running") {
+		t.Errorf("expected the tracked process to be reported, got %q", stdout)
+	}
+}
+
+// TestStatusCmd_PrunesStoppedProcesses verifies that the status command drops
+// the entries of the processes that are no longer running.
+func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+	content := `{"gone":{"pid":` + strconv.Itoa(deadPID(t)) + `}}`
+	if err := os.WriteFile(pidFile, []byte(content), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("status: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "gone") || !strings.Contains(stdout, "stopped") {
+		t.Errorf("expected the stopped process to be reported, got %q", stdout)
+	}
+
+	store := launcher.NewPIDStore(pidFile, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	if _, ok := store.Get("gone"); ok {
+		t.Error("expected the entry of the stopped process to be pruned")
+	}
+}
+
+// TestValidateCmd_ReportsValidConfig verifies that the validate command
+// reports a valid configuration together with its warnings.
+func TestValidateCmd_ReportsValidConfig(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+    env:
+      TOKEN: "${MISSING_TOKEN}"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := validateCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("validate: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "configuration is valid") {
+		t.Errorf("expected the valid configuration to be reported, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "MISSING_TOKEN") {
+		t.Errorf("expected the warning to be reported, got %q", stdout)
+	}
+
+	// A configuration that is not valid is refused.
+	invalidPath := filepath.Join(t.TempDir(), "invalid.yaml")
+	if err := os.WriteFile(invalidPath, []byte("commands:\n  - name: \"\"\n    cmd: \"echo\"\n"), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := validateCmd([]string{"-config", invalidPath}, ""); err == nil {
+		t.Error("expected an error for an invalid configuration")
+	}
+}
+
+// TestVersionCmd_PrintsVersion verifies that the version command reports the
+// version of the build.
+func TestVersionCmd_PrintsVersion(t *testing.T) {
+	stdout, _ := captureOutput(t, func() {
+		if err := versionCmd(); err != nil {
+			t.Errorf("version: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "launch-maestro-cli") {
+		t.Errorf("expected the version to be reported, got %q", stdout)
+	}
+}
+
+// TestParseStringList verifies how the comma-separated lists of the command
+// line are split.
+func TestParseStringList(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"empty", "", nil},
+		{"single", "one", []string{"one"}},
+		{"several", "one,two", []string{"one", "two"}},
+		{"spaces", " one , two ", []string{"one", "two"}},
+		{"empty entries", "one,,two,", []string{"one", "two"}},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := parseStringList(testCase.input)
+			if len(got) != len(testCase.want) {
+				t.Fatalf("parseStringList(%q): got %v, want %v", testCase.input, got, testCase.want)
+			}
+			for i, want := range testCase.want {
+				if got[i] != want {
+					t.Errorf("parseStringList(%q)[%d]: got %q, want %q", testCase.input, i, got[i], want)
+				}
+			}
+		})
+	}
+}
+
+// TestParseEnv verifies how the environment variables of the command line are
+// parsed.
+func TestParseEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    map[string]string
+		wantErr bool
+	}{
+		{"empty", "", map[string]string{}, false},
+		{"single", "A=1", map[string]string{"A": "1"}, false},
+		{"several", "A=1,B=2", map[string]string{"A": "1", "B": "2"}, false},
+		{"value with equals", "A=1=2", map[string]string{"A": "1=2"}, false},
+		{"missing equals", "A", nil, true},
+		{"missing key", "=1", nil, true},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := parseEnv(testCase.input)
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseEnv(%q): %v", testCase.input, err)
+			}
+			if len(got) != len(testCase.want) {
+				t.Fatalf("parseEnv(%q): got %v, want %v", testCase.input, got, testCase.want)
+			}
+			for key, want := range testCase.want {
+				if got[key] != want {
+					t.Errorf("parseEnv(%q)[%q]: got %q, want %q", testCase.input, key, got[key], want)
+				}
+			}
+		})
+	}
+}
+
+// TestFormatSecondsAndBool verifies the formatting of the table cells.
+func TestFormatSecondsAndBool(t *testing.T) {
+	if got := formatSeconds(0); got != "-" {
+		t.Errorf("formatSeconds(0): got %q, want %q", got, "-")
+	}
+	if got := formatSeconds(1500 * time.Millisecond); got != "1.5" {
+		t.Errorf("formatSeconds(1.5s): got %q, want %q", got, "1.5")
+	}
+	if got := formatBool(true); got != "true" {
+		t.Errorf("formatBool(true): got %q, want %q", got, "true")
+	}
+	if got := formatBool(false); got != "false" {
+		t.Errorf("formatBool(false): got %q, want %q", got, "false")
+	}
+}
+
+// TestPrintTable verifies the rendering of a text table.
+func TestPrintTable(t *testing.T) {
+	var out bytes.Buffer
+	printTable(&out, [][]string{{"NAME", "PID"}, {"api", "1"}})
+
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected a header, a separator and a row, got %q", out.String())
+	}
+	if !strings.HasPrefix(lines[0], "NAME") || !strings.Contains(lines[0], "PID") {
+		t.Errorf("expected the header row, got %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], "---") {
+		t.Errorf("expected the separator row, got %q", lines[1])
+	}
+	if !strings.HasPrefix(lines[2], "api") {
+		t.Errorf("expected the data row, got %q", lines[2])
+	}
+
+	// An empty table prints nothing.
+	var empty bytes.Buffer
+	printTable(&empty, nil)
+	if empty.Len() != 0 {
+		t.Errorf("expected an empty table to print nothing, got %q", empty.String())
+	}
+}
+
+// TestColumnWidths verifies the column widths of a text table.
+func TestColumnWidths(t *testing.T) {
+	widths := columnWidths([][]string{{"NAME", "PID"}, {"sleeper", "1234"}})
+	if len(widths) != 2 {
+		t.Fatalf("expected two widths, got %v", widths)
+	}
+	if widths[0] != len("sleeper") {
+		t.Errorf("expected the first width to be %d, got %d", len("sleeper"), widths[0])
+	}
+	if widths[1] != len("1234") {
+		t.Errorf("expected the second width to be %d, got %d", len("1234"), widths[1])
+	}
+}
+
+// deadPID returns the PID of a process that has already exited.
+func deadPID(t *testing.T) int {
+	t.Helper()
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "0.01")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run sleep: %v", err)
+	}
+
+	return cmd.Process.Pid
+}
+
+// captureOutput runs the given function with the standard output and the
+// standard error redirected to pipes and returns what was written to them.
+func captureOutput(t *testing.T, runFn func()) (string, string) {
+	t.Helper()
+
+	outReader, outWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	errReader, errWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outWriter, errWriter
+
+	stdoutCh := make(chan string, 1)
+	stderrCh := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(outReader)
+		stdoutCh <- string(data)
+	}()
+	go func() {
+		data, _ := io.ReadAll(errReader)
+		stderrCh <- string(data)
+	}()
+
+	runFn()
+
+	os.Stdout, os.Stderr = origStdout, origStderr
+	_ = outWriter.Close()
+	_ = errWriter.Close()
+	stdout := <-stdoutCh
+	stderr := <-stderrCh
+	_ = outReader.Close()
+	_ = errReader.Close()
+
+	return stdout, stderr
 }
 
 // writeSleeperConfig writes a configuration with a detached command that

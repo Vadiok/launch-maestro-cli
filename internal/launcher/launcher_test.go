@@ -462,6 +462,80 @@ func TestLauncher_RunningProcesses(t *testing.T) {
 	}
 }
 
+func TestLauncher_LaunchAll_NullPIDStore(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	// A store that holds the JSON value null must not stop the launch.
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	if err := os.WriteFile(pidFile, []byte("null"), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	launch := New(logger.New(), cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	pids := launch.GetPIDs()
+	pid, ok := pids["sleeper"]
+	if !ok {
+		t.Fatal("missing PID for sleeper")
+	}
+
+	defer stopTrackedProcesses(t, pidFile)
+
+	// The store must be usable again once the process was recorded.
+	reloaded := NewPIDStore(pidFile, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(reloaded.All()) != 1 {
+		t.Errorf("expected the store to hold the recorded process, got %d entries", len(reloaded.All()))
+	}
+
+	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStop()
+
+	if err := reloaded.Stop(ctxStop, "sleeper"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	assertProcessStopped(t, pid)
+}
+
+// stopTrackedProcesses stops the processes tracked in the store at path, so
+// that they do not outlive the test.
+func stopTrackedProcesses(t *testing.T, path string) {
+	t.Helper()
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		return
+	}
+	if err := store.StopAll(context.Background()); err != nil {
+		t.Logf("cleanup of the tracked processes: %v", err)
+	}
+}
+
 func TestLauncher_LaunchAll_DependsOnOrder(t *testing.T) {
 	// With working depends_on the commands must run sequentially.
 	// Without it they would all run in parallel.

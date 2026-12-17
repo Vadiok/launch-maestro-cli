@@ -117,8 +117,8 @@ launch-maestro-cli -config config.yaml -restart
 | `-name` | string | required | Unique command name |
 | `-cmd` | string | required | Executable file or command |
 | `-args` | string | | Command arguments, parsed shell-like (quotes and backslashes supported, e.g. `--args '--msg "hello world"'`) |
-| `--delay` | number (seconds) | | Launch delay in seconds (fractions allowed, e.g. `0.5`) |
-| `--timeout` | number (seconds) | | Execution timeout in seconds (for `detach: false`) |
+| `--delay` | number (seconds) | | Launch delay in seconds (fractions allowed, e.g. `0.5`) — must be within the representable range (see below) |
+| `--timeout` | number (seconds) | | Execution timeout in seconds (for `detach: false`) — must be within the representable range (see below) |
 | `--detach` | bool | `true` | Run in background |
 | `--shell` | bool | `false` | Run via shell |
 | `--env` | string | | Environment variables as `KEY=VAL`, comma-separated |
@@ -160,9 +160,22 @@ The PID file records the start time of every process, so a PID that was
 reused by an unrelated process after the tracked one exited is never
 signaled.
 
+Stopping a command that is not tracked is not an error: the warning is
+printed on standard error and the command exits with status 0. When
+`stop-all` finds no tracked process, it reports that there is nothing to
+stop and also exits with status 0. The success line on standard output is
+printed only when a process was stopped.
+
 If the PID file cannot be parsed, the launch is refused and the file is left
 untouched, so that the processes it tracks are not orphaned. Fix or remove
 the file to launch again.
+
+A PID file that holds the JSON value `null`, or an entry whose value is
+`null`, is not broken: it is treated as an empty set of tracked processes,
+a warning naming the file is printed on standard error, and the launch
+proceeds. The entries without a process identity are dropped, and the file
+is repaired when the tool writes it next, so reading it alone leaves it
+unchanged.
 
 ### `validate` command
 
@@ -190,6 +203,30 @@ error. Settings that have no effect produce warnings, for example a `timeout`
 on a detached command (detached is the default, so it counts as a warning
 unless `detach: false` is set explicitly).
 
+### Duration range
+
+`delay`, `timeout`, `health_check.interval` and `health_check.timeout` are
+numbers of seconds, and the same range applies to the `--delay` and
+`--timeout` options of `add`:
+
+| Bound | Value |
+|-------|-------|
+| Smallest | `0.000000001` (one nanosecond) |
+| Largest | `9223372036.854775` (about 292 years) |
+
+A value outside that range cannot be honored as a length of time, so it is
+rejected with an error instead of being accepted and then ignored. The error
+names every offending setting, the value as written, the command it belongs
+to and the accepted range:
+
+```text
+invalid duration values: command "api": delay: 1e10 is larger than the largest representable duration (accepted range: 0.000000001s to 9223372036.854775s)
+```
+
+No command is started while such a value is present. A `stop` or `stop-all`
+invocation still stops the tracked processes, and reports the refused values
+as a warning.
+
 Config files are written atomically (temporary file + rename) with `0600`
 permissions, since they may contain secrets in `env`.
 
@@ -200,8 +237,8 @@ permissions, since they may contain secrets in `env`.
 | `name` | string | ✓ | Unique command name |
 | `cmd` | string | ✓ | Executable file or command |
 | `args` | []string | | Command arguments (a single string or a list) |
-| `delay` | number (seconds) | | Delay before launch in seconds (fractions allowed, e.g. `0.5`, `1.25`) |
-| `timeout` | number (seconds) | | Execution timeout in seconds (fractions allowed, e.g. `0.5`, `1.25`) (for `detach: false`) |
+| `delay` | number (seconds) | | Delay before launch in seconds (fractions allowed, e.g. `0.5`, `1.25`) — must be within the representable range (see above) |
+| `timeout` | number (seconds) | | Execution timeout in seconds (fractions allowed, e.g. `0.5`, `1.25`) (for `detach: false`) — must be within the representable range (see above) |
 | `depends_on` | []string | | Command names that must launch first |
 | `health_check` | object | | Probe used to decide when the command is *ready* (see below) |
 | `env` | map[string]string | | Environment variables |
@@ -266,8 +303,8 @@ launched.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `health_check.command` | string or list of strings | ✓ | Probe command (argv). A single string is executed as the binary name |
-| `health_check.interval` | number (seconds) | | Seconds between probes (default `1`) |
-| `health_check.timeout` | number (seconds) | | Seconds to wait for readiness before failing (default `10`) |
+| `health_check.interval` | number (seconds) | | Seconds between probes (default `1`) — must be within the representable range (see above) |
+| `health_check.timeout` | number (seconds) | | Seconds to wait for readiness before failing (default `10`) — must be within the representable range (see above) |
 
 ### Example with dependencies
 

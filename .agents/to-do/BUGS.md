@@ -18,72 +18,6 @@ before the next release.
 
 ## 1. Confirmed bugs (reproduced)
 
-### BUG-1 — Panic when the PID file contains JSON `null`  `CRITICAL`
-
-- **Location:** `internal/launcher/pidstore.go` — `unmarshalEntries` (~L125),
-  `Load`, `Put` (~L161)
-- **Status:** reproduced
-
-`json.Unmarshal([]byte("null"), &entries)` leaves the map `nil` **without an
-error**. `Load()` stores it in `s.data`, and the first `Put()` panics:
-
-```text
-PID file content: null
-Load OK, entries: 0
-PANIC: assignment to entry in nil map
-```
-
-A `null` file can appear after manual editing or a failed write. The launch
-crashes instead of being refused cleanly.
-
-**Recommended fix** — normalize the nil map in both branches of
-`unmarshalEntries` (or treat `null` as a corrupt file and refuse the launch,
-consistent with the existing "do not orphan processes" policy):
-
-```go
-if err := json.Unmarshal(data, &entries); err == nil {
-    if entries == nil {
-        entries = make(map[string]trackedProcess)
-    }
-    return entries, nil
-}
-```
-
-Add a regression test: PID file containing `null` → no panic on `Put`.
-
----
-
-### BUG-2 — `delay` / `timeout` overflow silently disables them  `HIGH`
-
-- **Location:** `internal/config/config.go` — `ParseSeconds` /
-  `DelaySeconds.UnmarshalYAML` (~L102); also affects CLI `add`
-  (`cmd/launch-maestro-cli/main.go`, `buildCommand`)
-- **Status:** reproduced
-
-`time.Duration(seconds * float64(time.Second))` overflows int64 for large
-values. `ParseSeconds` rejects NaN/Inf/negatives but not huge numbers:
-
-```text
-delay: 1e10  →  duration = -2562047h47m16.854775808s  (INT64_MIN ns)
-```
-
-A negative delay is then treated as "no delay" (`waitForDelay`), a negative
-timeout as "no timeout" — the opposite of what the user configured.
-
-**Recommended fix** — bound the value centrally in `ParseSeconds` (the CLI
-`add` path uses it too):
-
-```go
-const maxSeconds = float64(math.MaxInt64) / float64(time.Second) // ≈ 9.22e9 s (~292 years)
-if seconds > maxSeconds {
-    return 0, ErrSecondsTooLarge
-}
-```
-
-Add regression tests for `delay`/`timeout` values near and above the boundary.
-
----
-
 ### BUG-3 — Second YAML document with empty `commands` is silently accepted  `LOW`
 
 - **Location:** `internal/config/config.go` — `unmarshalConfig` (~L204–212)
@@ -262,8 +196,6 @@ cancellation; check the context before starting detached commands.
 
 | Item | Why |
 |------|-----|
-| BUG-1 (nil-map panic) + regression test | Reproduced crash on a plausible file state |
-| BUG-2 (seconds overflow) + regression test | Reproduced silent misbehavior, opposite of user intent |
 | BUG-6 (PID-file inter-process lock) | Data loss / orphaned processes under concurrent CLI use |
 | BUG-5 (Windows shell quoting) | Correctness + injection vector on a supported platform |
 | R18 (macOS/Windows CI test matrix) | Prerequisite for safely fixing and keeping BUG-5 fixed |
@@ -294,8 +226,8 @@ cancellation; check the context before starting detached commands.
 
 ## 5. Suggested regression test checklist
 
-- [ ] PID file containing `null` → `Load` + `Put` do not panic (BUG-1)
-- [ ] `delay` / `timeout` ≥ 2^63 ns → explicit validation error (BUG-2)
+- [x] PID file containing `null` → `Load` + `Put` do not panic (BUG-1)
+- [x] `delay` / `timeout` ≥ 2^63 ns → explicit validation error (BUG-2)
 - [ ] Multi-document YAML with an empty second document → rejected or documented (BUG-3)
 - [ ] `${MISSING:-fallback}` → defined behavior + clear diagnostic (BUG-4)
 - [ ] Windows: args with embedded quotes, `%VAR%`, `&`, `|` (BUG-5, needs Windows runner)

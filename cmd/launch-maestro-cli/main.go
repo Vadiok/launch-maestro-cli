@@ -235,20 +235,20 @@ func addCmd(args []string, globalConfigPath string) error {
 func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, envStr, cwd, dependsOnStr string) (*config.Command, error) {
 	var delay time.Duration
 	if delayStr != "" {
-		seconds, err := config.ParseSeconds(delayStr)
+		duration, err := config.ParseDurationSeconds(delayStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid delay %q: %w", delayStr, err)
 		}
-		delay = time.Duration(seconds * float64(time.Second))
+		delay = duration
 	}
 
 	var timeout time.Duration
 	if timeoutStr != "" {
-		seconds, err := config.ParseSeconds(timeoutStr)
+		duration, err := config.ParseDurationSeconds(timeoutStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid timeout %q: %w", timeoutStr, err)
 		}
-		timeout = time.Duration(seconds * float64(time.Second))
+		timeout = duration
 	}
 
 	args, err := shellwords.Parse(argsStr)
@@ -372,6 +372,15 @@ func stopCmd(args []string, globalConfigPath string) error {
 	}
 
 	if err := store.Stop(context.Background(), *name); err != nil {
+		// A command that is not tracked is a routine situation, not an
+		// operator error: it is reported as a warning and the invocation
+		// ends successfully.
+		if errors.Is(err, launcher.ErrCommandNotTracked) {
+			log.Warn("command is not tracked", "name", *name)
+
+			return nil
+		}
+
 		return err
 	}
 
@@ -401,6 +410,7 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 	// The config is only needed to stop the commands in reverse dependency
 	// order. Without it the tracked processes are still stopped, but
 	// without that order.
+	var tracked int
 	cfg, cfgErr := config.Load(*configPath)
 	if cfgErr != nil {
 		log.Warn("failed to load config, stopping the tracked processes without dependency order", "error", cfgErr)
@@ -409,14 +419,24 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 		if err := store.Load(); err != nil {
 			return fmt.Errorf("failed to load pid store: %w", err)
 		}
+		tracked = len(store.All())
 		if err := store.StopAll(context.Background()); err != nil {
 			return err
 		}
 	} else {
 		runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
+		tracked = len(runner.TrackedProcesses())
 		if err := runner.StopAll(context.Background()); err != nil {
 			return err
 		}
+	}
+
+	// Nothing was tracked, so there is nothing to stop: the result line is
+	// not printed, because it would claim a success that did not happen.
+	if tracked == 0 {
+		log.Info("no tracked processes, nothing to stop")
+
+		return nil
 	}
 
 	_, _ = fmt.Fprint(os.Stdout, "all commands stopped\n")

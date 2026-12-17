@@ -6,7 +6,20 @@
       "Bash(git status *)",
       "Bash(echo *)",
       "Bash(git diff *)",
-      "Bash(grep *)"
+      "Bash(grep *)",
+      "Bash(.specify/scripts/bash/resolve-template.sh *)",
+      "Bash(mkdir *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(git *)",
+      "Skill(speckit.clarify)",
+      "Bash(.speccify/scripts/bash/resolve-template.sh *)",
+      "Bash(.specify/scripts/bash/check-prerequisites.sh *)",
+      "Bash(.specify/scripts/bash/setup-plan.sh *)",
+      "Bash(.specify/scripts/bash/setup-tasks.sh *)",
+      "Skill(speckit.analyze)",
+      "Skill(speckit.tasks)",
+      "Skill(speckit.implement)"
     ]
   },
   "$version": 4

@@ -535,6 +535,24 @@ func (l *Launcher) RunningProcesses() []string {
 	return names
 }
 
+// TrackedProcesses returns the names of all tracked processes, sorted by
+// name. Unlike RunningProcesses, it also reports the processes that are no
+// longer running, because they are still recorded in the store.
+func (l *Launcher) TrackedProcesses() []string {
+	if l.pidStore == nil {
+		return nil
+	}
+
+	tracked := l.pidStore.All()
+	names := make([]string, 0, len(tracked))
+	for name := range tracked {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	return names
+}
+
 // Stop stops the detached process tracked under name. It sends SIGTERM,
 // waits for the process to exit, and escalates to SIGKILL if it does not
 // exit within the grace period.

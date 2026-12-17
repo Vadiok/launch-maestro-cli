@@ -37,3 +37,9 @@ go.work.sum
 # Local AI agents instructions
 *.local.md
 *.local.mdc
+
+# Operating system and editor leftovers
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
+	"github.com/vadiok/launch-maestro-cli/internal/launcher"
+	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
 func TestApi_LoadConfig(t *testing.T) {
@@ -45,6 +48,36 @@ func TestApi_LoadConfig_NotFound(t *testing.T) {
 	_, err := LoadConfig("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Fatal("expected error for missing config file")
+	}
+}
+
+// TestApi_LoadConfig_RejectsOutOfRangeDuration verifies that a program
+// reading a configuration through the public library receives the same
+// explicit rejection as the command-line tool.
+func TestApi_LoadConfig_RejectsOutOfRangeDuration(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+commands:
+  - name: "api"
+    cmd: "sleep"
+    args: ["1"]
+    delay: 1e10
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := LoadConfig(configPath)
+	if err == nil {
+		t.Fatal("expected an error for an out-of-range duration")
+	}
+	if !errors.Is(err, config.ErrSecondsOutOfRange) {
+		t.Errorf("expected config.ErrSecondsOutOfRange, got %v", err)
+	}
+	for _, want := range []string{"delay", "1e10", "api"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected the error to contain %q, got %v", want, err)
+		}
 	}
 }
 
@@ -347,6 +380,64 @@ func TestApi_Order(t *testing.T) {
 	}
 	if _, err := Order(cyclic); err == nil {
 		t.Fatal("expected error for cyclic dependencies")
+	}
+}
+
+// TestApi_Runner_StopAndStopAll verifies that a consumer of the public API
+// can stop the processes it started, and that a command that is not tracked
+// is reported as an error so that it can tell "stopped" from "never
+// tracked".
+func TestApi_Runner_StopAndStopAll(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "pids.json")
+
+	cfg := NewConfig()
+	if err := AddCommand(cfg, Command{
+		Name:   "sleeper",
+		Cmd:    "sleep",
+		Args:   StringOrList{"100"},
+		Detach: boolPtr(true),
+	}); err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	var logs bytes.Buffer
+	runner := NewRunner(cfg, WithPIDStore(pidFile), WithLogger(logger.New(logger.WithWriter(&logs))))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	pids := runner.GetPIDs()
+	pid, ok := pids["sleeper"]
+	if !ok {
+		t.Fatal("missing PID for sleeper")
+	}
+
+	// A command that is not tracked is an error for the library, even
+	// though the CLI reports it as a warning.
+	if err := runner.Stop(ctx, "unknown"); err == nil {
+		t.Error("expected an error for a command that is not tracked")
+	}
+
+	if err := runner.Stop(ctx, "sleeper"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if launcher.IsProcessRunning(pid) {
+		t.Error("the stopped process is still running")
+	}
+
+	// The entry is gone, so stopping it again reports that it is not
+	// tracked anymore.
+	if err := runner.Stop(ctx, "sleeper"); err == nil {
+		t.Error("expected an error when stopping an already stopped command")
+	}
+
+	// Stopping everything with nothing tracked ends successfully.
+	if err := runner.StopAll(ctx); err != nil {
+		t.Errorf("StopAll: %v", err)
 	}
 }
 

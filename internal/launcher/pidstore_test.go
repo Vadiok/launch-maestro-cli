@@ -1,13 +1,16 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -39,6 +42,151 @@ func TestPIDStore_Load_EmptyFile(t *testing.T) {
 	}
 	if len(store.All()) != 0 {
 		t.Error("expected empty store for empty file")
+	}
+}
+
+func TestPIDStore_Load_NullFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	var logs bytes.Buffer
+	store := NewPIDStore(path, logger.New(logger.WithWriter(&logs)))
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(store.All()) != 0 {
+		t.Errorf("expected an empty store for a null file, got %d entries", len(store.All()))
+	}
+	if !strings.Contains(logs.String(), path) {
+		t.Errorf("expected the warning to name the file %q, got %q", path, logs.String())
+	}
+
+	// Reading the store must not repair the file: the repair happens when
+	// the store is written.
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	if string(content) != "null" {
+		t.Errorf("expected the file to stay unchanged, got %q", content)
+	}
+}
+
+func TestPIDStore_Put_NullFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	store.Put("sleeper", 4242)
+
+	if pid, ok := store.Get("sleeper"); !ok || pid != 4242 {
+		t.Errorf("Get sleeper: got %d, %v, want 4242, true", pid, ok)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	var entries map[string]trackedProcess
+	if err := json.Unmarshal(content, &entries); err != nil {
+		t.Fatalf("parse file %q: %v", content, err)
+	}
+	if entries["sleeper"].PID != 4242 {
+		t.Errorf("expected the file to hold the recorded process, got %q", content)
+	}
+}
+
+func TestPIDStore_Load_NullEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	content := `{"dropped":null,"kept":{"pid":123}}`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	var logs bytes.Buffer
+	store := NewPIDStore(path, logger.New(logger.WithWriter(&logs)))
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := store.Get("dropped"); ok {
+		t.Error("expected the entry without a process identity to be dropped")
+	}
+	if pid, ok := store.Get("kept"); !ok || pid != 123 {
+		t.Errorf("Get kept: got %d, %v, want 123, true", pid, ok)
+	}
+	if !strings.Contains(logs.String(), path) {
+		t.Errorf("expected the warning to name the file %q, got %q", path, logs.String())
+	}
+	if !strings.Contains(logs.String(), "dropped") {
+		t.Errorf("expected the warning to name the dropped entry, got %q", logs.String())
+	}
+}
+
+// TestPIDStore_Load_NullFileKeepsKnownEntries verifies that the processes the
+// store already knows are not lost when it loads a tracking file that cannot
+// be used.
+func TestPIDStore_Load_NullFileKeepsKnownEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	store.Put("kept", 4242)
+	if _, ok := store.Get("kept"); !ok {
+		t.Fatal("expected the recorded process to be tracked before the unusable load")
+	}
+
+	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load of an unusable file: %v", err)
+	}
+
+	pid, ok := store.Get("kept")
+	if !ok {
+		t.Error("expected the already tracked process to be kept when the tracking file is unusable")
+	} else if pid != 4242 {
+		t.Errorf("expected the tracked pid 4242, got %d", pid)
+	}
+}
+
+// TestPIDStore_Load_NullEntryKeepsKnownEntries verifies that a tracking file
+// that holds an entry without a process identity does not cost the store the
+// processes it already knows.
+func TestPIDStore_Load_NullEntryKeepsKnownEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	content := `{"dropped":null}`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	store.Put("kept", 4242)
+
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load of a not fully usable file: %v", err)
+	}
+
+	if _, ok := store.Get("dropped"); ok {
+		t.Error("expected the entry without a process identity to be dropped")
+	}
+	pid, ok := store.Get("kept")
+	if !ok {
+		t.Error("expected the already tracked process to be kept when the tracking file is not fully usable")
+	} else if pid != 4242 {
+		t.Errorf("expected the tracked pid 4242, got %d", pid)
 	}
 }
 
@@ -119,6 +267,34 @@ func TestPIDStore_Load_LegacyFormat(t *testing.T) {
 	}
 	if pid, ok := store.Get("second"); !ok || pid != 456 {
 		t.Errorf("Get second: got %d, %v, want 456, true", pid, ok)
+	}
+}
+
+func TestPIDStore_Load_LegacyAndNullEntries(t *testing.T) {
+	// A file can mix the older format, the current format and an entry
+	// without a process identity.
+	path := filepath.Join(t.TempDir(), "pids.json")
+	content := `{"legacy":123,"current":{"pid":456},"dropped":null}`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	var logs bytes.Buffer
+	store := NewPIDStore(path, logger.New(logger.WithWriter(&logs)))
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if pid, ok := store.Get("legacy"); !ok || pid != 123 {
+		t.Errorf("Get legacy: got %d, %v, want 123, true", pid, ok)
+	}
+	if pid, ok := store.Get("current"); !ok || pid != 456 {
+		t.Errorf("Get current: got %d, %v, want 456, true", pid, ok)
+	}
+	if _, ok := store.Get("dropped"); ok {
+		t.Error("expected the entry without a process identity to be dropped")
+	}
+	if !strings.Contains(logs.String(), "dropped") {
+		t.Errorf("expected the warning to name the dropped entry, got %q", logs.String())
 	}
 }
 

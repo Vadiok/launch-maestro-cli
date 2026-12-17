@@ -95,11 +95,16 @@ func (d *DelaySeconds) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	seconds, err := ParseSeconds(s)
+	duration, err := ParseDurationSeconds(s)
 	if err != nil {
+		if errors.Is(err, ErrSecondsOutOfRange) {
+			// The line points to the field that holds the invalid value.
+			return fmt.Errorf("%w (line %d)", err, value.Line)
+		}
+
 		return err
 	}
-	d.Duration = time.Duration(seconds * float64(time.Second))
+	d.Duration = duration
 
 	return nil
 }
@@ -191,7 +196,15 @@ const (
 // instead of being silently ignored. A file with more than one document is
 // rejected as well, because everything but the first document would be
 // silently dropped.
+//
+// A duration that cannot be represented as a length of time is refused before
+// the document is decoded, so that every refused value of the file can be
+// reported in one message.
 func unmarshalConfig(data []byte) (*Config, error) {
+	if violations := collectDurationViolations(data); len(violations) > 0 {
+		return nil, &DurationRangeError{Violations: violations, AcceptedRange: acceptedDurationRange}
+	}
+
 	var cfg Config
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -215,6 +228,109 @@ func unmarshalConfig(data []byte) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// collectDurationViolations walks the YAML node tree of the first document and
+// collects every duration that cannot be represented as a length of time. The
+// name of the command and the text the operator wrote are kept, so that the
+// report can name both.
+//
+// A file that cannot be parsed yields no violation: the strict decoding that
+// follows reports the parse error with its own message.
+func collectDurationViolations(data []byte) []DurationViolation {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil
+	}
+
+	root := &document
+	if document.Kind == yaml.DocumentNode && len(document.Content) > 0 {
+		root = document.Content[0]
+	}
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	var violations []DurationViolation
+
+	commands := mappingNode(root, "commands")
+	if commands == nil || commands.Kind != yaml.SequenceNode {
+		return violations
+	}
+
+	for _, command := range commands.Content {
+		name := mappingScalar(command, "name")
+		violations = append(violations, collectCommandViolations(command, name)...)
+	}
+
+	return violations
+}
+
+// collectCommandViolations collects the refused durations of one command.
+func collectCommandViolations(command *yaml.Node, name string) []DurationViolation {
+	var violations []DurationViolation
+
+	violations = addDurationViolation(violations, "delay", name, mappingScalar(command, "delay"))
+	violations = addDurationViolation(violations, "timeout", name, mappingScalar(command, "timeout"))
+
+	healthCheck := mappingNode(command, "health_check")
+	violations = addDurationViolation(violations, "health_check.interval", name, mappingScalar(healthCheck, "interval"))
+	violations = addDurationViolation(violations, "health_check.timeout", name, mappingScalar(healthCheck, "timeout"))
+
+	return violations
+}
+
+// addDurationViolation appends a violation when the raw value is a duration
+// that cannot be represented as a length of time. A value that is not a
+// number is left to the strict decoding, which rejects it with its own error.
+func addDurationViolation(violations []DurationViolation, setting, command, raw string) []DurationViolation {
+	if raw == "" {
+		return violations
+	}
+
+	seconds, err := ParseSeconds(raw)
+	if err != nil {
+		return violations
+	}
+
+	reason := durationRangeReason(seconds)
+	if reason == "" {
+		return violations
+	}
+
+	return append(violations, DurationViolation{
+		Setting: setting,
+		Command: command,
+		Value:   raw,
+		Reason:  reason,
+	})
+}
+
+// mappingNode returns the value of the given key of a mapping node, or nil
+// when the key is absent.
+func mappingNode(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		if mapping.Content[index].Value == key {
+			return mapping.Content[index+1]
+		}
+	}
+
+	return nil
+}
+
+// mappingScalar returns the text of the value of the given key of a mapping
+// node, or an empty string when the key is absent or holds no scalar.
+func mappingScalar(mapping *yaml.Node, key string) string {
+	value := mappingNode(mapping, key)
+	if value == nil || value.Kind != yaml.ScalarNode {
+		return ""
+	}
+
+	return value.Value
 }
 
 // Load reads and parses a YAML configuration file from the given path.

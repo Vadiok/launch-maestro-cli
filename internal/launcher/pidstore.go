@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -24,9 +26,10 @@ const maxStopConcurrency = 8
 // stop grace period.
 var errStopGraceExpired = errors.New("stop grace period expired")
 
-// errCommandNotTracked is returned when stopping a command that has no
-// tracked process.
-var errCommandNotTracked = errors.New("command is not tracked: no running process")
+// ErrCommandNotTracked is returned when stopping a command that has no
+// tracked process. The CLI matches it to report the situation as a warning
+// instead of an error.
+var ErrCommandNotTracked = errors.New("command is not tracked: no running process")
 
 // trackedProcess is a process tracked in the store.
 type trackedProcess struct {
@@ -110,35 +113,86 @@ func (s *PIDStore) Load() error {
 		return nil
 	}
 
-	entries, err := unmarshalEntries(data)
+	parsed, err := parseStore(data)
 	if err != nil {
 		return fmt.Errorf("parse pid store %s: %w", s.path, err)
 	}
-	s.setData(entries)
+
+	// A file that cannot be used carries no tracking data of its own, so it
+	// must not cost the store the processes it already knows.
+	if parsed.unusable || len(parsed.dropped) > 0 {
+		s.mergeData(parsed.entries)
+	} else {
+		s.setData(parsed.entries)
+	}
+
+	switch {
+	case parsed.unusable:
+		s.log.Warn("pid store is not usable, the previous tracking data could not be used", "path", s.path)
+	case len(parsed.dropped) > 0:
+		s.log.Warn("pid store is not fully usable, the previous tracking data could not be used",
+			"path", s.path, "dropped", strings.Join(parsed.dropped, ", "))
+	}
 
 	return nil
 }
 
-// unmarshalEntries parses the store file. Both the current format, a map of
+// parsedStore is the decoded content of a store file.
+type parsedStore struct {
+	// entries are the tracked processes of the file.
+	entries map[string]trackedProcess
+	// dropped names the entries whose value is null. They carry no process
+	// identity, so they are dropped when the file is loaded.
+	dropped []string
+	// unusable reports that the whole file contains the JSON value null.
+	unusable bool
+}
+
+// parseStore parses the store file. Both the current format, a map of
 // command name to process details, and the legacy format, a map of command
-// name to PID, are supported.
-func unmarshalEntries(data []byte) (map[string]trackedProcess, error) {
-	var entries map[string]trackedProcess
-	if err := json.Unmarshal(data, &entries); err == nil {
-		return entries, nil
+// name to PID, are supported. A file that holds the JSON value null is
+// reported as unusable, and an entry whose value is null is dropped.
+func parseStore(data []byte) (parsedStore, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return parsedStore{}, fmt.Errorf("unsupported pid store format: %w", err)
+	}
+	if raw == nil {
+		// The file holds the JSON value null, which carries no tracking
+		// data at all.
+		return parsedStore{entries: make(map[string]trackedProcess), unusable: true}, nil
 	}
 
-	var legacy map[string]int
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return nil, fmt.Errorf("unsupported pid store format: %w", err)
-	}
+	entries := make(map[string]trackedProcess, len(raw))
+	dropped := make([]string, 0, len(raw))
+	for name, value := range raw {
+		if isJSONNull(value) {
+			dropped = append(dropped, name)
 
-	entries = make(map[string]trackedProcess, len(legacy))
-	for name, pid := range legacy {
-		entries[name] = trackedProcess{PID: pid}
-	}
+			continue
+		}
 
-	return entries, nil
+		var current trackedProcess
+		if err := json.Unmarshal(value, &current); err == nil {
+			entries[name] = current
+
+			continue
+		}
+
+		var legacy int
+		if err := json.Unmarshal(value, &legacy); err != nil {
+			return parsedStore{}, fmt.Errorf("unsupported pid store format: %w", err)
+		}
+		entries[name] = trackedProcess{PID: legacy}
+	}
+	sort.Strings(dropped)
+
+	return parsedStore{entries: entries, dropped: dropped}, nil
+}
+
+// isJSONNull reports whether the raw JSON value is the JSON value null.
+func isJSONNull(value json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(value), []byte("null"))
 }
 
 // setData replaces the tracked processes.
@@ -146,6 +200,17 @@ func (s *PIDStore) setData(data map[string]trackedProcess) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data = data
+}
+
+// mergeData adds the given tracked processes to the store and keeps the
+// entries it already knows. It is used when the tracking file cannot be
+// used, so that the processes that are already tracked are not lost.
+func (s *PIDStore) mergeData(data map[string]trackedProcess) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, entry := range data {
+		s.data[name] = entry
+	}
 }
 
 // Put records the pid of the process launched under name and persists it.
@@ -320,7 +385,7 @@ func (s *PIDStore) Stop(ctx context.Context, name string) error {
 	entry, ok := s.data[name]
 	s.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("command %q: %w", name, errCommandNotTracked)
+		return fmt.Errorf("command %q: %w", name, ErrCommandNotTracked)
 	}
 
 	if s.stopUntracked(entry, name) {

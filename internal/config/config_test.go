@@ -533,6 +533,204 @@ commands:
 	}
 }
 
+func TestLoad_RejectsOutOfRangeDuration(t *testing.T) {
+	tests := []struct {
+		name    string
+		setting string
+	}{
+		{"delay", "delay"},
+		{"timeout", "timeout"},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    ` + testCase.setting + `: 1e10
+`
+			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected an error for an out-of-range duration")
+			}
+			if !errors.Is(err, ErrSecondsOutOfRange) {
+				t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
+			}
+			for _, want := range []string{testCase.setting, "1e10", "first"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("expected the error to contain %q, got %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_ReportsEveryOutOfRangeValue(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    delay: 1e10
+  - name: "second"
+    cmd: "app2"
+    timeout: 1e10
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for the out-of-range values")
+	}
+	for _, want := range []string{"delay", "timeout", "1e10", "first", "second"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected the error to contain %q, got %v", want, err)
+		}
+	}
+}
+
+func TestLoad_RejectsOutOfRangeHealthCheck(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name: "interval",
+			content: `
+commands:
+  - name: "first"
+    cmd: "app1"
+    health_check:
+      command: "true"
+      interval: 1e10
+`,
+			want: "health_check.interval",
+		},
+		{
+			name: "timeout",
+			content: `
+commands:
+  - name: "first"
+    cmd: "app1"
+    health_check:
+      command: "true"
+      timeout: 1e10
+`,
+			want: "health_check.timeout",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected an error for an out-of-range health check value")
+			}
+			if !errors.Is(err, ErrSecondsOutOfRange) {
+				t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
+			}
+			for _, want := range []string{testCase.want, "1e10", "first"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("expected the error to contain %q, got %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_AcceptsValidDurations(t *testing.T) {
+	tests := []struct {
+		name        string
+		settings    string
+		wantDelay   time.Duration
+		wantTimeout time.Duration
+	}{
+		{"whole seconds", "delay: 1\n    timeout: 30", time.Second, 30 * time.Second},
+		{"fractional seconds", "delay: 0.5\n    timeout: 1.25", 500 * time.Millisecond, 1250 * time.Millisecond},
+		{"zero", "delay: 0\n    timeout: 0", 0, 0},
+		{"the smallest representable value", "delay: 0.000000001", time.Nanosecond, 0},
+		{"the largest representable value", "delay: 9223372036.854775", time.Duration(9223372036854774784), 0},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    ` + testCase.settings + "\n"
+			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := Load(configPath)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(cfg.Commands) != 1 {
+				t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+			}
+			if cfg.Commands[0].Delay.Duration != testCase.wantDelay {
+				t.Errorf("delay: got %v, want %v", cfg.Commands[0].Delay.Duration, testCase.wantDelay)
+			}
+			if cfg.Commands[0].Timeout.Duration != testCase.wantTimeout {
+				t.Errorf("timeout: got %v, want %v", cfg.Commands[0].Timeout.Duration, testCase.wantTimeout)
+			}
+		})
+	}
+}
+
+func TestLoad_KeepsRefusingInvalidDurations(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings string
+		wantErr  error
+	}{
+		{"not a number", "delay: abc", ErrInvalidSecondsFormat},
+		{"not a number in a string", "delay: \"abc\"", ErrInvalidSecondsFormat},
+		{"not a number at all", "delay: NaN", ErrSecondsNotANumber},
+		{"infinite", "delay: Inf", ErrSecondsInfinite},
+		{"negative", "delay: -5", ErrSecondsNegative},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    ` + testCase.settings + "\n"
+			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected an error for an invalid duration")
+			}
+			if !errors.Is(err, testCase.wantErr) {
+				t.Errorf("error: got %v, want %v", err, testCase.wantErr)
+			}
+		})
+	}
+}
+
 func TestResolveEnvVars_CrossReferences(t *testing.T) {
 	t.Setenv("TEST_HOST", "localhost")
 

@@ -3,3 +3,8 @@ bin/
 dist/
 coverage.out
 *.out
+Dockerfile*
+.dockerignore
+*.log*
+.env*
+coverage/
