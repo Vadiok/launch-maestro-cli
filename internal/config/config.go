@@ -293,7 +293,7 @@ func addDurationViolation(violations []DurationViolation, setting, command, raw 
 		return violations
 	}
 
-	reason := durationRangeReason(seconds)
+	reason := durationRangeReason(raw, seconds)
 	if reason == "" {
 		return violations
 	}

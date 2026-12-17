@@ -227,6 +227,13 @@ No command is started while such a value is present. A `stop` or `stop-all`
 invocation still stops the tracked processes, and reports the refused values
 as a warning.
 
+Behavior change in the next release: a duration outside the range above used
+to be accepted and then ignored, which silently turned a `delay` into no delay
+and a `timeout` into no timeout at all. Such a value is now rejected with the
+error shown above, and a configuration file that holds one is refused by every
+command, `add` and `remove` included, so the offending number has to be
+corrected by hand.
+
 Config files are written atomically (temporary file + rename) with `0600`
 permissions, since they may contain secrets in `env`.
 

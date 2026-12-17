@@ -56,8 +56,8 @@
 
 - [x] T007 [US1] Add a failing regression test for an out-of-range `delay` and an out-of-range `timeout` in internal/config/config_test.go, asserting the error names the setting, the value and the command
 - [x] T008 [US1] Add a failing regression test that two out-of-range values in different commands are reported in a single error in internal/config/config_test.go (`Rejection report.violations` in data-model.md)
-- [ ] T028 [US1] Add a regression test in cmd/launch-maestro-cli/main_test.go that runs the launch path (`run`) with a configuration whose `delay` is `1e10`: the run fails with the rejection error, no PID store file is created and no child process is started (FR-002, FR-011, SC-003)
-- [ ] T030 [US1] Extend the out-of-range regression table in internal/config/config_test.go with the YAML spellings the specification requires — a quoted string, an explicit `!!float` tag and a very large number of digits — and assert that each is refused with the value as written (FR-001, SC-013, spec.md Edge Cases)
+- [x] T028 [US1] Add a regression test in cmd/launch-maestro-cli/main_test.go that runs the launch path (`run`) with a configuration whose `delay` is `1e10`: the run fails with the rejection error, no PID store file is created and no child process is started (FR-002, FR-011, SC-003)
+- [x] T030 [US1] Extend the out-of-range regression table in internal/config/config_test.go with the YAML spellings the specification requires — a quoted string, an explicit `!!float` tag and a very large number of digits — and assert that each is refused with the value as written (FR-001, SC-013, spec.md Edge Cases)
 
 ### Implementation for User Story 1
 
@@ -80,7 +80,7 @@
 
 - [x] T013 [US2] Add a failing regression test for an out-of-range `health_check.interval` and an out-of-range `health_check.timeout` in internal/config/config_test.go
 - [x] T014 [P] [US2] Add failing regression tests for an out-of-range `--delay` and an out-of-range `--timeout` in cmd/launch-maestro-cli/main_test.go, asserting that the configuration file on disk is byte-for-byte unchanged after a refused addition
-- [ ] T029 [US2] Add regression tests in cmd/launch-maestro-cli/main_test.go that `add` and `remove` refuse a configuration file which already holds an out-of-range duration: both report the rejected setting and value and leave the file byte-for-byte unchanged (FR-010, SC-008)
+- [x] T029 [US2] Add regression tests in cmd/launch-maestro-cli/main_test.go that `add` and `remove` refuse a configuration file which already holds an out-of-range duration: both report the rejected setting and value and leave the file byte-for-byte unchanged (FR-010, SC-008)
 
 ### Implementation for User Story 2
 
@@ -119,8 +119,8 @@
 - [x] T022 [P] Run `gofmt -l .` and `go vet ./...` and confirm the formatting and the vet are clean
 - [x] T023 [P] Run `go test -race -coverprofile=coverage.out ./...` and confirm the coverage floors of the constitution hold: `config` at least 90%, `launcher` at least 80%, `logger` at least 70%, the project overall at least 80%
 - [x] T024 [P] Run `golangci-lint run ./...` and confirm the enabled linter set passes
-- [ ] T031 Record the behavior change for the next release: the repository has no CHANGELOG file, so record the change next to the accepted range in README.md and lift it into the GitHub release notes when the next tag is cut (plan.md required action #3, constitution principle VIII; mirrors specs/001/tasks.md T023)
-- [ ] T032 Verify that the change touches neither the dependency set nor the public surface: `go mod tidy` leaves go.mod and go.sum unchanged, the exported surface of github.com/vadiok/launch-maestro-cli/api is unchanged (`go doc -all` compared before and after), and the command-line flag set in cmd/launch-maestro-cli/main.go is unchanged (FR-012, FR-013)
+- [x] T031 Record the behavior change for the next release: the repository has no CHANGELOG file, so record the change next to the accepted range in README.md and lift it into the GitHub release notes when the next tag is cut (plan.md required action #3, constitution principle VIII; mirrors specs/001/tasks.md T023)
+- [x] T032 Verify that the change touches neither the dependency set nor the public surface: `go mod tidy` leaves go.mod and go.sum unchanged, the exported surface of github.com/vadiok/launch-maestro-cli/api is unchanged (`go doc -all` compared before and after), and the command-line flag set in cmd/launch-maestro-cli/main.go is unchanged (FR-012, FR-013)
 - [x] T025 [P] Run `make cross-build` and confirm the build still succeeds for linux, darwin and windows
 - [x] T026 [P] Run the validation scenarios of specs/002-fix-seconds-overflow/quickstart.md against the built binary
 - [x] T027 Mark every task of this file as done and report the result (the original implementation pass; the remediation tasks T028-T032 remain open)
@@ -215,3 +215,12 @@ With multiple developers:
 - Verify tests fail before implementing
 - Stop at any checkpoint to validate story independently
 - Avoid: vague tasks, same file conflicts, cross-story dependencies that break independence
+
+---
+
+## Phase 7: Convergence
+
+**Purpose**: Close the gaps the convergence assessment found between the specification and the current implementation.
+
+- [x] T033 Refuse a positive duration whose literal underflows to zero (for example `1e-400`, or a decimal with 400 zeros) as an out-of-range duration in the shared guard in internal/config/durations.go, so that the configuration-file path (the collecting pass in internal/config/config.go) and the `--delay`/`--timeout` command-line path both reject it, while an explicit `0` stays accepted and the contract of `ParseSeconds` stays unchanged, and add the regression tests for both paths in internal/config/config_test.go and cmd/launch-maestro-cli/main_test.go per FR-001, FR-006, FR-015, FR-016, SC-011, SC-016, US1/AC6 (partial)
+- [x] T034 State the accepted range in the out-of-range rejection of the shared guard in internal/config/durations.go, so that the refusal of `--delay` and `--timeout` carries the same `accepted range: 0.000000001s to 9223372036.854775s` text as the configuration-file report, and add a regression test that asserts the range in the refused addition in cmd/launch-maestro-cli/main_test.go per FR-003, SC-013 (partial)

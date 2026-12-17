@@ -534,12 +534,23 @@ commands:
 }
 
 func TestLoad_RejectsOutOfRangeDuration(t *testing.T) {
+	veryManyDigits := "1" + strings.Repeat("0", 80)
+	underflowedDecimal := "0." + strings.Repeat("0", 400) + "1"
+
 	tests := []struct {
 		name    string
 		setting string
+		value   string
+		want    string
 	}{
-		{"delay", "delay"},
-		{"timeout", "timeout"},
+		{"delay", "delay", "1e10", "1e10"},
+		{"timeout", "timeout", "1e10", "1e10"},
+		{"quoted string", "delay", `"1e10"`, "1e10"},
+		{"explicit float tag", "delay", "!!float 1e10", "1e10"},
+		{"very many digits", "delay", veryManyDigits, veryManyDigits},
+		{"underflowed to zero", "delay", "1e-400", "1e-400"},
+		{"quoted underflowed to zero", "delay", `"1e-400"`, "1e-400"},
+		{"decimal underflowed to zero", "delay", underflowedDecimal, underflowedDecimal},
 	}
 
 	for _, testCase := range tests {
@@ -549,8 +560,7 @@ func TestLoad_RejectsOutOfRangeDuration(t *testing.T) {
 commands:
   - name: "first"
     cmd: "app1"
-    ` + testCase.setting + `: 1e10
-`
+    ` + testCase.setting + ": " + testCase.value + "\n"
 			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
@@ -562,7 +572,7 @@ commands:
 			if !errors.Is(err, ErrSecondsOutOfRange) {
 				t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
 			}
-			for _, want := range []string{testCase.setting, "1e10", "first"} {
+			for _, want := range []string{testCase.setting, testCase.want, "first"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("expected the error to contain %q, got %v", want, err)
 				}
@@ -602,6 +612,7 @@ func TestLoad_RejectsOutOfRangeHealthCheck(t *testing.T) {
 		name    string
 		content string
 		want    string
+		value   string
 	}{
 		{
 			name: "interval",
@@ -613,7 +624,8 @@ commands:
       command: "true"
       interval: 1e10
 `,
-			want: "health_check.interval",
+			want:  "health_check.interval",
+			value: "1e10",
 		},
 		{
 			name: "timeout",
@@ -625,7 +637,21 @@ commands:
       command: "true"
       timeout: 1e10
 `,
-			want: "health_check.timeout",
+			want:  "health_check.timeout",
+			value: "1e10",
+		},
+		{
+			name: "interval underflowed to zero",
+			content: `
+commands:
+  - name: "first"
+    cmd: "app1"
+    health_check:
+      command: "true"
+      interval: 1e-400
+`,
+			want:  "health_check.interval",
+			value: "1e-400",
 		},
 	}
 
@@ -643,7 +669,7 @@ commands:
 			if !errors.Is(err, ErrSecondsOutOfRange) {
 				t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
 			}
-			for _, want := range []string{testCase.want, "1e10", "first"} {
+			for _, want := range []string{testCase.want, testCase.value, "first"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("expected the error to contain %q, got %v", want, err)
 				}

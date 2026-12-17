@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 )
@@ -35,23 +36,26 @@ const (
 
 // ParseDurationSeconds parses a string into a duration, refusing the values
 // that cannot be represented as a length of time. The rejected value is
-// reported as the caller wrote it.
+// reported as the caller wrote it, together with the accepted range.
 func ParseDurationSeconds(value string) (time.Duration, error) {
 	seconds, err := ParseSeconds(value)
 	if err != nil {
 		return 0, err
 	}
 
-	if reason := durationRangeReason(seconds); reason != "" {
-		return 0, fmt.Errorf("%w: %s %s", ErrSecondsOutOfRange, value, reason)
+	if reason := durationRangeReason(value, seconds); reason != "" {
+		return 0, fmt.Errorf("%w: %s %s (%s)", ErrSecondsOutOfRange, value, reason, acceptedDurationRange)
 	}
 
 	return time.Duration(seconds * float64(time.Second)), nil
 }
 
 // durationRangeReason returns why the given number of seconds cannot be
-// represented as a length of time, or an empty string when it can.
-func durationRangeReason(seconds float64) string {
+// represented as a length of time, or an empty string when it can. The text
+// the operator wrote is needed as well: a positive value that is so small
+// that it underflows to zero while it is parsed is indistinguishable from an
+// explicit zero once it has become a number.
+func durationRangeReason(value string, seconds float64) string {
 	nanoseconds := seconds * float64(time.Second)
 
 	switch {
@@ -59,9 +63,21 @@ func durationRangeReason(seconds float64) string {
 		return "is larger than the largest representable duration"
 	case nanoseconds > 0 && nanoseconds < minDurationNanoseconds:
 		return "is smaller than the smallest representable duration"
+	case seconds == 0 && isNonZeroLiteral(value):
+		return "is smaller than the smallest representable duration"
 	}
 
 	return ""
+}
+
+// isNonZeroLiteral reports whether the given text spells a number that is not
+// zero. A positive number that is so small that it underflows to zero while
+// it is parsed still spells a non-zero number, so the text tells an explicit
+// zero apart from a value that disappeared.
+func isNonZeroLiteral(value string) bool {
+	rational, ok := new(big.Rat).SetString(value)
+
+	return ok && rational.Sign() != 0
 }
 
 // DurationViolation describes one duration value that cannot be honored.

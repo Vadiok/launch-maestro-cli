@@ -8,6 +8,8 @@ import (
 )
 
 func TestParseDurationSeconds(t *testing.T) {
+	underflowedDecimal := "0." + strings.Repeat("0", 400) + "1"
+
 	tests := []struct {
 		name     string
 		input    string
@@ -17,12 +19,15 @@ func TestParseDurationSeconds(t *testing.T) {
 		{"integer", "5", 5 * time.Second, nil},
 		{"fraction", "0.25", 250 * time.Millisecond, nil},
 		{"zero", "0", 0, nil},
+		{"zero with an exponent", "0.0e-400", 0, nil},
 		{"smallest representable", "0.000000001", time.Nanosecond, nil},
 		{"rounded down to a nanosecond", "0.0000000015", time.Nanosecond, nil},
 		{"largest representable", "9223372036.854775", time.Duration(9223372036854774784), nil},
 		{"too large", "1e10", 0, ErrSecondsOutOfRange},
 		{"just above the largest representable", "9223372036.854776", 0, ErrSecondsOutOfRange},
 		{"too small", "0.0000000005", 0, ErrSecondsOutOfRange},
+		{"underflowed to zero", "1e-400", 0, ErrSecondsOutOfRange},
+		{"decimal underflowed to zero", underflowedDecimal, 0, ErrSecondsOutOfRange},
 		{"invalid format", "abc", 0, ErrInvalidSecondsFormat},
 		{"empty", "", 0, ErrInvalidSecondsFormat},
 		{"not a number", "NaN", 0, ErrSecondsNotANumber},

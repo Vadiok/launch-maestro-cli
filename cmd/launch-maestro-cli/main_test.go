@@ -18,6 +18,10 @@ import (
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
+// acceptedDurationRangeText is the range of durations the tool honors, as the
+// rejection message states it.
+const acceptedDurationRangeText = "accepted range: 0.000000001s to 9223372036.854775s"
+
 // TestRun_RefusesSecondLaunch verifies that a configuration whose processes
 // are still running is not launched a second time, because that would
 // overwrite the PID store and orphan the running processes.
@@ -58,6 +62,51 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 	}
 	if !launcher.IsProcessRunning(secondPID) {
 		t.Error("the process of the restarted run is not running")
+	}
+}
+
+// TestRun_RefusesOutOfRangeDuration verifies that a configuration with a
+// duration outside the representable range is refused before any command is
+// started: no process runs and no tracking file is created.
+func TestRun_RefusesOutOfRangeDuration(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	markerPath := filepath.Join(dir, "started")
+	content := `
+commands:
+  - name: "sleeper"
+    cmd: "touch"
+    args: ["` + markerPath + `"]
+    detach: true
+    delay: 1e10
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	err := run(configPath, false)
+	if err == nil {
+		t.Fatal("expected the run to be refused")
+	}
+	if !errors.Is(err, config.ErrSecondsOutOfRange) {
+		t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
+	}
+	for _, want := range []string{"delay", "1e10", "sleeper"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected the error to contain %q, got %v", want, err)
+		}
+	}
+
+	pidFile := configPath + ".pids.json"
+	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected the tracking file to stay absent, got %v", err)
+	}
+
+	// The command is never started, so the file it would create stays
+	// absent.
+	time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected the command to stay unstarted, got %v", err)
 	}
 }
 
@@ -115,6 +164,8 @@ func TestAddCmd_RejectsOutOfRangeDuration(t *testing.T) {
 		{"delay", []string{"--delay", "1e10"}},
 		{"timeout", []string{"--timeout", "1e10"}},
 		{"delay below one nanosecond", []string{"--delay", "0.0000000005"}},
+		{"delay underflowed to zero", []string{"--delay", "1e-400"}},
+		{"timeout underflowed to zero", []string{"--timeout", "1e-400"}},
 	}
 
 	for _, testCase := range tests {
@@ -133,6 +184,9 @@ func TestAddCmd_RejectsOutOfRangeDuration(t *testing.T) {
 			if !strings.Contains(err.Error(), "out of range") {
 				t.Errorf("expected the error to report the range, got %v", err)
 			}
+			if !strings.Contains(err.Error(), acceptedDurationRangeText) {
+				t.Errorf("expected the error to state the accepted range, got %v", err)
+			}
 
 			after, err := os.ReadFile(configPath)
 			if err != nil {
@@ -142,6 +196,62 @@ func TestAddCmd_RejectsOutOfRangeDuration(t *testing.T) {
 				t.Errorf("expected the configuration file to stay unchanged, got %q", after)
 			}
 		})
+	}
+}
+
+// TestAddCmd_RefusesOutOfRangeConfig verifies that the add command refuses a
+// configuration file that already holds a duration outside the representable
+// range and leaves the file unchanged.
+func TestAddCmd_RefusesOutOfRangeConfig(t *testing.T) {
+	configPath := writeOutOfRangeConfig(t)
+
+	assertOutOfRangeConfigRefused(t, configPath, func() error {
+		return addCmd([]string{"-config", configPath, "-name", "other", "-cmd", "echo"}, "")
+	})
+}
+
+// TestRemoveCmd_RefusesOutOfRangeConfig verifies that the remove command
+// refuses a configuration file that already holds a duration outside the
+// representable range and leaves the file unchanged.
+func TestRemoveCmd_RefusesOutOfRangeConfig(t *testing.T) {
+	configPath := writeOutOfRangeConfig(t)
+
+	assertOutOfRangeConfigRefused(t, configPath, func() error {
+		return removeCmd([]string{"-config", configPath, "-name", "sleeper"}, "")
+	})
+}
+
+// assertOutOfRangeConfigRefused checks that the given editing command refuses
+// a configuration file that holds a duration outside the representable range,
+// names the refused setting and value, and leaves the file byte-for-byte
+// unchanged.
+func assertOutOfRangeConfigRefused(t *testing.T, configPath string, edit func() error) {
+	t.Helper()
+
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	err = edit()
+	if err == nil {
+		t.Fatal("expected the configuration to be refused")
+	}
+	if !errors.Is(err, config.ErrSecondsOutOfRange) {
+		t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
+	}
+	for _, want := range []string{"delay", "1e10", "sleeper"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected the error to contain %q, got %v", want, err)
+		}
+	}
+
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("expected the configuration file to stay unchanged, got %q", after)
 	}
 }
 
@@ -648,6 +758,27 @@ commands:
     cmd: "sleep"
     args: ["100"]
     detach: true
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	return configPath
+}
+
+// writeOutOfRangeConfig writes a configuration with a duration outside the
+// representable range and returns its path.
+func writeOutOfRangeConfig(t *testing.T) string {
+	t.Helper()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+    delay: 1e10
 `
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 		t.Fatalf("write config: %v", err)
