@@ -85,7 +85,8 @@
   - Result: `internal/config` 92.3%, `api` 90.5%, `internal/launcher` 83.6%, `internal/logger` 95.7%, total 85.8%.
 - [X] T013 Update README.md to state that a second YAML document is rejected even when it is empty or holds no commands; the README already states that a file with several YAML documents is rejected and that a final `---` line is tolerated, so keep that wording and add the empty-second-document case
   - Result: the existing wording is kept and the empty-second-document case is added.
-- [X] T014 Commit with a Conventional Commit message (`fix(config): reject any second YAML document`) and open a pull request whose title uses `<type>(<scope>): <description>`
+- [ ] T014 Commit with a Conventional Commit message (`fix(config): reject any second YAML document`) and open a pull request whose title uses `<type>(<scope>): <description>`
+  - Result: the commit `a4691c4` (`fix(config): reject any second YAML document`) was created and pushed to `003-fix-empty-second-yaml-document` over SSH. The pull request is still open: this environment has no GitHub API token, no `gh` CLI and no GUI tool, so the pull request has to be created from the browser.
 
 ---
 
