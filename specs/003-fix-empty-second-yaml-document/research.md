@@ -5,7 +5,7 @@
 
 ## Decision
 
-Reject any second YAML document. The tolerated trailing separator is identified in the raw file text — a final line that is exactly `---` (optionally followed by spaces or tabs) with nothing after it — and removed before decoding. If the remainder still ends with a `---` separator line, the file holds more than one document and is rejected. Otherwise the remainder is decoded and more than one document is an error. Any document after the first is decoded into `yaml.Node`, so that an unknown field in a second document cannot mask the multiple-documents error.
+Reject any second YAML document. Document separators are identified in the raw file text: a line that consists of `---` at column 0 (optionally followed by spaces or tabs) is a separator, an indented `---` inside a block scalar is content, and a separator that opens the file starts the first document. Exactly one separator is tolerated — one that is the last line of the file, with only its line terminator after it. Any separator followed by further content (a blank line, a comment-only line, or any other content) means a second document and is rejected. The file is decoded document by document, and any document after the first is decoded into `yaml.Node`, so that an unknown field in a second document cannot mask the multiple-documents error.
 
 ## Rationale
 
@@ -23,10 +23,11 @@ Reject any second YAML document. The tolerated trailing separator is identified 
 
 3. **Introduce a second YAML parser** — rejected. It would add a dependency; the existing `yaml.v3` decoder already parses the documents.
 
-4. **Pre-scan the raw file for `---` separators** — adopted. The scan is required because the decoder cannot distinguish a tolerated trailing separator from a second document; it stays in `internal/config` and uses no new dependency.
+4. **Pre-scan the raw file for `---` separators** — adopted. The scan is required because the decoder cannot distinguish a tolerated trailing separator from a second document: `yaml.v3` reports a trailing `---`, a `---` followed by a blank line, a `---` followed by a comment, and a `---` followed by a second document with the same signal (a successful, empty second document). The scan stays in `internal/config` and uses no new dependency.
 
 ## Supporting evidence
 
 - Bug location: `internal/config/config.go`, `unmarshalConfig` (~L194-217), `errMultipleYAMLDocuments` sentinel (~L131).
 - Existing tests: `TestLoad_RejectsMultipleDocuments` (two command-carrying docs → rejected), `TestLoad_AcceptsTrailingDocumentSeparator` (single doc + trailing `---` → accepted).
 - Reproduction: a file with `commands: [...]` + `---` + `commands: []` is currently accepted (the second document silently dropped).
+- Verified with `gopkg.in/yaml.v3` v3.0.1: the second `Decode` call returns a successful, empty document (no error) for `---` at EOF, `---` plus a blank line, `---` plus a comment, and `---` plus `commands: []`; a `---` line indented inside a block scalar and a leading `---` both yield no second document.

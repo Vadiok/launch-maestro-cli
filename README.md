@@ -279,8 +279,9 @@ instead:
 ```
 
 A file with several YAML documents is rejected: the configuration must be a
-single document. A `---` separator as the final line of the file is tolerated
-and does not count as a second document.
+single document. Every second document is rejected, also when it is empty or
+holds no commands at all. A `---` separator as the final line of the file is
+tolerated and does not count as a second document.
 
 ### Health checks
 

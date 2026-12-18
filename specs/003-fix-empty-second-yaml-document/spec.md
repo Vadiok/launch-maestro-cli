@@ -32,15 +32,15 @@ An operator writes a configuration whose single document is followed by a traili
 
 **Why this priority**: This is an existing, documented edge case that the fix must preserve so as not to break configurations that already rely on a trailing separator.
 
-**Independent Test**: Load a configuration with one document followed by `---` and EOF, and verify the load succeeds and the command is started.
+**Independent Test**: Load a configuration with one document followed by `---` and EOF, and verify the load succeeds and the command is present in the loaded configuration.
 
 **Acceptance Scenarios**:
 
-1. **Given** a configuration with one document holding commands followed by `---` and EOF, **When** the operator loads it, **Then** the load succeeds and the configured command is started.
+1. **Given** a configuration with one document holding commands followed by `---` and EOF, **When** the operator loads it, **Then** the load succeeds and the configured command is present in the loaded configuration.
 
 ---
 
-### User Story 3 - Multiple documents with commands remain rejected (covered by FR-001) (Priority: P3)
+### User Story 3 - Regression guard: multiple documents with commands remain rejected (covered by FR-001) (Priority: P3)
 
 An operator writes a configuration with two documents each holding commands. Today this is rejected, and the operator expects it to remain rejected — nothing about this path changes.
 
@@ -56,7 +56,7 @@ An operator writes a configuration with two documents each holding commands. Tod
 
 ### Edge Cases
 
-The accept/reject split is decided on the raw file content, not on how a YAML parser counts documents: a trailing `---` separator and a `---` followed by a second document produce the same parser signal, so the file text decides.
+The accept/reject split is decided by the file text, because a YAML parser reports a trailing `---` and a `---` followed by a second document with the same signal (a successful, empty second document). A line that consists of `---` at column 0 (optionally followed by spaces or tabs) is a document separator; a `---` line indented inside a block scalar is content, not a separator. A separator that opens the file starts the first document. Exactly one separator is tolerated: one that is the last line of the file, with only its line terminator after it.
 
 - A file whose last line is exactly `---` (optionally followed by spaces or tabs) and which holds nothing after that line holds a single document and is accepted.
 - A file that holds a `---` separator anywhere after the first document holds more than one document and is rejected, even when the second document is empty, holds only whitespace, holds only comments, or holds `commands: []`.
@@ -64,29 +64,29 @@ The accept/reject split is decided on the raw file content, not on how a YAML pa
 - A file that begins with `---` before the first document is accepted as a single document.
 - A file that holds `---` followed by a further `---` holds more than one document and is rejected.
 - A `---` line indented inside a block scalar is content, not a document separator, and does not make the file multi-document.
-- A `---` separator followed by a blank line starts a second, empty document and is rejected.
+- A `---` separator followed by a blank line or by a comment-only line starts a second, empty document and is rejected.
 
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
 
 - **FR-001**: The tool MUST reject any YAML file that holds more than one YAML document, regardless of whether the second document holds commands.
-- **FR-002**: The rejection MUST be an explicit error that names the file and states that multiple YAML documents are not supported. The file name MUST be the path as resolved by the loader (`filepath.Abs` of the configured path).
+- **FR-002**: The rejection MUST be an explicit error that states that multiple YAML documents are not supported.
 - **FR-003**: The tool MUST NOT start any command while the configuration contains more than one document.
-- **FR-004**: A file whose final line is exactly `---` and which holds nothing after that line MUST still be accepted as one document.
+- **FR-004**: A file whose final line is exactly `---` (optionally followed by spaces or tabs), with only its line terminator after it, MUST still be accepted as one document.
 - **FR-005**: A second document that is empty, holds only whitespace, holds only comments, or holds `commands: []` MUST be rejected. The tolerated trailing separator of FR-004 is not a second document.
-- **FR-006**: The existing rejection of two documents that each hold commands MUST be preserved; FR-001 generalizes it.
+- **FR-006**: The existing rejection of two documents that each hold commands MUST be preserved as a regression guard; FR-001 generalizes it.
 - **FR-007**: The fix MUST be covered by an automated regression test that reproduces a second document with empty commands and verifies the load fails, plus tests for the trailing-separator and empty-second-document cases.
 - **FR-008**: The fix MUST NOT introduce a new runtime dependency.
 - **FR-009**: The fix MUST NOT change the YAML configuration schema, the set of command-line flags, or the exported API of the public library package.
 - **FR-010**: The fix MUST NOT alter how a single valid document is parsed, validated, or started.
-- **FR-011**: The multiple-documents error MUST name the configuration file, and the path MUST be the absolute path of the file that was loaded.
+- **FR-011**: The multiple-documents error MUST name the configuration file with its absolute path, and both `Load` and `LoadRaw` MUST report it that way.
 
 ### Key Entities *(include if feature involves data)*
 
 - **Configuration file**: the YAML file the tool reads to learn which commands to launch and how to launch them.
 - **YAML document**: a single YAML document block within the file; documents are separated by `---` markers.
-- **Second document**: any YAML document after the first one in the file. The tolerated trailing separator of FR-004 is not a second document — it is a final `---` line with nothing after it.
+- **Second document**: any YAML document after the first one in the file. The tolerated trailing separator of FR-004 is not a second document — it is a `---` line that is the last line of the file, with only its line terminator after it.
 - **Multiple-documents error**: the operator-visible error returned when the file contains more than one YAML document, naming the absolute path of the loaded file and stating that multiple documents are not supported.
 
 ## Success Criteria *(mandatory)*

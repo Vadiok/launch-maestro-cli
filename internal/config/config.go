@@ -205,8 +205,13 @@ func unmarshalConfig(data []byte) (*Config, error) {
 		return nil, &DurationRangeError{Violations: violations, AcceptedRange: acceptedDurationRange}
 	}
 
+	document, err := firstYAMLDocument(data)
+	if err != nil {
+		return nil, err
+	}
+
 	var cfg Config
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder := yaml.NewDecoder(bytes.NewReader(document))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -216,18 +221,131 @@ func unmarshalConfig(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
-	var extra Config
+	// A document after the first one is decoded into a node, so that an
+	// unknown field in it cannot hide the error that names the problem.
+	var extra yaml.Node
 	switch err := decoder.Decode(&extra); {
 	case err == nil:
-		if len(extra.Commands) > 0 {
-			return nil, errMultipleYAMLDocuments
-		}
+		return nil, errMultipleYAMLDocuments
 	case errors.Is(err, io.EOF):
 	default:
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
 	return &cfg, nil
+}
+
+// yamlSeparator is the document separator of the YAML specification.
+const yamlSeparator = "---"
+
+// firstYAMLDocument returns the bytes of the first YAML document of the file.
+// A file that holds more than one document is refused with
+// errMultipleYAMLDocuments.
+//
+// A document separator is a line that consists of "---" at column 0,
+// optionally followed by spaces or tabs; an indented "---" is content of a
+// block scalar and not a separator. A separator that opens the file starts
+// the first document: a comment before it is not content, so the separator
+// still opens the first document. The only tolerated separator is one that is
+// the last line of the file, because nothing follows it but its line
+// terminator. It is removed, because the parser reports it as an empty
+// second document.
+func firstYAMLDocument(data []byte) ([]byte, error) {
+	found := findYAMLSeparators(data)
+
+	switch {
+	case found.count == 0:
+		return data, nil
+	case found.count > 1:
+		return nil, errMultipleYAMLDocuments
+	case found.lineEnd+1 >= len(data):
+		// The separator is the last line of the file: it is tolerated and
+		// removed before the file is decoded.
+		return data[:found.lineStart], nil
+	case found.opensFile:
+		// The separator opens the first document.
+		return data, nil
+	default:
+		return nil, errMultipleYAMLDocuments
+	}
+}
+
+// yamlSeparators holds the document separators found in the raw text of a
+// configuration file.
+type yamlSeparators struct {
+	// count is the number of separators found.
+	count int
+	// opensFile reports that the separator starts the first document,
+	// because no content precedes it.
+	opensFile bool
+	// lineStart is the offset of the first byte of the separator.
+	lineStart int
+	// lineEnd is the offset of the byte that ends the line of the separator.
+	lineEnd int
+}
+
+// findYAMLSeparators walks the lines of the file and reports the document
+// separators it finds. Only the last separator is described in detail,
+// because a file with more than one separator is refused anyway.
+func findYAMLSeparators(data []byte) yamlSeparators {
+	var found yamlSeparators
+
+	contentBefore := false
+
+	for offset := 0; offset < len(data); {
+		lineEnd := len(data)
+		nextOffset := len(data)
+		if index := bytes.IndexByte(data[offset:], '\n'); index >= 0 {
+			lineEnd = offset + index
+			nextOffset = lineEnd + 1
+		}
+
+		switch {
+		case isYAMLSeparator(data[offset:lineEnd]):
+			found.count++
+			found.opensFile = !contentBefore
+			found.lineStart = offset
+			found.lineEnd = lineEnd
+			contentBefore = false
+		case isYAMLComment(data[offset:lineEnd]):
+			// A comment is not content, so it does not open a document.
+		case len(bytes.TrimSpace(data[offset:lineEnd])) > 0:
+			contentBefore = true
+		}
+
+		offset = nextOffset
+	}
+
+	return found
+}
+
+// isYAMLSeparator reports whether the line is a YAML document separator.
+// Only a "---" at column 0 separates documents; an indented "---" is content
+// of a block scalar. A trailing carriage return belongs to the line terminator
+// and is ignored.
+func isYAMLSeparator(line []byte) bool {
+	trimmed := bytes.TrimSuffix(line, []byte("\r"))
+	if !bytes.HasPrefix(trimmed, []byte(yamlSeparator)) {
+		return false
+	}
+
+	for _, char := range trimmed[len(yamlSeparator):] {
+		if char != ' ' && char != '\t' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isYAMLComment reports whether the line holds only a comment. A line whose
+// first non-space character is "#" is a comment. The content of a block
+// scalar can hold such a line, but a wrong answer only defers the decision
+// to the parser, which knows where the documents begin.
+func isYAMLComment(line []byte) bool {
+	trimmed := bytes.TrimLeft(line, " \t")
+
+	return len(trimmed) > 0 && trimmed[0] == '#'
 }
 
 // collectDurationViolations walks the YAML node tree of the first document and
@@ -348,7 +466,7 @@ func Load(path string) (*Config, error) {
 
 	cfg, err := unmarshalConfig(data)
 	if err != nil {
-		return nil, err
+		return nil, wrapConfigError(absPath, err)
 	}
 
 	warnings, err := cfg.validate()
@@ -382,7 +500,7 @@ func LoadRaw(path string) (*Config, error) {
 
 	cfg, err := unmarshalConfig(data)
 	if err != nil {
-		return nil, err
+		return nil, wrapConfigError(absPath, err)
 	}
 
 	warnings, err := cfg.validate()
@@ -392,6 +510,17 @@ func LoadRaw(path string) (*Config, error) {
 	cfg.Warnings = warnings
 
 	return cfg, nil
+}
+
+// wrapConfigError adds the path of the configuration file to the error that
+// reports a file with several YAML documents, so that the operator knows
+// which file was refused.
+func wrapConfigError(path string, err error) error {
+	if errors.Is(err, errMultipleYAMLDocuments) {
+		return fmt.Errorf("config file %s: %w", path, err)
+	}
+
+	return err
 }
 
 // Save writes the configuration to a YAML file at the given path.

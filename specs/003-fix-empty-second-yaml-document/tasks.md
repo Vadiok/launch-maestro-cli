@@ -24,8 +24,10 @@
 
 **Purpose**: Verify the baseline builds, existing tests pass, and record the coverage baseline before any change.
 
-- [ ] T001 [P] Verify baseline: `go build ./...` and `go test ./internal/config/...` pass before changes
-- [ ] T002 [P] Record the `internal/config` coverage baseline with `make coverage` so the 90% floor can be compared after the fix
+- [X] T001 [P] Verify baseline: `go build ./...` and `go test ./internal/config/...` pass before changes
+  - Result: `go build ./...` and `go test ./internal/config/...` pass (Go 1.27.5). The implementation of T003–T006 was already present in the working tree when this run started; the pre-fix behavior was verified against `HEAD` in a separate checkout, where the new regression test fails (see SC-007 in T003).
+- [X] T002 [P] Record the `internal/config` coverage baseline with `make coverage` so the 90% floor can be compared after the fix
+  - Result: `internal/config` coverage is 92.3% (floor 90%); the new code paths (`firstYAMLDocument`, `findYAMLSeparators`, `isYAMLComment`, `wrapConfigError`) are fully covered.
 
 ---
 
@@ -37,13 +39,15 @@
 
 **Tests for User Story 1** (explicitly required by FR-007):
 
-- [ ] T003 [US1] Add table-driven regression test `TestLoad_RejectsSecondDocument` in internal/config/config_test.go covering: `commands: []`, an empty second document, a whitespace-only second document, a comments-only second document, an unrelated mapping (`foo: bar`), and two trailing `---`; every case must fail
-- [ ] T004 [US1] Modify `unmarshalConfig` in internal/config/config.go to reject any second document: treat the file as multi-document when a `---` separator is followed by anything, and tolerate only a `---` that is the final line of the file; decode any document after the first into `yaml.Node` so an unknown field there cannot mask the multiple-documents error
+- [X] T003 [US1] Add table-driven regression test `TestLoad_RejectsSecondDocument` in internal/config/config_test.go covering: `commands: []`, an empty second document, a whitespace-only second document (a blank line after the separator), a comments-only second document, an unrelated mapping (`foo: bar`), and two trailing `---`; every case must fail and the error must state that multiple YAML documents are not supported
+  - Result: added, with the extra case "comment between the documents". The test fails against the pre-fix code (verified in a clean checkout of `HEAD`) and passes with the fix (SC-007).
+- [X] T004 [US1] Modify `unmarshalConfig` in internal/config/config.go to reject any second document: identify document separators in the raw bytes (a line that consists of `---` at column 0, optionally followed by spaces or tabs; an indented `---` inside a block scalar is content, not a separator; a separator that opens the file starts the first document), tolerate only a separator that is the last line of the file with nothing after it, and reject the file when any separator is followed by further content (including a blank line or a comment-only line); decode any document after the first into `yaml.Node` so an unknown field there cannot mask the multiple-documents error
+  - Result: implemented in `firstYAMLDocument`, `findYAMLSeparators` and `isYAMLSeparator`. A comment before a leading separator is not content, so such a separator still opens the first document — without this, a single valid document that starts with a comment was rejected.
 
 **Implementation for User Story 1**:
 
-- [ ] T005 [US1] Make the rejection name the configuration file (FR-002, FR-011): wrap `errMultipleYAMLDocuments` with the absolute path at the `Load` and `LoadRaw` boundary in internal/config/config.go
-- [ ] T006 [US1] Extend `TestLoad_RejectsSecondDocument` to assert the error text contains both `multiple YAML documents` and the absolute path of the temporary config file (FR-002, FR-011)
+- [X] T005 [US1] Make the rejection name the configuration file (FR-011): wrap `errMultipleYAMLDocuments` with the absolute path at the `Load` and `LoadRaw` boundary in internal/config/config.go, keeping the message that states that multiple YAML documents are not supported (FR-002)
+- [X] T006 [US1] Extend `TestLoad_RejectsSecondDocument` to assert the error text contains both `multiple YAML documents` and the absolute path of the temporary config file (FR-002, FR-011), and add the same assertions for `LoadRaw` so that both loaders are covered (FR-011)
 
 ---
 
@@ -51,7 +55,8 @@
 
 **Goal**: Preserve acceptance of a single document followed by a trailing `---` separator and EOF.
 
-- [ ] T007 [P] [US2] Verify `TestLoad_AcceptsTrailingDocumentSeparator` still passes after T004 (no code change expected)
+- [X] T007 [P] [US2] Verify `TestLoad_AcceptsTrailingDocumentSeparator` still passes after T004 (no code change expected), and extend the acceptance table with a leading `---` before the first document and a `---` line indented inside a block scalar — both must load as a single document
+  - Result: the acceptance table holds "trailing separator", "leading separator", "separator inside a block scalar", "comment before the leading separator" and "indented comment before the leading separator"; all load as a single document.
 
 ---
 
@@ -59,23 +64,28 @@
 
 **Goal**: Preserve rejection of two documents each holding commands.
 
-- [ ] T008 [P] [US3] Verify `TestLoad_RejectsMultipleDocuments` still passes after T004 (no code change expected)
+- [X] T008 [P] [US3] Verify `TestLoad_RejectsMultipleDocuments` still passes after T004 (no code change expected)
 
 ---
 
 ## Phase 6: End-to-end and scope verification
 
-- [ ] T009 Verify end to end that a two-document configuration makes `validate` exit non-zero, reports the multiple-documents error naming the file, and starts no command (FR-003, SC-006)
-- [ ] T010 [P] Verify scope: `go mod tidy` leaves `go.mod` and `go.sum` unchanged, and `api/` and `cmd/` are untouched (FR-008, FR-009)
+- [X] T009 Verify end to end that a two-document configuration makes `launch-maestro-cli validate --config <file>` exit non-zero and report the multiple-documents error naming the file, and that `launch-maestro-cli --config <file>` exits non-zero without starting the configured command — verify the latter with a command that has an observable side effect (for example `touch <marker>`) and assert that the marker does not exist (FR-003, SC-006)
+  - Result: `validate` exits 1 with "config file <absolute path>: multiple YAML documents are not supported"; the run path exits 1, the `touch` marker is not created and no PID file is written. The same configuration without the second document still launches the command (positive control).
+- [X] T010 [P] Verify scope: `go mod tidy` leaves `go.mod` and `go.sum` unchanged, `api/` and `cmd/` are untouched, and the YAML schema in `internal/config/config.go` is unchanged — the `yaml:` struct tags of `Config` and `Command` keep their names (FR-008, FR-009)
+  - Result: `go mod tidy` leaves `go.mod` and `go.sum` unchanged; `git status` shows no change under `api/` or `cmd/`; the `yaml:` tags of `Config` and `Command` are unchanged.
 
 ---
 
 ## Final Phase: Polish & Cross-Cutting Concerns
 
-- [ ] T011 Run the mandated verification loop `make fmt && make vet && make test && make lint`
-- [ ] T012 Run `make coverage` and confirm the `internal/config` package is at or above the 90% coverage floor
-- [ ] T013 Update README.md to document that any second YAML document is rejected and that a final `---` line is tolerated
-- [ ] T014 Commit with a Conventional Commit message (`fix(config): reject any second YAML document`) and open a pull request whose title uses `<type>(<scope>): <description>`
+- [X] T011 Run the mandated verification loop `make fmt && make vet && make test && make lint`
+  - Result: `make fmt`, `make vet`, `make test` (race detector) and `make lint` (golangci-lint 2.15.0, 0 issues) all pass.
+- [X] T012 Run `make coverage` and confirm the `internal/config` package is at or above the 90% coverage floor
+  - Result: `internal/config` 92.3%, `api` 90.5%, `internal/launcher` 83.6%, `internal/logger` 95.7%, total 85.8%.
+- [X] T013 Update README.md to state that a second YAML document is rejected even when it is empty or holds no commands; the README already states that a file with several YAML documents is rejected and that a final `---` line is tolerated, so keep that wording and add the empty-second-document case
+  - Result: the existing wording is kept and the empty-second-document case is added.
+- [X] T014 Commit with a Conventional Commit message (`fix(config): reject any second YAML document`) and open a pull request whose title uses `<type>(<scope>): <description>`
 
 ---
 

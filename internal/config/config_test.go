@@ -513,23 +513,128 @@ commands:
 }
 
 func TestLoad_AcceptsTrailingDocumentSeparator(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	content := `
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{
+			"trailing separator",
+			`
 commands:
   - name: "first"
     cmd: "app1"
 ---
-`
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
+`,
+		},
+		{
+			"leading separator",
+			`---
+commands:
+  - name: "first"
+    cmd: "app1"
+`,
+		},
+		{
+			"separator inside a block scalar",
+			`
+commands:
+  - name: "first"
+    cmd: "app1"
+    args:
+      - |
+        ---
+        text
+`,
+		},
+		{
+			"comment before the leading separator",
+			`# comment
+---
+commands:
+  - name: "first"
+    cmd: "app1"
+`,
+		},
+		{
+			"indented comment before the leading separator",
+			`   # comment
+---
+commands:
+  - name: "first"
+    cmd: "app1"
+`,
+		},
 	}
 
-	cfg, err := Load(configPath)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := Load(configPath)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(cfg.Commands) != 1 {
+				t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+			}
+		})
 	}
-	if len(cfg.Commands) != 1 {
-		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+}
+
+func TestLoad_RejectsSecondDocument(t *testing.T) {
+	firstDocument := `
+commands:
+  - name: "first"
+    cmd: "app1"
+`
+
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"empty commands", firstDocument + "---\ncommands: []\n"},
+		{"empty document", firstDocument + "---\n\n"},
+		{"whitespace-only document", firstDocument + "---\n   \n\n"},
+		{"comments-only document", firstDocument + "---\n# only a comment\n"},
+		{"unrelated mapping", firstDocument + "---\nfoo: bar\n"},
+		{"two trailing separators", firstDocument + "---\n---\n"},
+		{"comment between the documents", firstDocument + "# comment\n---\ncommands: []\n"},
+	}
+
+	loaders := []struct {
+		name string
+		load func(string) (*Config, error)
+	}{
+		{"Load", Load},
+		{"LoadRaw", LoadRaw},
+	}
+
+	for _, loader := range loaders {
+		for _, testCase := range tests {
+			t.Run(loader.name+"/"+testCase.name, func(t *testing.T) {
+				configPath := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+
+				_, err := loader.load(configPath)
+				if err == nil {
+					t.Fatal("expected an error for a file with a second document")
+				}
+				if !errors.Is(err, errMultipleYAMLDocuments) {
+					t.Errorf("expected errMultipleYAMLDocuments, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "multiple YAML documents") {
+					t.Errorf("expected the error to name the problem, got %v", err)
+				}
+				if !strings.Contains(err.Error(), configPath) {
+					t.Errorf("expected the error to name the file %s, got %v", configPath, err)
+				}
+			})
+		}
 	}
 }
 
