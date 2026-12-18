@@ -1,34 +1,3 @@
-<!--
-Sync Impact Report — temporary review scratch material.
-Remove this comment before the amended constitution is committed.
-
-Version change: 1.0.0 → 1.1.0
-  MINOR: the lint rules and the library/dependency policy are materially
-  expanded, and the documentation-consistency rule is added. No principle is
-  removed or redefined, so the bump is not MAJOR.
-
-Modified principles (no renames):
-  - IV. Automated Quality Gates (expanded: golangci-lint v2 schema, the
-    enabled linter families, the configured thresholds, the pinned CI tool
-    versions, and the weekly advisory scan)
-  - V. Dependency Injection and Explicit State (clarified: the api package
-    copies the configuration before launching)
-
-Modified sections:
-  - Technical Constraints & Security (expanded: the approved dependency set
-    with versions, the standard-library-only test policy, and the dependency
-    admission rules)
-  - Development Workflow & Quality Gates (expanded: documentation consistency
-    rule and the explicit release tag argument)
-
-Added principles: none.
-Removed principles: none.
-Added sections: none.
-Removed sections: none.
-
-Deferred items / TODO placeholders: none.
--->
-
 # Launch Maestro Constitution
 
 ## Core Principles
