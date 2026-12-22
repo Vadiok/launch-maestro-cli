@@ -1,0 +1,336 @@
+---
+
+description: "Task list for the seven open review defects (BUG-4 … BUG-10)"
+---
+
+# Tasks: Fix Remaining Code-Review Bugs
+
+**Input**: Design documents from `/specs/006-fix-review-bugs/`
+
+**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/, quickstart.md
+
+**Tests**: Test tasks are included because the specification requires them: FR-021 asks for an automated check for every defect that fails without the fix and passes with it, and the constitution (Principle III) requires a test in the same package for every changed behavior.
+
+**Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
+
+## Format: `[ID] [P?] [Story] Description`
+
+- **[P]**: Can run in parallel (different files, no dependencies)
+- **[Story]**: Which user story this task belongs to (e.g., US1, US2, US3)
+- Include exact file paths in descriptions
+
+## Path Conventions
+
+Single Go project at the repository root:
+
+- `internal/config/` — configuration types, YAML parsing, environment expansion, shell invocation
+- `internal/launcher/` — process execution, dependencies, context and signal management, tracking file
+- `cmd/launch-maestro-cli/` — flag parsing, wiring, graceful shutdown
+- `api/` — the public package
+- `internal/logger/` — structured logging (not changed by this feature)
+
+## Phase 1: Setup (Shared Infrastructure)
+
+**Purpose**: Establish the baseline and the reproduction of the seven defects before anything is changed.
+
+- [X] T001 Verify the baseline of the untouched tree: `make fmt && make vet && make test && make lint` and `make cross-build` must pass — `Makefile` (repository root)
+- [X] T002 [P] Record the current, defective behavior of each of the seven defects with the reproduction commands of the quickstart, one defect per command, so that every fix has a "before" — `specs/006-fix-review-bugs/quickstart.md`
+
+---
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+**Purpose**: The shared spines that more than one user story builds on.
+
+**⚠️ CRITICAL**: No user story work can begin until this phase is complete.
+
+- [X] T003 [P] Extend the shared helper in `internal/config/shell.go` with a platform-independent command-line builder: a function that takes the raw command, the arguments and the shell binary and returns the payload, so that the Unix and the Windows files share one signature and the encoder can be tested on every platform (the per-command shell choice is added by T037, not here) (cites `data-model.md` "Shell invocation.cmd" and "Shell invocation.args")
+- [X] T004 [P] Introduce the stop-options type and thread it through the internal stop signatures of the store and of the launcher, with the current behavior unchanged as the default (cites `data-model.md` "Stop options.allowUnverified") — `internal/launcher/pidstore.go`, `internal/launcher/launcher.go`
+- [X] T005 [P] Add the advisory file-lock helper with its build-tagged platform files: `unix.Flock` on the Unix-like systems, `windows.LockFileEx` on Windows, and a no-op that reports the failure on the other platforms — `internal/launcher/filelock_unix.go`, `internal/launcher/filelock_windows.go`, `internal/launcher/filelock_other.go`
+
+**Checkpoint**: Foundation ready — the user story implementation can now begin.
+
+---
+
+## Phase 3: User Story 1 - Concurrent runs keep every tracked process (Priority: P1) 🎯 MVP
+
+**Goal**: The tracking file keeps every entry when several invocations of the tool write it at the same time (FR-001, FR-002, FR-028).
+
+**Independent Test**: Start several tool invocations that record different commands into the same tracking file at the same time, then verify that every recorded command is still listed afterwards. See `contracts/tracking-file.md`.
+
+### Tests for User Story 1 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T006 [US1] Write the failing test: ten concurrent store instances that record different commands into one file lose no entry, repeated 100 times (SC-002) — `internal/launcher/pidstore_test.go`
+- [X] T007 [US1] Write the failing test: a tracking file that cannot be locked produces the warning, is still written and stays readable — `internal/launcher/pidstore_test.go`
+
+### Implementation for User Story 1
+
+- [X] T008 [US1] Serialize the read-modify-write of the tracking file under the lock and merge the entries that were read under the lock into the entries the store already knows, so that the entries of another invocation survive (cites `data-model.md` "Tracking file and lock file", the write sequence and the merge rule) — `internal/launcher/pidstore.go`
+- [X] T009 [US1] Warn that the file cannot be locked and that concurrent invocations may lose entries, record the command anyway and leave the file readable and undamaged (FR-028) (cites `data-model.md` "Tracking file and lock file", the rule for a file system that cannot lock) — `internal/launcher/pidstore.go`
+- [X] T010 [US1] Verify the story: `go test -race -run TestPIDStore ./internal/launcher/` passes, and the reader never observes a partially written file — `internal/launcher/pidstore_test.go`
+
+**Checkpoint**: At this point, User Story 1 should be fully functional and testable independently.
+
+---
+
+## Phase 4: User Story 2 - Stopping never touches an unrelated process (Priority: P1)
+
+**Goal**: The tool signals only the process it launched, refuses to signal a process whose identity it cannot confirm, and lets the operator override that refusal for one named command (FR-003 … FR-006, FR-027).
+
+**Independent Test**: Prepare tracking entries whose process identifier no longer belongs to the launched process (a reused identifier, and a legacy entry without a verifiable identity), run the stop operation, and verify that no unrelated process was signaled. See `contracts/process-stopping.md`.
+
+### Tests for User Story 2 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T011 [US2] Write the failing tests for the four identity states — tracked, gone, reused and unverifiable — including an entry that carries no start time, and the test that every entry the store writes carries the start time that identifies the process instance (FR-006) — `internal/launcher/pidstore_test.go`
+- [X] T012 [US2] Write the failing test: an entry whose identity cannot be verified is signaled only when the override is given, and the loud warning is written before the signal — `internal/launcher/pidstore_test.go`
+
+### Implementation for User Story 2
+
+- [X] T013 [US2] Refuse to signal an entry whose identity cannot be verified, keep the entry in the tracking file, warn and report the command as not stopped (cites `data-model.md` "Tracked process record.startTime", the rule that an entry without a start time is unverifiable, and "Stop options.allowUnverified") — `internal/launcher/pidstore.go`
+- [X] T014 [P] [US2] Pin the process instance with a `pidfd` and signal through it, so that an identifier that is recycled after the handle was opened can never receive the signal (cites `data-model.md` "Tracked process record.pid") — `internal/launcher/procid_linux.go`
+- [X] T015 [P] [US2] Pin the process instance with a Windows process handle and terminate through it, so that the process object stays the same between the check and the signal — `internal/launcher/procid_windows.go`
+- [X] T016 [P] [US2] Fall back to the strongest available check on the remaining platforms: compare the start time again immediately before the signal — `internal/launcher/procid_other.go`
+- [X] T017 [US2] Signal the tracked process through the pinned handle and the process group as before (cites `data-model.md` "Tracked process record.pid") — `internal/launcher/pidstore.go`
+- [X] T018 [P] [US2] Add the override to the command line as `stop --force-unverified`, with the loud warning before the signal and no override on `stop-all` — `cmd/launch-maestro-cli/main.go`
+- [X] T019 [P] [US2] Add the additive public method `StopUnverified(ctx, name)` and keep `Runner.Stop(ctx, name)` unchanged, because the exported surface of a released library is not changed in place (cites `data-model.md` "Stop options.allowUnverified") — `api/api.go`
+- [X] T020 [US2] Verify the story: `go test -race ./internal/launcher/ ./api/ ./cmd/launch-maestro-cli/` passes, no unrelated process is signaled in the 100 attempts of SC-003, and in the 100 attempts of SC-004 the process is signaled 0 times without the override, is signaled with the override, and the loud warning is reported in both cases — `internal/launcher/pidstore_test.go`
+
+**Checkpoint**: At this point, User Stories 1 AND 2 should both work independently.
+
+---
+
+## Phase 5: User Story 3 - Windows shell mode passes arguments through unchanged (Priority: P1)
+
+**Goal**: Every argument reaches the command exactly as it was configured, and no argument can start, chain or inject a second command (FR-007 … FR-009, FR-025).
+
+**Independent Test**: Run a command in Windows shell mode with arguments that contain spaces, embedded quotes, percent and exclamation variable syntax and shell metacharacters, and verify that the command receives them byte for byte. See `contracts/shell-mode.md`.
+
+### Tests for User Story 3 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T021 [US3] Write the failing table-driven test for the encoded command line, with the expected payload for spaces, an embedded quote, `%VAR%`, `!VAR!`, `&`, `|`, `<`, `>`, `^`, an empty argument and an argument with a newline, and the test that a raw command string with a pipe, a redirection and a chaining still reaches the shell unchanged (FR-017) — `internal/config/shell_test.go`
+- [X] T022 [US3] Write the failing test for the detection of the percent references: a reference to a variable that is set is reported, a reference to a variable that is not set and an exclamation reference are not — `internal/config/shell_test.go`
+
+### Implementation for User Story 3
+
+- [X] T023 [US3] Implement the encoder that serves both parsers: the C runtime rules for the argument, then a caret in front of every metacharacter that lies outside a `cmd.exe` quoted region, with the regions counted the way `cmd.exe` counts them (cites `data-model.md` "Shell invocation.args", the rule that every argument reaches the command exactly as it was configured) — `internal/config/shell.go`
+- [X] T024 [US3] Build the Windows payload: the raw command, then the encoded arguments, wrapped in one pair of double quotes and started with `cmd.exe /S /C`, so that a raw command that is a quoted path stays intact — `internal/config/shell_windows.go`
+- [X] T025 [US3] Detect the arguments that carry a percent reference to a variable that is set in the environment of the command, where the `env` map of the command takes precedence over the environment of the process (cites `data-model.md` "Shell invocation.args", the rule for the percent references) — `internal/config/shell_windows.go`
+- [X] T026 [US3] Warn about those arguments before the command starts and let the run continue (FR-025). The warning names the command, the position of the argument and the reference itself, never the text of the argument, because an argument may carry a value of the command's `env` map and the constitution forbids writing environment values to the log — `internal/launcher/launcher.go`
+- [X] T027 [US3] Write the Windows-only verification: decode the encoded command line with `windows.DecomposeCommandLine` — the real `CommandLineToArgvW` — and start a real child process through `cmd.exe` to compare the arguments it receives with the configured ones — `internal/config/shell_windows_test.go`
+- [X] T028 [US3] Verify the story: `go test -race ./internal/config/` passes on every platform, and the Windows-only test passes on a Windows host (SC-005) — `internal/config/shell_test.go`
+
+**Checkpoint**: All three P1 stories are now independently functional.
+
+---
+
+## Phase 6: User Story 4 - Environment defaults resolve as documented (Priority: P2)
+
+**Goal**: `${VAR:-default}` uses the default when the variable is unset or empty, a default may contain further references, and an unsupported form is reported by its form instead of by a variable that does not exist (FR-010 … FR-014).
+
+**Independent Test**: Load configurations that use the default-value form with the variable unset, set to an empty value and set to a real value, and verify the expanded result and the reported warnings. See `contracts/environment-expansion.md`.
+
+### Tests for User Story 4 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T029 [US4] Write the failing table-driven test for every form: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:?message}`, `$$`, a `$` that cannot start a name, and an unsupported form (cites `data-model.md` "Environment reference.form") — `internal/config/env_test.go`
+- [X] T030 [US4] Write the failing tests for the nested default, for a default that is only evaluated when it is used, for the missing-variable warning that is suppressed when a default is used, and for the preserved behavior of the required form (cites `data-model.md` "Environment reference.operand") — `internal/config/env_test.go`
+
+### Implementation for User Story 4
+
+- [X] T031 [US4] Implement the scanner that recognizes the four forms itself, so that a nested default is possible and an unsupported form is recognizable, with the name taken as the longest run of `[A-Za-z_][A-Za-z0-9_]*` (cites `data-model.md` "Environment reference.form", "Environment reference.name" and "Environment reference.operand") — `internal/config/env.go`
+- [X] T032 [US4] Report an unsupported form with a warning that names the form, suppress the missing-variable warning when a default is used, and collect the warnings of the configuration (cites `data-model.md` "Environment reference.raw") — `internal/config/env.go`, `internal/config/config.go`
+- [X] T033 [US4] Keep the required form failing the configuration with the same error and the same wrapping, so that the existing behavior is preserved (FR-014) — `internal/config/env.go`
+- [X] T034 [US4] Verify the story: `go test -race -run TestResolveEnvVars ./internal/config/` passes, and the default is used in 100% of the cases of SC-006 — `internal/config/env_test.go`
+
+**Checkpoint**: User Story 4 is independently functional.
+
+---
+
+## Phase 7: User Story 5 - Shell mode uses a predictable shell (Priority: P2)
+
+**Goal**: Shell mode runs the command in the documented shell instead of the login shell of the user, and the user can name the shell per command (FR-015 … FR-017, FR-026).
+
+**Independent Test**: Run the same shell-mode configuration under a login shell with different syntax and compare the result with the documented behavior. See `contracts/shell-mode.md`.
+
+### Tests for User Story 5 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T035 [US5] Write the failing test: the default shell is `/bin/sh` and not the shell of the login environment, the named shell is used, and two commands of one configuration may name different shells (cites `data-model.md` "Shell invocation.shellPath") — `internal/config/config_test.go`
+
+### Implementation for User Story 5
+
+- [X] T036 [P] [US5] Add the `shell_path` field next to `shell` and the warning for a field that has no effect, without expanding its value (cites `data-model.md` "Shell invocation.shellPath", the rule that it is not expanded and the rule that it has an effect only together with `shell`) — `internal/config/config.go`
+- [X] T037 [US5] Use the chosen shell, and the documented default of the platform when the field is absent: `/bin/sh` on the Unix-like systems, `cmd.exe` on Windows; the shell of the login environment is never consulted (cites `data-model.md` "Shell invocation.shell" and "Shell invocation.shellPath") — `internal/config/shell_unix.go`, `internal/config/shell_windows.go`
+- [X] T038 [P] [US5] Add the `--shell_path` flag to `add` and carry the value into the written command, so that a command created from the command line can carry the shell choice (FR-026) — `cmd/launch-maestro-cli/main.go`
+- [X] T039 [US5] Verify the story: `go test -race ./internal/config/ ./cmd/launch-maestro-cli/` passes, and the same configuration behaves the same under a login shell with different syntax — `internal/config/config_test.go`
+
+**Checkpoint**: User Story 5 is independently functional.
+
+---
+
+## Phase 8: User Story 6 - An interrupted run reports what happened (Priority: P2)
+
+**Goal**: An interrupted run names every command it did not start, writes each skipped command to the structured log, and ends with a non-zero status (FR-018 … FR-020).
+
+**Independent Test**: Interrupt a run while it waits for dependencies and while it waits for a delay, and verify the exit status and the reported command states. See `contracts/interrupted-runs.md`.
+
+### Tests for User Story 6 ⚠️
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [X] T040 [US6] Write the failing test: the interruption while a dependency is waited for names the skipped command, writes it to the structured log and returns an error that wraps `context.Canceled` — `internal/launcher/launcher_test.go`
+- [X] T041 [US6] Write the failing test: the interruption while a delay is waited for starts no process, and no command is started after the interruption — `internal/launcher/launcher_test.go`
+
+### Implementation for User Story 6
+
+- [X] T042 [US6] Report every command that was not started because of the interruption: collect the names, write one structured log entry per skipped command, and return an error that wraps `context.Canceled` and names them (cites `data-model.md` "Command state during a run.skipped-interrupted") — `internal/launcher/launcher.go`
+- [X] T043 [US6] Check the context before starting a detached process, so that no process is started after the interruption — `internal/launcher/launcher.go`
+- [X] T044 [US6] Print the report on standard error as part of the error message and end the run with a non-zero status, without the success message of a finished run — `cmd/launch-maestro-cli/main.go`
+- [X] T045 [US6] Verify the story: `go test -race ./internal/launcher/ ./cmd/launch-maestro-cli/` passes, and the interrupted run ends with a non-zero status in 100% of the scenarios of SC-007 — `internal/launcher/launcher_test.go`
+
+**Checkpoint**: All user stories are now independently functional.
+
+---
+
+## Phase 9: Polish & Cross-Cutting Concerns
+
+**Purpose**: The obligations that span more than one user story.
+
+- [X] T046 Update the README: the forms of the environment expansion, the selection of the shell, the quoting rules of every platform with the limitation that remains, the identity policy of the stop path including the residual risk of the platforms that have no race-free handle (FR-004), the override, the exit status of an interrupted run, and the note that the shell of the login environment is no longer used (FR-022) — `README.md`
+- [X] T047 [P] Update the process-management guide with the lock, the identity states and the override — `.agents/process-management.md`
+- [X] T048 [P] Update the API guide with the new public method and the fact that `Stop` keeps its signature — `.agents/api-package.md`
+- [X] T049 [P] Update the quick reference with the new configuration field and the new flag — `.agents/quick-reference.md`
+- [X] T050 [P] Show the new field and the default form in the example configuration — `config.example.yaml`
+- [X] T051 Mark BUG-4 … BUG-10 as resolved in the tracker and tick their regression-test entries, leaving BUG-1, BUG-2, BUG-3, the recommendations R1–R21 and the backlog F1–F30 untouched (FR-023) — `.agents/to-do/BUGS.md`
+- [X] T052 Run the full verification loop: `make fmt && make vet && make test && make lint` and `make cross-build` must pass, and `make coverage` must show `config` at or above 90%, `launcher` at or above 80%, `logger` at or above 70% and the project at or above 80% — `Makefile` (repository root)
+- [X] T053 Run the validation scenario of the quickstart for each of the seven defects and compare the observed output with the expected output of the contracts — `specs/006-fix-review-bugs/quickstart.md`
+- [X] T054 Confirm that no commit was created and that the working tree holds only the files of this feature, as FR-024 of the specification requires — `specs/006-fix-review-bugs/spec.md`
+
+---
+
+## Dependencies & Execution Order
+
+### Phase Dependencies
+
+- **Setup (Phase 1)**: No dependencies - can start immediately
+- **Foundational (Phase 2)**: Depends on Setup completion - BLOCKS all user stories
+- **User Stories (Phase 3+)**: All depend on the Foundational phase completion
+  - The stories are ordered by the priority of the specification: US1, US2, US3 (P1), then US4, US5, US6 (P2)
+  - They can be worked in parallel only where they do not touch the same file — see the file conflicts below
+- **Polish (Final Phase)**: Depends on all the desired user stories being complete
+
+### User Story Dependencies
+
+- **User Story 1 (P1)**: Can start after the Foundational phase - no dependency on another story
+- **User Story 2 (P1)**: Can start after the Foundational phase - it writes the tracking file as well, so it benefits from the lock of US1, but it does not require it
+- **User Story 3 (P1)**: Can start after the Foundational phase - no dependency on another story
+- **User Story 4 (P2)**: Can start after the Foundational phase - no dependency on another story
+- **User Story 5 (P2)**: Can start after the Foundational phase - no dependency on another story
+- **User Story 6 (P2)**: Can start after the Foundational phase - no dependency on another story
+
+### File conflicts between stories
+
+The stories are independent in behavior but not in files. These pairs must be worked in sequence, not in parallel:
+
+| Stories | Shared file | Order |
+|---|---|---|
+| US1 and US2 | `internal/launcher/pidstore.go` | US1, then US2 |
+| US3 and US5 | `internal/config/shell.go`, `internal/config/shell_windows.go`, `internal/config/shell_unix.go` | US3, then US5 |
+| US4 and US5 | `internal/config/config.go` | US4, then US5 |
+| US2, US5 and US6 | `cmd/launch-maestro-cli/main.go` | in the phase order above |
+
+### Within Each User Story
+
+- Tests are written and FAIL before the implementation
+- The platform-specific files are written after the shared file they implement
+- The public surface is changed additively, never in place
+- The story is complete before moving to the next priority
+
+### Parallel Opportunities
+
+- T002, T003, T004 and T005 can run in parallel (the files are disjoint)
+- T014, T015 and T016 can run in parallel (one file per platform)
+- T018 and T019 can run in parallel (the CLI and the public package)
+- T036 and T038 can run in parallel (the configuration and the CLI)
+- T047, T048, T049 and T050 can run in parallel (four different documents)
+- The test tasks of a story can run in parallel with each other only when they touch different files; within one test file they are sequential
+
+---
+
+## Parallel Example: User Story 2
+
+```bash
+# Launch the platform-specific process handles together:
+Task: "Pin the process instance with a pidfd and signal through it — internal/launcher/procid_linux.go"
+Task: "Pin the process instance with a Windows process handle and terminate through it — internal/launcher/procid_windows.go"
+Task: "Fall back to the strongest available check on the remaining platforms — internal/launcher/procid_other.go"
+
+# Launch the two user-facing surfaces of the override together:
+Task: "Add the override to the command line as stop --force-unverified — cmd/launch-maestro-cli/main.go"
+Task: "Add the additive public method StopUnverified(ctx, name) — api/api.go"
+```
+
+## Parallel Example: User Story 1
+
+```bash
+# The platform-specific lock helper of the Foundational phase runs alone:
+Task: "Add the advisory file-lock helper with its build-tagged platform files — internal/launcher/filelock_unix.go, internal/launcher/filelock_windows.go, internal/launcher/filelock_other.go"
+
+# The story itself is sequential: the two test tasks share one file, and the
+# implementation tasks change the file the tests pin.
+Task: "Write the failing test: concurrent store instances that record different commands into one file lose no entry — internal/launcher/pidstore_test.go"
+Task: "Serialize the read-modify-write of the tracking file under the lock — internal/launcher/pidstore.go"
+```
+
+---
+
+## Implementation Strategy
+
+### MVP First (User Story 1 Only)
+
+1. Complete Phase 1: Setup
+2. Complete Phase 2: Foundational (CRITICAL - blocks all stories)
+3. Complete Phase 3: User Story 1
+4. **STOP and VALIDATE**: Test User Story 1 independently
+5. The P1 set is the real safety value of this feature: US1, US2 and US3 together
+
+### Incremental Delivery
+
+1. Complete Setup + Foundational → Foundation ready
+2. Add US1 → Test independently → the tracking file survives concurrent invocations (MVP!)
+3. Add US2 → Test independently → no unrelated process is ever signaled
+4. Add US3 → Test independently → the arguments arrive unchanged on Windows
+5. Add US4 → Test independently → the environment defaults resolve as documented
+6. Add US5 → Test independently → the shell of the shell mode is predictable
+7. Add US6 → Test independently → an interrupted run reports what it did not start
+8. Each story adds value without breaking the previous ones
+
+### Parallel Team Strategy
+
+With multiple developers, and only where the files do not overlap:
+
+1. Team completes Setup + Foundational together
+2. Developer A: US1 (`internal/launcher/pidstore.go`)
+3. Developer B: US3 (`internal/config/shell*.go`)
+4. Developer C: US4 (`internal/config/env.go`, `internal/config/env_test.go`)
+5. US2 waits for US1 (`internal/launcher/pidstore.go`), US5 waits for US3 and US4, US6 waits for nothing but shares the CLI file with US2 and US5
+
+---
+
+## Notes
+
+- [P] tasks = different files, no dependencies
+- [Story] label maps the task to a specific user story for traceability
+- Each user story is independently completable and testable
+- Verify that the tests fail before implementing
+- **No commit is created for this feature** (FR-024): the work stays in the working tree so that it can be reviewed before it is committed. The usual "commit after each task" step is replaced by a checkpoint that reports the state of the working tree.
+- The Windows-only checks of T027 and T028 need a Windows host. The CI of the project runs its test job on Ubuntu only; the recommendation R18 and the backlog item F17 track the restoration of a Windows runner, and both are outside the scope of this feature.
+- The reviewer-owned checklist `checklists/safety-and-contracts.md` holds the open requirements-quality questions. Four of them touch the requirements that this task list implements: CHK012 and CHK035 (the exception set of FR-007 is closed in `contracts/shell-mode.md` and in research.md R-010/R-011), CHK013 (the scope of FR-007 for a shell other than `cmd.exe`), CHK034 (the set of commands an interrupted run names, decided in `contracts/interrupted-runs.md`) and CHK036 (the automated check of BUG-5 runs on a Windows host, as described above). They are the reviewer's to close.

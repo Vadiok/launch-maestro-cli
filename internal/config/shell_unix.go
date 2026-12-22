@@ -3,20 +3,20 @@
 package config
 
 import (
-	"os"
 	"strings"
 )
 
 // shellCommand returns the command line that runs the command through the
-// shell of the user. The arguments are quoted, so that each of them stays a
-// single word.
-func shellCommand(cmd string, args []string) []string {
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
+// given shell. When shellPath is empty, the documented default of the
+// platform is used (/bin/sh on Unix-like systems). The shell of the login
+// environment ($SHELL) is never consulted. The arguments are quoted, so that
+// each of them stays a single word.
+func shellCommand(cmd string, args []string, shellPath string) []string {
+	if shellPath == "" {
+		shellPath = "/bin/sh"
 	}
 
-	return []string{shell, "-c", joinShellArgs(cmd, args, quoteShellArg)}
+	return []string{shellPath, "-c", joinShellArgs(cmd, args, quoteShellArg)}
 }
 
 // quoteShellArg quotes an argument for a POSIX shell, so that spaces and

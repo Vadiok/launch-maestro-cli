@@ -132,7 +132,7 @@ func TestBuildCommand_DelayAndTimeout(t *testing.T) {
 
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			cmd, err := buildCommand("test", "echo", "", testCase.delay, testCase.timeout, true, false, "", "", "")
+			cmd, err := buildCommand("test", "echo", "", testCase.delay, testCase.timeout, true, false, "", "", "", "")
 			if testCase.wantErr {
 				if err == nil {
 					t.Fatal("expected an error")
@@ -815,7 +815,7 @@ func stopTrackedProcesses(t *testing.T, configPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	if err := store.StopAll(ctx); err != nil {
+	if err := store.StopAll(ctx, launcher.StopOptions{}); err != nil {
 		t.Errorf("stop tracked processes: %v", err)
 	}
 }

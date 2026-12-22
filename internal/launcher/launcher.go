@@ -23,11 +23,14 @@ var commandTerminationGrace = 5 * time.Second
 
 // Launcher launches the commands from a configuration.
 type Launcher struct {
-	log      *slog.Logger
-	cfg      *config.Config
-	mu       sync.Mutex
-	pids     map[string]int
-	failed   map[string]bool
+	log    *slog.Logger
+	cfg    *config.Config
+	mu     sync.Mutex
+	pids   map[string]int
+	failed map[string]bool
+	// skipped holds the names of the commands that were not started because
+	// the run was interrupted. They are reported at the end of the run.
+	skipped  []string
 	pidStore *PIDStore
 	// pidStoreErr is the error of a failed load of the PID store. While it
 	// is set, the launcher refuses to launch or stop, so that a corrupt
@@ -46,6 +49,11 @@ type Option func(*Launcher)
 // file is left untouched in that case, so that the processes it tracks are
 // not orphaned.
 var ErrPIDStoreLoad = errors.New("failed to load pid store")
+
+// errCommandNotStarted is returned when a command was not started because
+// the run was interrupted. The command is reported as skipped instead of
+// failed, because it never ran.
+var errCommandNotStarted = errors.New("the command was not started")
 
 // WithPIDStore configures the launcher to persist PIDs of detached
 // processes to the given file, so they can be stopped after the CLI exits.
@@ -122,6 +130,11 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 			defer close(finished[command.Name])
 
 			if !waitForDependencies(ctx, command, finished) {
+				// The run was interrupted while the command was waiting
+				// for its dependencies: the command is not started and is
+				// reported as skipped.
+				l.markSkipped(command.Name)
+
 				return
 			}
 
@@ -136,6 +149,14 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 			}
 
 			if err := l.launchCommand(ctx, command); err != nil {
+				if errors.Is(err, errCommandNotStarted) {
+					// The command was not started because the run was
+					// interrupted: it is reported as skipped.
+					l.markSkipped(command.Name)
+
+					return
+				}
+
 				l.markFailed(command.Name)
 				errCh <- fmt.Errorf("command %q: %w", command.Name, err)
 
@@ -159,7 +180,40 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	waitGroup.Wait()
 	close(errCh)
 
-	return l.collectLaunchErrors(errCh)
+	return errors.Join(l.collectLaunchErrors(errCh), l.interruptionError())
+}
+
+// markSkipped records that the command was not started because the run was
+// interrupted, and writes the log entry that names it.
+func (l *Launcher) markSkipped(name string) {
+	l.mu.Lock()
+	l.skipped = append(l.skipped, name)
+	l.mu.Unlock()
+
+	l.log.Warn("command skipped: the run was interrupted", "name", name)
+}
+
+// interruptionError returns the error that reports the commands that were
+// not started because the run was interrupted. It returns nil when no
+// command was skipped.
+func (l *Launcher) interruptionError() error {
+	l.mu.Lock()
+	skipped := make([]string, len(l.skipped))
+	copy(skipped, l.skipped)
+	l.mu.Unlock()
+
+	if len(skipped) == 0 {
+		return nil
+	}
+
+	sort.Strings(skipped)
+
+	if len(skipped) == 1 {
+		return fmt.Errorf("run interrupted: 1 command was not started: %s: %w", skipped[0], context.Canceled)
+	}
+
+	return fmt.Errorf("run interrupted: %d commands were not started: %s: %w",
+		len(skipped), strings.Join(skipped, ", "), context.Canceled)
 }
 
 // waitForDependencies waits for all of the command's dependencies to finish
@@ -197,7 +251,16 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	l.log.Info("preparing command", "name", cmd.Name, "cmd", cmd.Cmd, "args", cmd.Args)
 
 	if err := l.waitForDelay(ctx, cmd.Name, cmd.Delay.Duration); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("%w: %w", errCommandNotStarted, err)
+		}
+
 		return err
+	}
+
+	// No process is started after the run has been interrupted.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errCommandNotStarted, err)
 	}
 
 	fullCmd := cmd.FullCommand()
@@ -556,14 +619,17 @@ func (l *Launcher) TrackedProcesses() []string {
 // Stop stops the detached process tracked under name. It sends SIGTERM,
 // waits for the process to exit, and escalates to SIGKILL if it does not
 // exit within the grace period.
-func (l *Launcher) Stop(ctx context.Context, name string) error {
+//
+// A process whose identity cannot be verified is not stopped, unless the
+// caller asks for it explicitly with StopOptions.AllowUnverified.
+func (l *Launcher) Stop(ctx context.Context, name string, opts StopOptions) error {
 	if l.pidStore == nil {
 		return errPIDStoreNotConfigured
 	}
 	if l.pidStoreErr != nil {
 		return l.pidStoreErr
 	}
-	if err := l.pidStore.Stop(ctx, name); err != nil {
+	if err := l.pidStore.Stop(ctx, name, opts); err != nil {
 		return err
 	}
 
@@ -578,7 +644,7 @@ func (l *Launcher) Stop(ctx context.Context, name string) error {
 // are stopped in reverse dependency order, so a command is stopped before the
 // commands it depends on. The commands of one dependency level are stopped in
 // parallel.
-func (l *Launcher) StopAll(ctx context.Context) error {
+func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) error {
 	if l.pidStore == nil {
 		return errPIDStoreNotConfigured
 	}
@@ -587,7 +653,7 @@ func (l *Launcher) StopAll(ctx context.Context) error {
 	}
 
 	for _, group := range l.stopGroups() {
-		if err := l.pidStore.stopAll(ctx, group); err != nil {
+		if err := l.pidStore.stopAll(ctx, group, opts); err != nil {
 			return err
 		}
 	}

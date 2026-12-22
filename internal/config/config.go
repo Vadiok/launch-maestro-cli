@@ -38,6 +38,7 @@ type Command struct {
 	HealthCheck *HealthCheck      `yaml:"health_check,omitempty"`
 	Detach      *bool             `yaml:"detach,omitempty"`
 	Shell       bool              `yaml:"shell,omitempty"`
+	ShellPath   string            `yaml:"shell_path,omitempty"`
 }
 
 // StringOrList accepts either a single string or an array of strings in YAML,
@@ -703,11 +704,26 @@ func (c *Config) validateCommand(idx int, cmd Command, names map[string]int) ([]
 		warnings = append(warnings, warning)
 	}
 
+	if warning := shellPathWithoutShell(cmd); warning != "" {
+		warnings = append(warnings, warning)
+	}
+
 	if cmd.HealthCheck != nil && len(cmd.HealthCheck.Command) == 0 {
 		return nil, fmt.Errorf("%w: %q", errHealthCheckCommandRequired, cmd.Name)
 	}
 
 	return warnings, nil
+}
+
+// shellPathWithoutShell returns a warning when shell_path is set on a command
+// whose shell is false, because the setting has no effect in that case.
+// An empty string means there is no warning.
+func shellPathWithoutShell(cmd Command) string {
+	if cmd.ShellPath != "" && !cmd.Shell {
+		return fmt.Sprintf("command %q: shell_path has no effect unless shell is true", cmd.Name)
+	}
+
+	return ""
 }
 
 // timeoutIgnoredWhenDetached returns a warning when a command sets a timeout
@@ -892,7 +908,7 @@ func (c *Config) TopologicalOrder() ([]*Command, error) {
 // string executed through the shell of the platform.
 func (c *Command) FullCommand() []string {
 	if c.Shell {
-		return shellCommand(c.Cmd, c.Args)
+		return shellCommand(c.Cmd, c.Args, c.ShellPath)
 	}
 	result := make([]string, 1+len(c.Args))
 	result[0] = c.Cmd

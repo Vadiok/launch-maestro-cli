@@ -33,115 +33,68 @@ separator / EOF), or align the README with the actual behavior. Add a test.
 
 ---
 
-### BUG-4 — `${VAR:-default}` unsupported; warning message is misleading  `LOW`
+### BUG-4 — `${VAR:-default}` unsupported; warning message is misleading  `LOW` — **RESOLVED**
 
-- **Location:** `internal/config/env.go` — `parseEnvReference` (~L196)
-- **Status:** reproduced
+- **Location:** `internal/config/env.go` — replaced `os.Expand` with a scanner that recognizes `$VAR`, `${VAR}`, `${VAR:-default}` and `${VAR:?message}`
+- **Status:** fixed
 
-Only the `:?` form is supported. `${MISSING:-fallback}` expands to an empty
-string and produces:
-
-```text
-warning: environment variable "MISSING:-fallback" is not set
-```
-
-i.e. the whole expression is reported as the variable name.
-
-**Recommended fix:** either implement the `:-` default-value form (F18), or
-emit an explicit "unsupported expansion syntax" error/warning instead of the
-confusing missing-variable message.
+`${MISSING:-fallback}` now uses the default and produces no misleading "variable \"MISSING:-fallback\" is not set" warning. Unsupported forms (e.g. `${VAR:=x}`) are reported by their form and expand to an empty string. The required form `${VAR:?message}` keeps failing the configuration. Nested defaults are supported and resolved only when the default is used.
 
 ---
 
 ## 2. Bugs found by code inspection (not reproduced at runtime)
 
-### BUG-5 — Incorrect argument quoting in Windows shell mode  `HIGH` (Windows only)
+### BUG-5 — Incorrect argument quoting in Windows shell mode  `HIGH` (Windows only) — **RESOLVED**
 
-- **Location:** `internal/config/shell_windows.go` — `quoteShellArg` (~L24)
+- **Location:** `internal/config/shell.go`, `internal/config/shell_windows.go`
+- **Status:** fixed
 
-`"` → `\"` is escaping for the child's CRT argv parser, **not for cmd.exe**.
-cmd.exe does not treat `\` as an escape character: an argument with an embedded
-quote breaks command-line parsing, and `%VAR%` (plus `!VAR!` with delayed
-expansion) is expanded even inside quotes — both a correctness issue and an
-injection vector. (Backlog: F16 / B6.)
-
-**Recommended fix (pick one):**
-1. Do not pass arguments through cmd.exe at all — build the command line with
-   `CommandLineToArgvW`-compatible escaping.
-2. Use PowerShell with single-quote doubling.
-3. Escape cmd.exe metacharacters (`^ & | < > %` etc.) explicitly.
-
-At minimum: document the limitations and add Windows shell-quoting tests
-(see CI recommendation below).
+Arguments are encoded with the C runtime rules (`CommandLineToArgvW`-compatible), and every `cmd.exe` metacharacter outside a quoted region is escaped with `^`. The payload is wrapped in one pair of double quotes and `cmd.exe` is started with `/S /C`, so a raw command that is a quoted path stays intact. Percent references to variables that are set produce a warning before the command starts.
 
 ---
 
-### BUG-6 — No cross-process locking of the PID file  `MEDIUM`
+### BUG-6 — No cross-process locking of the PID file  `MEDIUM` — **RESOLVED**
 
-- **Location:** `internal/launcher/pidstore.go` — `fileMu`, `Load`, `save`
+- **Location:** `internal/launcher/pidstore.go`, `internal/launcher/filelock_unix.go`, `internal/launcher/filelock_windows.go`, `internal/launcher/filelock_other.go`
+- **Status:** fixed
 
-`fileMu` protects only a single process. Two concurrent CLI invocations
-(e.g. `run` in one terminal and `status`/`stop` in another) perform
-load-modify-write without an inter-process lock → lost updates and orphaned
-entries.
-
-**Recommended fix:** advisory file lock (`unix.Flock` / `windows.LockFileEx`;
-`golang.org/x/sys` is already a dependency) around `Load` + `save`, or
-re-read the file under the lock before every write.
+The read-modify-write of the tracking file is serialized by an advisory lock on a separate lock file (`<config>.pids.json.lock`). `unix.Flock` on Unix-like systems, `windows.LockFileEx` on Windows, and a no-op that warns and continues on other platforms. The file is re-read under the lock so entries from other invocations survive.
 
 ---
 
-### BUG-7 — TOCTOU between identity check and signaling  `LOW`
+### BUG-7 — TOCTOU between identity check and signaling  `LOW` — **RESOLVED**
 
-- **Location:** `internal/launcher/pidstore.go` — `Stop`
+- **Location:** `internal/launcher/pidstore.go`, `internal/launcher/procid_linux.go`, `internal/launcher/procid_windows.go`, `internal/launcher/procid_other.go`
+- **Status:** fixed
 
-Between `checkIdentity` and `kill`, the tracked process can exit and its PID
-can be reused by an unrelated process, which then receives the signal.
-
-**Recommended fix:** on Linux use `pidfd_open` + `pidfd_send_signal`
-(kernel ≥ 5.3, available via `x/sys/unix`) for race-free signaling; keep the
-start-time check as a fallback on other platforms.
+The process instance is pinned before it is signaled: a `pidfd` on Linux (`pidfd_open` + `pidfd_send_signal`), a process handle on Windows (`OpenProcess` + `TerminateProcess`), and a start-time re-check on remaining platforms. A PID that is recycled after the handle was opened can never receive the signal.
 
 ---
 
-### BUG-8 — Legacy PID entries verified by liveness only  `MEDIUM`
+### BUG-8 — Legacy PID entries verified by liveness only  `MEDIUM` — **RESOLVED**
 
-- **Location:** `internal/launcher/pidstore.go` — identity check
+- **Location:** `internal/launcher/pidstore.go`
+- **Status:** fixed
 
-Legacy entries (`StartTime == 0`) pass the identity check if the PID is merely
-alive, so a reused PID belonging to an unrelated process can be signaled.
-This is inconsistent with the `identityUnverifiable` policy ("never signal
-what cannot be verified").
-
-**Recommended fix:** warn about and/or refuse to signal legacy entries that
-cannot be verified by start time.
+An entry without a start time is treated as unverifiable: the process is not signaled unless the override is used, the entry stays in the tracking file, and a warning is reported. A reused PID (same PID, different start time) is not signaled either; the entry is removed and the operator is warned.
 
 ---
 
-### BUG-9 — Shell mode uses the user's login shell (`$SHELL`)  `MEDIUM`
+### BUG-9 — Shell mode uses the user's login shell (`$SHELL`)  `MEDIUM` — **RESOLVED**
 
-- **Location:** `internal/config/shell_unix.go` — `shellCommand` (~L14)
+- **Location:** `internal/config/shell_unix.go`, `internal/config/shell_windows.go`, `internal/config/config.go`
+- **Status:** fixed
 
-`$SHELL` may be fish, nushell, etc., whose `-c` and quoting semantics differ
-from POSIX, while the README promises `sh`/`bash`.
-
-**Recommended fix:** default to `/bin/sh` for deterministic behavior;
-optionally add an explicit `shell_path` setting. Align the README.
+The shell of the login environment (`$SHELL` on Unix, `COMSPEC` on Windows) is never consulted. The documented default is used: `/bin/sh` on Unix-like systems, `cmd.exe` on Windows. A new `shell_path` field allows a per-command shell choice; it has no effect without `shell: true` and produces a warning in that case.
 
 ---
 
-### BUG-10 — Context-cancellation edge cases  `LOW`
+### BUG-10 — Context-cancellation edge cases  `LOW` — **RESOLVED**
 
-- **Location:** `internal/launcher/launcher.go` — `waitForDependencies` (~L168),
-  detached launch path
+- **Location:** `internal/launcher/launcher.go`, `cmd/launch-maestro-cli/main.go`
+- **Status:** fixed
 
-On `ctx.Done()` a command waiting for dependencies is silently skipped
-(neither failed nor launched), and the detached `Start` path does not check
-the context before starting a process. Exit codes can be inconsistent on
-Ctrl+C.
-
-**Recommended fix:** propagate `ctx.Err()` when a command is skipped due to
-cancellation; check the context before starting detached commands.
+The context is checked before starting a detached process, so no process is started after interruption. Every command that was not started because of the interruption is named in the structured log and in the error message, which wraps `context.Canceled`. The run ends with a non-zero status.
 
 ---
 

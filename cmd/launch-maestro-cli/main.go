@@ -139,7 +139,7 @@ func run(configPath string, restart bool) error {
 				"launch-maestro-cli stop-all -config "+configPath)
 		}
 		log.Info("stopping the processes that are already running", "commands", running)
-		if err := runner.StopAll(ctx); err != nil {
+		if err := runner.StopAll(ctx, launcher.StopOptions{}); err != nil {
 			return fmt.Errorf("failed to stop the running processes: %w", err)
 		}
 	}
@@ -192,6 +192,7 @@ func addCmd(args []string, globalConfigPath string) error {
 	timeoutStr := addFlags.String("timeout", "", "Execution timeout in seconds")
 	detach := addFlags.Bool("detach", true, "Run in background")
 	shell := addFlags.Bool("shell", false, "Run via shell")
+	shellPath := addFlags.String("shell_path", "", "Shell to run the command through (only with --shell)")
 	envStr := addFlags.String("env", "", "Environment variables as KEY=VAL, comma-separated")
 	cwd := addFlags.String("cwd", "", "Working directory")
 	dependsOnStr := addFlags.String("depends_on", "", "Dependency names, comma-separated")
@@ -209,7 +210,7 @@ func addCmd(args []string, globalConfigPath string) error {
 		return errCmdFlagRequired
 	}
 
-	cmd, err := buildCommand(*name, *cmdStr, *argsStr, *delayStr, *timeoutStr, *detach, *shell, *envStr, *cwd, *dependsOnStr)
+	cmd, err := buildCommand(*name, *cmdStr, *argsStr, *delayStr, *timeoutStr, *detach, *shell, *shellPath, *envStr, *cwd, *dependsOnStr)
 	if err != nil {
 		return err
 	}
@@ -232,7 +233,7 @@ func addCmd(args []string, globalConfigPath string) error {
 	return nil
 }
 
-func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, envStr, cwd, dependsOnStr string) (*config.Command, error) {
+func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, shellPath string, envStr, cwd, dependsOnStr string) (*config.Command, error) {
 	var delay time.Duration
 	if delayStr != "" {
 		duration, err := config.ParseDurationSeconds(delayStr)
@@ -272,6 +273,7 @@ func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, sh
 		DependsOn: parseStringList(dependsOnStr),
 		Detach:    &detach,
 		Shell:     shell,
+		ShellPath: shellPath,
 	}, nil
 }
 
@@ -348,6 +350,8 @@ func stopCmd(args []string, globalConfigPath string) error {
 	stopFlags := flag.NewFlagSet("stop", flag.ExitOnError)
 	configPath := stopFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	name := stopFlags.String("name", "", "Command name to stop")
+	forceUnverified := stopFlags.Bool("force-unverified", false,
+		"Stop the process even when its identity cannot be verified")
 	if err := stopFlags.Parse(args); err != nil {
 		return err
 	}
@@ -371,7 +375,8 @@ func stopCmd(args []string, globalConfigPath string) error {
 		return fmt.Errorf("failed to load pid store: %w", err)
 	}
 
-	if err := store.Stop(context.Background(), *name); err != nil {
+	stopOptions := launcher.StopOptions{AllowUnverified: *forceUnverified}
+	if err := store.Stop(context.Background(), *name, stopOptions); err != nil {
 		// A command that is not tracked is a routine situation, not an
 		// operator error: it is reported as a warning and the invocation
 		// ends successfully.
@@ -420,13 +425,13 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 			return fmt.Errorf("failed to load pid store: %w", err)
 		}
 		tracked = len(store.All())
-		if err := store.StopAll(context.Background()); err != nil {
+		if err := store.StopAll(context.Background(), launcher.StopOptions{}); err != nil {
 			return err
 		}
 	} else {
 		runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
 		tracked = len(runner.TrackedProcesses())
-		if err := runner.StopAll(context.Background()); err != nil {
+		if err := runner.StopAll(context.Background(), launcher.StopOptions{}); err != nil {
 			return err
 		}
 	}

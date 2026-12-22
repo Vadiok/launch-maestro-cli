@@ -3,21 +3,23 @@
 package config
 
 import (
-	"os"
 	"strings"
 )
 
 // shellCommand returns the command line that runs the command through the
-// Windows command interpreter. The /S switch makes cmd.exe strip the outer
-// quotes of the command string, so that the command is executed as written.
-// The arguments are quoted, so that each of them stays a single word.
-func shellCommand(cmd string, args []string) []string {
-	shell := os.Getenv("COMSPEC")
-	if shell == "" {
-		shell = "cmd.exe"
+// given shell. When shellPath is empty, the documented default of the
+// platform is used (cmd.exe on Windows). The shellCommand wraps the command
+// and arguments in one pair of double quotes and starts cmd.exe with /S /C,
+// so that a raw command that is a quoted path stays intact.
+// The arguments are quoted with the rules of the C runtime argument parser,
+// and every cmd.exe metacharacter outside a quoted region is escaped with a
+// caret, so that each argument reaches the command byte for byte.
+func shellCommand(cmd string, args []string, shellPath string) []string {
+	if shellPath == "" {
+		shellPath = "cmd.exe"
 	}
 
-	return []string{shell, "/S", "/C", joinShellArgs(cmd, args, quoteShellArg)}
+	return []string{shellPath, "/S", "/C", joinShellArgs(cmd, args, quoteShellArg)}
 }
 
 // quoteShellArg quotes an argument for cmd.exe.

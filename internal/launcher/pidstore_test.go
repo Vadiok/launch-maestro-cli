@@ -322,7 +322,7 @@ func TestPIDStore_Stop_PIDReused(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	if err := store.Stop(context.Background(), "reused"); err != nil {
+	if err := store.Stop(context.Background(), "reused", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 
@@ -375,7 +375,7 @@ func TestPIDStore_Stop_Unknown(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	err := store.Stop(context.Background(), "missing")
+	err := store.Stop(context.Background(), "missing", StopOptions{})
 	if err == nil {
 		t.Error("expected error for unknown command")
 	}
@@ -389,7 +389,7 @@ func TestPIDStore_Stop_AlreadyGone(t *testing.T) {
 	}
 	store.Put("gone", 123456789)
 
-	err := store.Stop(context.Background(), "gone")
+	err := store.Stop(context.Background(), "gone", StopOptions{})
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -433,13 +433,99 @@ func TestPIDStore_ConcurrentSaves(t *testing.T) {
 	}
 }
 
+// TestPIDStore_ConcurrentStores verifies that ten concurrent store instances
+// recording different commands into the same file lose no entry.
+func TestPIDStore_ConcurrentStores(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+
+	const stores = 10
+	const entriesPerStore = 20
+	const repeats = 100
+
+	for rep := range repeats {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("clear store file: %v", err)
+		}
+
+		var waitGroup sync.WaitGroup
+		for i := range stores {
+			waitGroup.Add(1)
+			go func(storeIdx int) {
+				defer waitGroup.Done()
+				store := NewPIDStore(path, logger.New())
+				if err := store.Load(); err != nil {
+					t.Errorf("store %d load: %v", storeIdx, err)
+					return
+				}
+				for j := range entriesPerStore {
+					name := fmt.Sprintf("rep-%d-store-%d-entry-%d", rep, storeIdx, j)
+					store.Put(name, 1000+storeIdx*entriesPerStore+j)
+				}
+			}(i)
+		}
+		waitGroup.Wait()
+
+		// Every entry must be persisted across all concurrent stores.
+		expected := stores * entriesPerStore
+		reloaded := NewPIDStore(path, logger.New())
+		if err := reloaded.Load(); err != nil {
+			t.Fatalf("rep %d reload: %v", rep, err)
+		}
+		if len(reloaded.All()) != expected {
+			t.Errorf("rep %d: expected %d entries, got %d", rep, expected, len(reloaded.All()))
+			return
+		}
+	}
+}
+
+// TestPIDStore_CannotLockWarnsAndWrites verifies that when the advisory
+// lock on the tracking file cannot be acquired, the tool emits a warning,
+// still writes the file, and the entries remain readable afterwards.
+func TestPIDStore_CannotLockWarnsAndWrites(t *testing.T) {
+	// Pre-create the lock file with read-only permissions so that
+	// acquireFileLock cannot open it for reading and writing. This makes the
+	// lock unavailable while leaving the directory writable, so the tracking
+	// file itself can still be written.
+	tmpDir := t.TempDir()
+	lockPath := filepath.Join(tmpDir, "pids.json.lock")
+	if err := os.WriteFile(lockPath, nil, 0444); err != nil {
+		t.Fatalf("create lock file: %v", err)
+	}
+
+	var buf bytes.Buffer
+	log := logger.New(logger.WithWriter(&buf))
+	path := filepath.Join(tmpDir, "pids.json")
+	store := NewPIDStore(path, log)
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	store.Put("test-cmd", 42)
+
+	// Reload and verify the entry is still there despite the lock failure.
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	entries := reloaded.All()
+	if _, ok := entries["test-cmd"]; !ok {
+		t.Error("expected test-cmd entry to persist despite lock failure")
+	}
+
+	// Verify a warning about the lock was emitted.
+	warnings := buf.String()
+	if !strings.Contains(warnings, "cannot lock the pid store") {
+		t.Errorf("expected warning about lock failure, got: %q", warnings)
+	}
+}
+
 func TestPIDStore_StopAll_Empty(t *testing.T) {
 	store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
 	if err := store.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
-	if err := store.StopAll(context.Background()); err != nil {
+	if err := store.StopAll(context.Background(), StopOptions{}); err != nil {
 		t.Fatalf("StopAll: %v", err)
 	}
 }
@@ -467,7 +553,7 @@ func TestPIDStore_Stop_RealProcess(t *testing.T) {
 	reap := make(chan error, 1)
 	go func() { reap <- cmd.Wait() }()
 
-	if err := store.Stop(ctx, "sleeper"); err != nil {
+	if err := store.Stop(ctx, "sleeper", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	// Wait was terminated by SIGTERM delivered by Stop; that is expected.

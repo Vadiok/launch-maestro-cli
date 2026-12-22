@@ -206,13 +206,24 @@ func (r *Runner) GetPIDs() map[string]int {
 }
 
 // Stop stops the detached process tracked under name.
+//
+// A process whose identity cannot be verified is not stopped. Use
+// StopUnverified to stop such a process on purpose.
 func (r *Runner) Stop(ctx context.Context, name string) error {
-	return r.launcher.Stop(ctx, name)
+	return r.launcher.Stop(ctx, name, launcher.StopOptions{})
+}
+
+// StopUnverified stops the detached process tracked under name even when its
+// identity cannot be verified, for example when the entry was written by an
+// older version of the tool. The tool warns loudly before it signals the
+// process, because the process may not be the one that was launched.
+func (r *Runner) StopUnverified(ctx context.Context, name string) error {
+	return r.launcher.Stop(ctx, name, launcher.StopOptions{AllowUnverified: true})
 }
 
 // StopAll stops all detached processes tracked by the runner.
 func (r *Runner) StopAll(ctx context.Context) error {
-	return r.launcher.StopAll(ctx)
+	return r.launcher.StopAll(ctx, launcher.StopOptions{})
 }
 
 // copyConfig returns a deep copy of cfg so the runner is not affected by

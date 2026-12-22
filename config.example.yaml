@@ -57,13 +57,23 @@ commands:
     shell: true         # Run via shell (default false)
     detach: true
 
-  # Environment variable support in config (${VAR} or $VAR)
-  # The values of the env map can refer to each other and to the environment
-  # of the process. A reference to a variable that is not set expands to an
-  # empty string and is reported as a warning; ${VAR:?message} fails instead.
+  # Using shell with an explicit shell path
+  - name: "shell-with-bash"
+    cmd: "echo"
+    args: ["hello"]
+    shell: true
+    shell_path: "/bin/bash"   # Shell to run the command through (default: /bin/sh on Unix, cmd.exe on Windows)
+    detach: true
+
+  # Environment variable expansion
+  # Supported forms: $VAR, ${VAR}, ${VAR:-default}, ${VAR:?message}
+  # ${VAR:-default} uses the default when VAR is unset or empty; defaults may
+  # contain further references that are resolved only when the default is used.
+  # ${VAR:?message} fails the configuration when VAR is unset or empty.
+  # Every other form is reported as unsupported and expands to an empty string.
   - name: "with-expand"
     cmd: "$HOME/.local/bin/my-app"
-    args: ["--config", "$HOME/config.yaml"]
+    args: ["--config", "$HOME/config.yaml", "--port", "${APP_PORT:-8080}"]
     env:
       PATH: "$HOME/.local/bin:$PATH"
     cwd: "$HOME/projects/my-app"
