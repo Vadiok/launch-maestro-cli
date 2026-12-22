@@ -448,20 +448,21 @@ func TestPIDStore_ConcurrentStores(t *testing.T) {
 		}
 
 		var waitGroup sync.WaitGroup
-		for i := range stores {
+		for storeIndex := range stores {
 			waitGroup.Add(1)
 			go func(storeIdx int) {
 				defer waitGroup.Done()
 				store := NewPIDStore(path, logger.New())
 				if err := store.Load(); err != nil {
 					t.Errorf("store %d load: %v", storeIdx, err)
+
 					return
 				}
 				for j := range entriesPerStore {
 					name := fmt.Sprintf("rep-%d-store-%d-entry-%d", rep, storeIdx, j)
 					store.Put(name, 1000+storeIdx*entriesPerStore+j)
 				}
-			}(i)
+			}(storeIndex)
 		}
 		waitGroup.Wait()
 
@@ -473,6 +474,7 @@ func TestPIDStore_ConcurrentStores(t *testing.T) {
 		}
 		if len(reloaded.All()) != expected {
 			t.Errorf("rep %d: expected %d entries, got %d", rep, expected, len(reloaded.All()))
+
 			return
 		}
 	}

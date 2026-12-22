@@ -148,6 +148,7 @@ func (s *PIDStore) Load() error {
 // parsed is an error, and the file is left untouched, so that the processes
 // it tracks are not orphaned.
 func readStore(path string) (parsedStore, error) {
+	//nolint:gosec // The pid store path is provided by the user.
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
