@@ -2,14 +2,23 @@
   "version": "1.5.0",
   "integration_state_schema": 1,
   "installed_integrations": [
-    "qwen"
+    "qwen",
+    "opencode"
   ],
   "integration_settings": {
     "qwen": {
       "script": "sh",
       "invoke_separator": "."
+    },
+    "opencode": {
+      "script": "sh",
+      "raw_options": "--configure-ignore-file",
+      "parsed_options": {
+        "configure_ignore_file": true
+      },
+      "invoke_separator": "."
     }
   },
-  "integration": "qwen",
-  "default_integration": "qwen"
+  "integration": "opencode",
+  "default_integration": "opencode"
 }
