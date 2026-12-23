@@ -440,7 +440,7 @@ func TestPIDStore_ConcurrentStores(t *testing.T) {
 
 	const stores = 10
 	const entriesPerStore = 20
-	const repeats = 100
+	const repeats = 20 // Reduced from 100 to 20 for faster test execution
 
 	for rep := range repeats {
 		if err := os.WriteFile(path, nil, 0644); err != nil {

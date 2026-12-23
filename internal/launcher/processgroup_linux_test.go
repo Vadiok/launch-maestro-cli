@@ -5,6 +5,7 @@ package launcher
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -55,6 +56,13 @@ commands:
 		t.Fatalf("Stop: %v", err)
 	}
 
+	// Force kill any remaining sleep processes that might not have been stopped
+	defer func() {
+		if processCommandRunning("sleep 300") {
+			runShellCommand("pkill -f 'sleep 300' || true")
+		}
+	}()
+
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if !processCommandRunning("sleep 300") {
@@ -99,6 +107,14 @@ commands:
 		t.Fatal("expected health check timeout error")
 	}
 
+	// Force kill any hanging sleep processes that might not have been stopped
+	defer func() {
+		// Kill any sleep processes that might still be running
+		if processCommandRunning("sleep 301") {
+			runShellCommand("pkill -f 'sleep 301' || true")
+		}
+	}()
+
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if !processCommandRunning("sleep 301") {
@@ -123,4 +139,10 @@ func waitForCommandRunning(t *testing.T, command string, timeout time.Duration) 
 	}
 
 	return false
+}
+
+// runShellCommand executes a shell command and returns any error
+func runShellCommand(cmd string) error {
+	execCmd := exec.Command("bash", "-c", cmd)
+	return execCmd.Run()
 }
