@@ -33,6 +33,7 @@ func isWindowsMetacharacter(char byte) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -51,6 +52,7 @@ func encodeWindowsArgument(arg string) string {
 	for _, char := range arg {
 		if char == ' ' || char == '\t' {
 			needsQuoting = true
+
 			break
 		}
 	}
@@ -76,6 +78,7 @@ func encodeWindowsArgument(arg string) string {
 				builder.WriteByte('\\')
 				builder.WriteByte('\\')
 			}
+
 			break
 		}
 
@@ -87,6 +90,7 @@ func encodeWindowsArgument(arg string) string {
 			builder.WriteByte('\\')
 			builder.WriteByte('"')
 			index++
+
 			continue
 		}
 
@@ -165,14 +169,12 @@ func percentReferences(arg string, env map[string]string) []string {
 		name := arg[index+1 : index+1+end]
 		index += 1 + end + 1
 
-		if name == "" {
-			continue
-		}
-
-		if _, ok := env[name]; ok {
-			refs = append(refs, "%"+name+"%")
-		} else if value, found := osLookupEnv(name); found && value != "" {
-			refs = append(refs, "%"+name+"%")
+		if name != "" {
+			if _, ok := env[name]; ok {
+				refs = append(refs, "%"+name+"%")
+			} else if value, found := osLookupEnv(name); found && value != "" {
+				refs = append(refs, "%"+name+"%")
+			}
 		}
 	}
 

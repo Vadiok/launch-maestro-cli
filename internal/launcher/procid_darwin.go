@@ -11,11 +11,16 @@ import (
 // processHandle cannot pin a process instance on this platform, so the
 // comparison of the start time is the only protection against a process
 // identifier that was taken over by an unrelated process.
-type processHandle struct{}
+type processHandle struct {
+	// ok reports whether the instance was pinned. It is always false on
+	// this platform, which leaves the start-time comparison as the only
+	// protection.
+	ok bool
+}
 
 // openProcessHandle does not pin the process instance on this platform.
 func openProcessHandle(_ int) processHandle {
-	return processHandle{}
+	return processHandle{ok: false}
 }
 
 // confirmed reports that the identity of the pinned process cannot be

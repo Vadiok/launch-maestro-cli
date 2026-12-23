@@ -141,8 +141,9 @@ func waitForCommandRunning(t *testing.T, command string, timeout time.Duration) 
 	return false
 }
 
-// runShellCommand executes a shell command and returns any error
+// runShellCommand executes a shell command and returns any error.
 func runShellCommand(cmd string) error {
-	execCmd := exec.Command("bash", "-c", cmd)
+	execCmd := exec.CommandContext(context.Background(), "bash", "-c", cmd)
+
 	return execCmd.Run()
 }
