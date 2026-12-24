@@ -1,3 +1,10 @@
+<!-- Sync Impact Report
+Version change: 1.1.0 -> 1.2.0
+Modified principles: IV. Automated Quality Gates (expanded with formatting requirements)
+Added sections: none
+Removed sections: none
+Follow-up TODOs: none
+-->
 # Launch Maestro Constitution
 
 ## Core Principles
@@ -48,6 +55,12 @@ Before a change is merged, `make fmt && make vet && make test && make lint` MUST
 pass. `.golangci.yml` is the authoritative lint configuration: it MUST use the
 golangci-lint v2 schema (`version: "2"`), MUST target the Go version declared
 in `go.mod` (`run.go: "1.27"`), and MUST lint test files (`run.tests: true`).
+
+All Go source MUST be formatted with `gofumpt` (a strict superset of `gofmt`),
+and imports MUST be organized by `goimports` with the local prefix
+`github.com/vadiok/launch-maestro-cli`. `golangci-lint run` MUST report no
+formatter findings. The repository MUST ship `.editorconfig` and
+`.gitattributes` enforcing LF line endings.
 
 The enabled linter set MUST cover the error-handling (`errcheck`, `err113`,
 `errorlint`, `errname`, `errchkjson`), static-analysis (`staticcheck`, `govet`
@@ -205,4 +218,4 @@ consumers who cannot be forced to upgrade in lockstep with the tool.
 - A change that invalidates a principle MUST update the corresponding code,
   tests, and documentation in the same change set.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-14
+**Version**: 1.2.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-24
