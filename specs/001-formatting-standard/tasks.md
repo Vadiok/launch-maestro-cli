@@ -215,7 +215,7 @@ exit status rather than new code.
 ## Recorded Evidence
 
 Captured on 2026-12-24 from the repository root, `golangci-lint` 2.15.0 (the CI pin),
-Go 1.27.5, on the tooling commit `1ee37cd`.
+Go 1.27.5, on the tooling commit `eb96aa1`.
 
 | Criterion | Command | Observation |
 |-----------|---------|-------------|
@@ -226,7 +226,7 @@ Go 1.27.5, on the tooling commit `1ee37cd`.
 | SC-001 / FR-006 | pinned `go run ...@v2.15.0 fmt --diff` | exit 0 on the clean tree (local/CI parity) |
 | SC-003 | `make fmt && make vet && make test && make lint` | 0 / 0 / 0 / 0; 393 passing cases, `0 issues` |
 | SC-003 | `go test -race ./...` | exit 0, all five packages `ok`; `git diff --name-only -- '*_test.go'` empty |
-| SC-004 | `git show --stat --oneline HEAD` | `1ee37cd` touches `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md` only; zero `*_test.go`. `golangci-lint fmt` produced no diff, so no reformat commit; `34b8bca` is cited instead |
+| SC-004 | `git show --stat --oneline HEAD` | `eb96aa1` touches `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md`, `.agents/development-setup.md` and `.agents/skills/autofix-lint.md` only; zero `*_test.go`. `golangci-lint fmt` produced no diff, so no reformat commit; `34b8bca` is cited instead |
 | SC-005 | CRLF probe file added, committed, `git ls-files --eol` | `i/lf  w/crlf  attr/text=auto eol=lf`; probe removed from history afterwards |
 | SC-006 | `grep -n -i "no formatters\|gofmt + goimports"` across the three docs and `Makefile` | exit 1 (no matches) |
 
@@ -254,3 +254,12 @@ completed tasks and the current codebase. Ordered by severity; completing these 
 `/speckit.implement`.
 
 - [X] T032 Squash the follow-up commit `281021e` (agent-doc alignment plus the `Makefile` toolchain guard) into the tooling commit `1ee37cd`, keeping the spec-only commits `70cedda` and `583a9bb` separate, so the change set is exactly one tooling commit plus the cited reformat commit `34b8bca` as required by SC-004 (partial)
+
+---
+
+## Phase 11: Convergence
+
+**Purpose**: Repair the commit references invalidated by the T032 squash. Completing this is the
+job of `/speckit.implement`.
+
+- [X] T033 Update the commit references in `specs/001-formatting-standard/pr-description.md` (change-set table and the SC-004 evidence row) and in the Recorded Evidence table of `tasks.md` to name the tooling commit `eb96aa1` and the bookkeeping commit `88c5668`, correct the tooling commit's file list to the seven files it now contains, and delete the sentence claiming a separate later correction commit, because `1ee37cd` is no longer reachable from the branch per T031 and SC-004 (contradicts)

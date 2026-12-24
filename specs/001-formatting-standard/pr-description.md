@@ -33,11 +33,11 @@ target failed on every run.
 
 | Commit | Contents |
 |--------|----------|
-| `1ee37cd` | Tooling and documentation: `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md` |
+| `eb96aa1` | Tooling and documentation: `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md`, `.agents/development-setup.md`, `.agents/skills/autofix-lint.md` |
 | `34b8bca` "Auto formatter" | The bulk reformat, already in history. `golangci-lint fmt` produces no diff on the current tree, so no empty reformat commit was created and this existing commit is cited instead. |
 
-A later commit only corrects the agent-facing docs and adds the `Makefile` toolchain guard found by
-the convergence pass; it contains no configuration or behavior change.
+The spec artifacts (task list and this description) are committed separately and contain no code,
+configuration or build changes.
 
 ### Evidence
 
@@ -52,7 +52,7 @@ Recorded on 2026-12-24 from the repository root, `golangci-lint` 2.15.0 (the CI 
 | SC-001 / FR-006 | pinned `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 fmt --diff` | exit 0 on the clean tree |
 | SC-003 | `make fmt && make vet && make test && make lint` | 0 / 0 / 0 / 0; 393 passing cases; `0 issues` |
 | SC-003 | `go test -race ./...` | exit 0, all five packages `ok`; no `*_test.go` modified |
-| SC-004 | `git show --stat --oneline 1ee37cd` | touches only `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md`; zero test files |
+| SC-004 | `git show --stat --oneline eb96aa1` | touches only `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md`, `.agents/development-setup.md`, `.agents/skills/autofix-lint.md`; zero test files |
 | SC-005 | CRLF probe file committed, then `git ls-files --eol` | `i/lf  w/crlf  attr/text=auto eol=lf`; probe removed from history afterwards |
 | SC-006 | `grep -rn -i "no formatters\|gofmt + goimports\|--fast"` across docs and `Makefile` | no matches |
 
