@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -926,6 +927,34 @@ commands:
 	}
 	if !strings.Contains(cfg.Warnings[0], "TEST_MISSING_PORT") {
 		t.Errorf("expected the warning to name the variable, got %q", cfg.Warnings[0])
+	}
+}
+
+func TestResolveEnvVars_UnsupportedFormIsReported(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "app"
+    cmd: "app"
+    args: ["${TEST_UNSUPPORTED:=x}", "${TEST_UNSUPPORTED:=x}", "${TEST_OTHER:+y}"]
+`
+	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Commands[0].Args; got[0] != "" || got[1] != "" || got[2] != "" {
+		t.Errorf("args: got %v, want empty strings", got)
+	}
+	want := []string{
+		`command "app": unsupported environment reference form "${TEST_OTHER:+y}" is not supported`,
+		`command "app": unsupported environment reference form "${TEST_UNSUPPORTED:=x}" is not supported`,
+	}
+	if !slices.Equal(cfg.Warnings, want) {
+		t.Errorf("warnings: got %v, want %v", cfg.Warnings, want)
 	}
 }
 

@@ -457,7 +457,7 @@ func TestLauncher_RunningProcesses(t *testing.T) {
 	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelStop()
 
-	if err := launch.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
+	if _, err := launch.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 }
@@ -516,7 +516,7 @@ commands:
 	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelStop()
 
-	if err := reloaded.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
+	if _, err := reloaded.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	assertProcessStopped(t, pid)
@@ -531,7 +531,7 @@ func stopTrackedProcesses(t *testing.T, path string) {
 	if err := store.Load(); err != nil {
 		return
 	}
-	if err := store.StopAll(context.Background(), StopOptions{}); err != nil {
+	if _, err := store.StopAll(context.Background(), StopOptions{}); err != nil {
 		t.Logf("cleanup of the tracked processes: %v", err)
 	}
 }
@@ -619,7 +619,7 @@ func TestLauncher_Stop(t *testing.T) {
 	ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelStop()
 
-	if err := launch.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
+	if _, err := launch.Stop(ctxStop, "sleeper", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 
@@ -878,7 +878,7 @@ commands:
 	ctxStop, cancelStop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelStop()
 
-	if err := launch.StopAll(ctxStop, StopOptions{}); err != nil {
+	if _, err := launch.StopAll(ctxStop, StopOptions{}); err != nil {
 		t.Fatalf("StopAll: %v", err)
 	}
 

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -815,7 +817,95 @@ func stopTrackedProcesses(t *testing.T, configPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	if err := store.StopAll(ctx, launcher.StopOptions{}); err != nil {
+	if _, err := store.StopAll(ctx, launcher.StopOptions{}); err != nil {
 		t.Errorf("stop tracked processes: %v", err)
+	}
+}
+
+// writeLegacyPIDStore starts a process that the tool did not launch and
+// records it the way an older version of the tool did: without a start time,
+// so its identity cannot be verified.
+func writeLegacyPIDStore(t *testing.T, configPath string) *exec.Cmd {
+	t.Helper()
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
+	if err := os.WriteFile(configPath+".pids.json", []byte(content), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	return cmd
+}
+
+// TestStopCmd_LeavesUnverifiedProcessUntouched verifies that the tool never
+// reports a process as stopped when it left it untouched because its identity
+// cannot be verified, and that the override stops it with the success line.
+func TestStopCmd_LeavesUnverifiedProcessUntouched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	stdout, stderr := captureOutput(t, func() {
+		if err := stopCmd([]string{"-config", configPath, "-name", "legacy"}, ""); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "stopped") {
+		t.Errorf("expected no success line on standard output, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "cannot verify the process identity") {
+		t.Errorf("expected a warning about the unverified identity, got %q", stderr)
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Fatal("stop signaled a process whose identity cannot be verified")
+	}
+
+	stdout, _ = captureOutput(t, func() {
+		if err := stopCmd([]string{"-config", configPath, "-name", "legacy", "-force-unverified"}, ""); err != nil {
+			t.Errorf("stop with override: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, `command "legacy" stopped`) {
+		t.Errorf("expected the success line with the override, got %q", stdout)
+	}
+	if launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the override did not stop the process")
+	}
+}
+
+// TestStopAllCmd_ReportsProcessesLeftUntouched verifies that stop-all does
+// not claim that all commands stopped when one of them was left untouched.
+func TestStopAllCmd_ReportsProcessesLeftUntouched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllCmd([]string{"-config", configPath}, ""); err != nil {
+			t.Errorf("stop-all: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "all commands stopped") {
+		t.Errorf("expected no claim that all commands stopped, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "1 of 1 commands were not stopped") {
+		t.Errorf("expected the report of the untouched command, got %q", stdout)
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("stop-all signaled a process whose identity cannot be verified")
 	}
 }

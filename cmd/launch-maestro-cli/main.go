@@ -139,7 +139,7 @@ func run(configPath string, restart bool) error {
 				"launch-maestro-cli stop-all -config "+configPath)
 		}
 		log.Info("stopping the processes that are already running", "commands", running)
-		if err := runner.StopAll(ctx, launcher.StopOptions{}); err != nil {
+		if _, err := runner.StopAll(ctx, launcher.StopOptions{}); err != nil {
 			return fmt.Errorf("failed to stop the running processes: %w", err)
 		}
 	}
@@ -371,12 +371,13 @@ func stopCmd(args []string, globalConfigPath string) error {
 	}
 
 	store := launcher.NewPIDStore(absPath+".pids.json", log)
-	if err := store.Load(); err != nil {
-		return fmt.Errorf("failed to load pid store: %w", err)
+	if loadErr := store.Load(); loadErr != nil {
+		return fmt.Errorf("failed to load pid store: %w", loadErr)
 	}
 
 	stopOptions := launcher.StopOptions{AllowUnverified: *forceUnverified}
-	if err := store.Stop(context.Background(), *name, stopOptions); err != nil {
+	result, err := store.Stop(context.Background(), *name, stopOptions)
+	if err != nil {
 		// A command that is not tracked is a routine situation, not an
 		// operator error: it is reported as a warning and the invocation
 		// ends successfully.
@@ -387,6 +388,13 @@ func stopCmd(args []string, globalConfigPath string) error {
 		}
 
 		return err
+	}
+
+	// A process that was left untouched is not reported as stopped: the
+	// store already warned about it, and the entry stays in the tracking
+	// file, so the invocation ends successfully without the success line.
+	if result == launcher.StopResultLeftUntouched {
+		return nil
 	}
 
 	_, _ = fmt.Fprintf(os.Stdout, "command %q stopped\n", *name)
@@ -415,7 +423,10 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 	// The config is only needed to stop the commands in reverse dependency
 	// order. Without it the tracked processes are still stopped, but
 	// without that order.
-	var tracked int
+	var (
+		tracked       int
+		leftUntouched int
+	)
 	cfg, cfgErr := config.Load(*configPath)
 	if cfgErr != nil {
 		log.Warn("failed to load config, stopping the tracked processes without dependency order", "error", cfgErr)
@@ -425,21 +436,33 @@ func stopAllCmd(args []string, globalConfigPath string) error {
 			return fmt.Errorf("failed to load pid store: %w", err)
 		}
 		tracked = len(store.All())
-		if err := store.StopAll(context.Background(), launcher.StopOptions{}); err != nil {
+		notStopped, err := store.StopAll(context.Background(), launcher.StopOptions{})
+		if err != nil {
 			return err
 		}
+		leftUntouched = notStopped
 	} else {
 		runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
 		tracked = len(runner.TrackedProcesses())
-		if err := runner.StopAll(context.Background(), launcher.StopOptions{}); err != nil {
+		notStopped, err := runner.StopAll(context.Background(), launcher.StopOptions{})
+		if err != nil {
 			return err
 		}
+		leftUntouched = notStopped
 	}
 
 	// Nothing was tracked, so there is nothing to stop: the result line is
 	// not printed, because it would claim a success that did not happen.
 	if tracked == 0 {
 		log.Info("no tracked processes, nothing to stop")
+
+		return nil
+	}
+
+	// A process that was left untouched is not reported as stopped: the
+	// warnings of the store already name the commands.
+	if leftUntouched > 0 {
+		_, _ = fmt.Fprintf(os.Stdout, "%d of %d commands were not stopped\n", leftUntouched, tracked)
 
 		return nil
 	}

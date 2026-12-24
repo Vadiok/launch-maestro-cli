@@ -44,6 +44,22 @@ type StopOptions struct {
 	AllowUnverified bool
 }
 
+// StopResult is the outcome of a stop request.
+type StopResult int
+
+const (
+	// StopResultStopped means the process was signaled and is gone.
+	StopResultStopped StopResult = iota
+	// StopResultGone means the process was not running anymore, so nothing
+	// was signaled.
+	StopResultGone
+	// StopResultLeftUntouched means the process was left alone: its identity
+	// could not be verified and the override was not used, or its identifier
+	// was reused by an unrelated process. The command is reported as not
+	// stopped.
+	StopResultLeftUntouched
+)
+
 // trackedProcess is a process tracked in the store.
 type trackedProcess struct {
 	// PID is the process ID of the tracked process.
@@ -503,41 +519,23 @@ func (s *PIDStore) remove(name string) error {
 // is gone. A PID that is owned by an unrelated process is never signaled.
 //
 // A process whose identity cannot be verified is not signaled either, unless
-// the caller asks for it explicitly with StopOptions.AllowUnverified.
-func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) error {
+// the caller asks for it explicitly with StopOptions.AllowUnverified. The
+// result reports whether the process was stopped, so that a process that was
+// left untouched is not reported as stopped.
+func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) (StopResult, error) {
 	s.mu.Lock()
 	entry, ok := s.data[name]
 	s.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("command %q: %w", name, ErrCommandNotTracked)
+		return StopResultLeftUntouched, fmt.Errorf("command %q: %w", name, ErrCommandNotTracked)
 	}
 
 	state, handle := confirmIdentity(entry)
 	defer handle.close()
 
-	switch state {
-	case identityReused:
-		// The PID was reused by an unrelated process: signaling it would
-		// terminate a process that was never launched by launch-maestro.
-		_ = s.remove(name)
-		s.log.Warn("pid reused by another process, leaving it untouched", "name", name, "pid", entry.PID)
-
-		return nil
-	case identityUnverifiable:
-		if !opts.AllowUnverified {
-			// The identity of the process cannot be confirmed, so the
-			// process is left alone and the entry stays in the store.
-			s.log.Warn("cannot verify the process identity, leaving it untouched", "name", name, "pid", entry.PID)
-
-			return nil
-		}
-		s.log.Warn("the identity of command cannot be verified, stopping it anyway", "name", name, "pid", entry.PID)
-	case identityGone:
-		_ = s.remove(name)
-		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
-
-		return nil
-	case identityTracked:
+	result, proceed := s.checkIdentity(name, entry, state, opts)
+	if !proceed {
+		return result, nil
 	}
 
 	if err := terminateTracked(entry, handle); err != nil {
@@ -545,22 +543,61 @@ func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) erro
 			_ = s.remove(name)
 			s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 
-			return nil
+			return StopResultGone, nil
 		}
 
-		return fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, err)
+		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, err)
 	}
 
 	if err := s.waitForStop(ctx, entry, name, handle); err != nil {
-		return err
+		return StopResultLeftUntouched, err
 	}
 
 	if err := s.remove(name); err != nil {
-		return err
+		return StopResultLeftUntouched, err
 	}
 	s.log.Info("process stopped", "name", name, "pid", entry.PID)
 
-	return nil
+	return StopResultStopped, nil
+}
+
+// checkIdentity inspects the identity of the tracked process and returns the
+// outcome of the stop request together with the decision whether the process
+// may be signaled. A process whose identifier was reused by an unrelated
+// process is never signaled, and neither is a process whose identity cannot be
+// verified, unless the caller asks for it with StopOptions.AllowUnverified.
+func (s *PIDStore) checkIdentity(
+	name string,
+	entry trackedProcess,
+	state identityState,
+	opts StopOptions,
+) (StopResult, bool) {
+	switch state {
+	case identityReused:
+		// The PID was reused by an unrelated process: signaling it would
+		// terminate a process that was never launched by launch-maestro.
+		_ = s.remove(name)
+		s.log.Warn("pid reused by another process, leaving it untouched", "name", name, "pid", entry.PID)
+
+		return StopResultLeftUntouched, false
+	case identityUnverifiable:
+		if !opts.AllowUnverified {
+			// The identity of the process cannot be confirmed, so the
+			// process is left alone and the entry stays in the store.
+			s.log.Warn("cannot verify the process identity, leaving it untouched", "name", name, "pid", entry.PID)
+
+			return StopResultLeftUntouched, false
+		}
+		s.log.Warn("the identity of command cannot be verified, stopping it anyway", "name", name, "pid", entry.PID)
+	case identityGone:
+		_ = s.remove(name)
+		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
+
+		return StopResultGone, false
+	case identityTracked:
+	}
+
+	return StopResultStopped, true
 }
 
 // terminateTracked sends the termination signal to the tracked process and
@@ -606,10 +643,11 @@ func (s *PIDStore) waitForStop(ctx context.Context, entry trackedProcess, name s
 	return nil
 }
 
-// StopAll stops all tracked processes and returns all errors combined. The
-// processes are stopped in parallel, so the total wait is bounded by the
-// stop grace period instead of growing with the number of processes.
-func (s *PIDStore) StopAll(ctx context.Context, opts StopOptions) error {
+// StopAll stops all tracked processes and returns the number of processes
+// that were left untouched together with all errors combined. The processes
+// are stopped in parallel, so the total wait is bounded by the stop grace
+// period instead of growing with the number of processes.
+func (s *PIDStore) StopAll(ctx context.Context, opts StopOptions) (int, error) {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.data))
 	for name := range s.data {
@@ -623,11 +661,13 @@ func (s *PIDStore) StopAll(ctx context.Context, opts StopOptions) error {
 }
 
 // stopAll stops the given processes in parallel and returns all errors
-// combined. At most maxStopConcurrency processes are stopped at the same
-// time.
-func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions) error {
+// combined. The number of processes that were left untouched, because their
+// identity could not be verified or their identifier was reused, is returned
+// as well. At most maxStopConcurrency processes are stopped at the same time.
+func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions) (int, error) {
 	var waitGroup sync.WaitGroup
 	errCh := make(chan error, len(names))
+	resultCh := make(chan StopResult, len(names))
 	semaphore := make(chan struct{}, maxStopConcurrency)
 
 	for _, name := range names {
@@ -638,21 +678,33 @@ func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			if err := s.Stop(ctx, name, opts); err != nil {
+			result, err := s.Stop(ctx, name, opts)
+			if err != nil {
 				errCh <- fmt.Errorf("stop %q: %w", name, err)
+
+				return
 			}
+			resultCh <- result
 		}(name)
 	}
 
 	waitGroup.Wait()
 	close(errCh)
+	close(resultCh)
 
 	var errs []error
 	for err := range errCh {
 		errs = append(errs, err)
 	}
 
-	return errors.Join(errs...)
+	leftUntouched := 0
+	for result := range resultCh {
+		if result == StopResultLeftUntouched {
+			leftUntouched++
+		}
+	}
+
+	return leftUntouched, errors.Join(errs...)
 }
 
 // waitUntilExit waits for the process with pid to exit, returning nil once

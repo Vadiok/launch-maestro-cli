@@ -89,14 +89,17 @@ The two parsers disagree about the backslash, so the encoding serves both:
    which is what allows the raw command to be a quoted path such as
    `"C:\Program Files\app.exe"`.
 
-The result for the argument `it's a "test" & more` is:
+The result for the argument `a " b & c` is:
 
 ```text
-encoded:  "it's a \"test\" ^& more"
+encoded:  "a \" b ^& c"
 ```
 
-The `&` is escaped because it lies outside a quoted region of the command line,
-and `cmd.exe` removes the caret before it hands the line to the program.
+The `&` is escaped because it lies outside a quoted region of the command line
+(the embedded `"` closes the region that the wrapping quote opened), and
+`cmd.exe` removes the caret before it hands the line to the program. A `&` that
+lies inside a quoted region needs no caret: the argument `it's a "test" & more`
+becomes `"it's a \"test\" & more"`.
 
 ## The exception: the percent references
 

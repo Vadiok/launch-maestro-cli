@@ -817,6 +817,10 @@ func (c *Config) resolveEnvVars() error {
 		for _, name := range expander.missingNames() {
 			c.Warnings = append(c.Warnings, fmt.Sprintf("command %q: environment variable %q is not set", cmd.Name, name))
 		}
+
+		for _, form := range expander.unsupportedForms() {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(unsupportedFormWarningFormat, cmd.Name, form))
+		}
 	}
 
 	return nil

@@ -49,7 +49,7 @@ separator / EOF), or align the README with the actual behavior. Add a test.
 - **Location:** `internal/config/shell.go`, `internal/config/shell_windows.go`
 - **Status:** fixed
 
-Arguments are encoded with the C runtime rules (`CommandLineToArgvW`-compatible), and every `cmd.exe` metacharacter outside a quoted region is escaped with `^`. The payload is wrapped in one pair of double quotes and `cmd.exe` is started with `/S /C`, so a raw command that is a quoted path stays intact. Percent references to variables that are set produce a warning before the command starts.
+Arguments are encoded with the C runtime rules (`CommandLineToArgvW`-compatible), and every `cmd.exe` metacharacter outside a quoted region is escaped with `^`. The payload is wrapped in one pair of double quotes and `cmd.exe` is started with `/S /C`, so a raw command that is a quoted path stays intact. The payload is handed to the process verbatim through the raw command line, so the Go runtime does not escape it a second time. Percent references to variables that are set produce a warning before the command starts. Windows-only tests decode the payload with `CommandLineToArgvW` and start a real child process through `cmd.exe`; they need a Windows runner to run (R18/F17).
 
 ---
 
@@ -182,8 +182,8 @@ The context is checked before starting a detached process, so no process is star
 - [x] PID file containing `null` → `Load` + `Put` do not panic (BUG-1)
 - [x] `delay` / `timeout` ≥ 2^63 ns → explicit validation error (BUG-2)
 - [ ] Multi-document YAML with an empty second document → rejected or documented (BUG-3)
-- [ ] `${MISSING:-fallback}` → defined behavior + clear diagnostic (BUG-4)
-- [ ] Windows: args with embedded quotes, `%VAR%`, `&`, `|` (BUG-5, needs Windows runner)
-- [ ] Concurrent `run` + `status`/`stop` on the same config → no lost PID entries (BUG-6)
-- [ ] Legacy PID entry with a reused PID → not signaled (BUG-8)
-- [ ] Ctrl+C while waiting for dependencies → non-zero exit, no silent skips (BUG-10)
+- [x] `${MISSING:-fallback}` → the default is used and no misleading warning is printed (BUG-4) — `internal/config/env_test.go`
+- [ ] Windows: args with embedded quotes, `%VAR%`, `&`, `|` (BUG-5, needs Windows runner) — the tests exist in `internal/config/shell_windows_test.go` and `internal/launcher/shellcmd_windows_test.go`, but they need a Windows runner to run (R18/F17)
+- [x] Concurrent `run` + `status`/`stop` on the same config → no lost PID entries (BUG-6) — `TestPIDStore_ConcurrentStores`
+- [x] Legacy PID entry with a reused PID → not signaled (BUG-8) — `TestPIDStore_Stop_PIDReused`
+- [x] Ctrl+C while waiting for dependencies → non-zero exit, no silent skips (BUG-10) — `internal/launcher/interrupt_test.go`

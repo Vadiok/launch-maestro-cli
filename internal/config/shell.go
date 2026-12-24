@@ -48,45 +48,38 @@ func encodeWindowsArgument(arg string) string {
 		return `""`
 	}
 
-	needsQuoting := false
-	for _, char := range arg {
-		if char == ' ' || char == '\t' {
-			needsQuoting = true
-
-			break
-		}
-	}
-	if !needsQuoting {
+	if !strings.ContainsAny(arg, " \t") {
 		return arg
 	}
 
 	var builder strings.Builder
 	builder.Grow(len(arg) + 4)
 	builder.WriteByte('"')
+	writeWindowsQuotedText(&builder, arg)
+	builder.WriteByte('"')
 
-	for index := 0; index < len(arg); {
-		backslashes := 0
-		for index < len(arg) && arg[index] == '\\' {
-			backslashes++
-			index++
-		}
+	return builder.String()
+}
 
-		if index == len(arg) {
-			// Backslashes at the end of the argument: they all escape the
+// writeWindowsQuotedText writes the text with the rules of the C runtime
+// argument parser: the backslashes in front of a double quote are doubled, a
+// literal double quote becomes \", and the backslashes at the end of the text
+// are doubled, so that they do not escape the closing quote.
+func writeWindowsQuotedText(builder *strings.Builder, text string) {
+	for index := 0; index < len(text); {
+		backslashes := countLeadingBackslashes(text[index:])
+		index += backslashes
+
+		if index == len(text) {
+			// Backslashes at the end of the text: they all escape the
 			// closing quote of the C runtime.
-			for range backslashes {
-				builder.WriteByte('\\')
-				builder.WriteByte('\\')
-			}
+			writeBackslashes(builder, backslashes*2)
 
-			break
+			return
 		}
 
-		if arg[index] == '"' {
-			for range backslashes {
-				builder.WriteByte('\\')
-				builder.WriteByte('\\')
-			}
+		if text[index] == '"' {
+			writeBackslashes(builder, backslashes*2)
 			builder.WriteByte('\\')
 			builder.WriteByte('"')
 			index++
@@ -94,16 +87,28 @@ func encodeWindowsArgument(arg string) string {
 			continue
 		}
 
-		for range backslashes {
-			builder.WriteByte('\\')
-		}
-		builder.WriteByte(arg[index])
+		writeBackslashes(builder, backslashes)
+		builder.WriteByte(text[index])
 		index++
 	}
+}
 
-	builder.WriteByte('"')
+// countLeadingBackslashes returns the number of backslashes at the start of
+// the text.
+func countLeadingBackslashes(text string) int {
+	count := 0
+	for count < len(text) && text[count] == '\\' {
+		count++
+	}
 
-	return builder.String()
+	return count
+}
+
+// writeBackslashes writes the given number of backslashes.
+func writeBackslashes(builder *strings.Builder, count int) {
+	for range count {
+		builder.WriteByte('\\')
+	}
 }
 
 // encodeWindowsCommandLine builds the payload that is handed to cmd.exe on
@@ -133,6 +138,7 @@ func encodeWindowsCommandLine(cmd string, args []string) string {
 			inQuotes = !inQuotes
 			builder.WriteByte(char)
 			index++
+
 			continue
 		}
 
@@ -148,11 +154,11 @@ func encodeWindowsCommandLine(cmd string, args []string) string {
 	return builder.String()
 }
 
-// percentReferences returns the percent references of an argument that refer
+// PercentReferences returns the percent references of an argument that refer
 // to variables set in the given environment. A reference to a variable that is
 // not set reaches cmd.exe unchanged, so it is not reported. The environment of
 // the command takes precedence over the environment of the process.
-func percentReferences(arg string, env map[string]string) []string {
+func PercentReferences(arg string, env map[string]string) []string {
 	var refs []string
 
 	for index := 0; index < len(arg); {

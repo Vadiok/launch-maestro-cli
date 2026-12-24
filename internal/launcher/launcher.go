@@ -129,51 +129,7 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 			defer waitGroup.Done()
 			defer close(finished[command.Name])
 
-			if !waitForDependencies(ctx, command, finished) {
-				// The run was interrupted while the command was waiting
-				// for its dependencies: the command is not started and is
-				// reported as skipped.
-				l.markSkipped(command.Name)
-
-				return
-			}
-
-			// Fail-fast policy: if a dependency failed, skip this command as
-			// well. Commands that never run because of a failed dependency are
-			// treated as failed too, so their own dependents are skipped.
-			if l.dependenciesFailed(command.DependsOn) {
-				l.log.Warn("skipping command: dependency failed", "name", command.Name, "dependencies", command.DependsOn)
-				l.markFailed(command.Name)
-
-				return
-			}
-
-			if err := l.launchCommand(ctx, command); err != nil {
-				if errors.Is(err, errCommandNotStarted) {
-					// The command was not started because the run was
-					// interrupted: it is reported as skipped.
-					l.markSkipped(command.Name)
-
-					return
-				}
-
-				l.markFailed(command.Name)
-				errCh <- fmt.Errorf("command %q: %w", command.Name, err)
-
-				return
-			}
-
-			// Health check: the command is considered ready only when its
-			// health check probe exits with code 0. finished[command.Name] is
-			// closed below, so dependent commands start only after readiness.
-			if command.HealthCheck != nil {
-				if err := l.waitForHealthCheck(ctx, command); err != nil {
-					l.markFailed(command.Name)
-					errCh <- fmt.Errorf("command %q health check failed: %w", command.Name, err)
-
-					return
-				}
-			}
+			l.runCommand(ctx, command, finished, errCh)
 		}(cmd)
 	}
 
@@ -181,6 +137,64 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	close(errCh)
 
 	return errors.Join(l.collectLaunchErrors(errCh), l.interruptionError())
+}
+
+// runCommand waits for the dependencies of the command, launches it and runs
+// its health check. A command that is not started because the run was
+// interrupted, or because a dependency failed, is reported through the
+// failure and skip markers of the launcher.
+func (l *Launcher) runCommand(
+	ctx context.Context,
+	command *config.Command,
+	finished map[string]chan struct{},
+	errCh chan<- error,
+) {
+	if !waitForDependencies(ctx, command, finished) {
+		// The run was interrupted while the command was waiting
+		// for its dependencies: the command is not started and is
+		// reported as skipped.
+		l.markSkipped(command.Name)
+
+		return
+	}
+
+	// Fail-fast policy: if a dependency failed, skip this command as
+	// well. Commands that never run because of a failed dependency are
+	// treated as failed too, so their own dependents are skipped.
+	if l.dependenciesFailed(command.DependsOn) {
+		l.log.Warn("skipping command: dependency failed", "name", command.Name, "dependencies", command.DependsOn)
+		l.markFailed(command.Name)
+
+		return
+	}
+
+	if err := l.launchCommand(ctx, command); err != nil {
+		if errors.Is(err, errCommandNotStarted) {
+			// The command was not started because the run was
+			// interrupted: it is reported as skipped.
+			l.markSkipped(command.Name)
+
+			return
+		}
+
+		l.markFailed(command.Name)
+		errCh <- fmt.Errorf("command %q: %w", command.Name, err)
+
+		return
+	}
+
+	// Health check: the command is considered ready only when its
+	// health check probe exits with code 0. finished[command.Name] is
+	// closed by the caller, so dependent commands start only after
+	// readiness.
+	if command.HealthCheck == nil {
+		return
+	}
+
+	if err := l.waitForHealthCheck(ctx, command); err != nil {
+		l.markFailed(command.Name)
+		errCh <- fmt.Errorf("command %q health check failed: %w", command.Name, err)
+	}
 }
 
 // markSkipped records that the command was not started because the run was
@@ -250,21 +264,16 @@ func (l *Launcher) collectLaunchErrors(errCh <-chan error) error {
 func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error {
 	l.log.Info("preparing command", "name", cmd.Name, "cmd", cmd.Cmd, "args", cmd.Args)
 
-	if err := l.waitForDelay(ctx, cmd.Name, cmd.Delay.Duration); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return fmt.Errorf("%w: %w", errCommandNotStarted, err)
-		}
-
+	if err := l.awaitStart(ctx, cmd); err != nil {
 		return err
-	}
-
-	// No process is started after the run has been interrupted.
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", errCommandNotStarted, err)
 	}
 
 	fullCmd := cmd.FullCommand()
 	l.log.Info("launching", "name", cmd.Name, "full_cmd", fullCmd, "cwd", cmd.CWD, "detach", cmd.Detach)
+
+	// The percent references of the arguments are expanded by cmd.exe, so
+	// they are reported before the command starts.
+	l.warnPercentReferences(cmd)
 
 	// cancelCommand stops the command when its timeout expires or the
 	// context is canceled. It is nil for detached commands, which outlive
@@ -281,18 +290,7 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	}
 
 	pid := execCmd.Process.Pid
-	l.mu.Lock()
-	l.pids[cmd.Name] = pid
-	if l.pidStore != nil {
-		l.pidStore.Put(cmd.Name, pid)
-	}
-	l.mu.Unlock()
-
-	l.log.Info("process started", "name", cmd.Name, "pid", pid)
-
-	if l.onStart != nil {
-		l.onStart(cmd.Name)
-	}
+	l.recordProcess(cmd, pid)
 
 	if cmd.Detach != nil && *cmd.Detach {
 		if err := execCmd.Process.Release(); err != nil {
@@ -313,6 +311,43 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	return err
 }
 
+// awaitStart waits for the launch delay of the command. A canceled wait, or a
+// run that was interrupted before the launch, means the command is not
+// started: the returned error is wrapped in errCommandNotStarted.
+func (l *Launcher) awaitStart(ctx context.Context, cmd *config.Command) error {
+	if err := l.waitForDelay(ctx, cmd.Name, cmd.Delay.Duration); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("%w: %w", errCommandNotStarted, err)
+		}
+
+		return err
+	}
+
+	// No process is started after the run has been interrupted.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errCommandNotStarted, err)
+	}
+
+	return nil
+}
+
+// recordProcess tracks the PID of the started process and notifies the
+// callbacks that the command is running.
+func (l *Launcher) recordProcess(cmd *config.Command, pid int) {
+	l.mu.Lock()
+	l.pids[cmd.Name] = pid
+	if l.pidStore != nil {
+		l.pidStore.Put(cmd.Name, pid)
+	}
+	l.mu.Unlock()
+
+	l.log.Info("process started", "name", cmd.Name, "pid", pid)
+
+	if l.onStart != nil {
+		l.onStart(cmd.Name)
+	}
+}
+
 // newCommand creates the command that runs the given configuration. The
 // returned cancel function stops the command and is nil for detached
 // commands, which outlive the launcher.
@@ -323,6 +358,7 @@ func newCommand(ctx context.Context, cmd *config.Command, fullCmd []string) (*ex
 		// outlive the context, so CommandContext's watchdog is not used.
 		execCmd := exec.Command(fullCmd[0], fullCmd[1:]...)
 		execCmd.SysProcAttr = sysProcAttr(true)
+		applyShellCmdLine(execCmd, cmd)
 		// Stdin/Stdout/Stderr are nil, so exec connects them to /dev/null.
 		// A detached process must not keep the CLI's stdio open after exit.
 
@@ -334,6 +370,7 @@ func newCommand(ctx context.Context, cmd *config.Command, fullCmd []string) (*ex
 	// launching them is the purpose of this tool.
 	execCmd := exec.CommandContext(commandCtx, fullCmd[0], fullCmd[1:]...)
 	execCmd.SysProcAttr = sysProcAttr(false)
+	applyShellCmdLine(execCmd, cmd)
 	// On cancellation the process group is terminated with SIGTERM and
 	// killed when it does not exit within the grace period.
 	execCmd.Cancel = func() error { return terminateCommand(execCmd) }
@@ -621,40 +658,48 @@ func (l *Launcher) TrackedProcesses() []string {
 // exit within the grace period.
 //
 // A process whose identity cannot be verified is not stopped, unless the
-// caller asks for it explicitly with StopOptions.AllowUnverified.
-func (l *Launcher) Stop(ctx context.Context, name string, opts StopOptions) error {
+// caller asks for it explicitly with StopOptions.AllowUnverified. The result
+// reports whether the process was stopped.
+func (l *Launcher) Stop(ctx context.Context, name string, opts StopOptions) (StopResult, error) {
 	if l.pidStore == nil {
-		return errPIDStoreNotConfigured
+		return StopResultLeftUntouched, errPIDStoreNotConfigured
 	}
 	if l.pidStoreErr != nil {
-		return l.pidStoreErr
-	}
-	if err := l.pidStore.Stop(ctx, name, opts); err != nil {
-		return err
+		return StopResultLeftUntouched, l.pidStoreErr
 	}
 
-	l.mu.Lock()
-	delete(l.pids, name)
-	l.mu.Unlock()
+	result, err := l.pidStore.Stop(ctx, name, opts)
+	if err != nil {
+		return result, err
+	}
 
-	return nil
+	if result != StopResultLeftUntouched {
+		l.mu.Lock()
+		delete(l.pids, name)
+		l.mu.Unlock()
+	}
+
+	return result, nil
 }
 
 // StopAll stops all detached processes tracked by the launcher. The commands
 // are stopped in reverse dependency order, so a command is stopped before the
 // commands it depends on. The commands of one dependency level are stopped in
-// parallel.
-func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) error {
+// parallel. The number of processes that were left untouched is returned.
+func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) (int, error) {
 	if l.pidStore == nil {
-		return errPIDStoreNotConfigured
+		return 0, errPIDStoreNotConfigured
 	}
 	if l.pidStoreErr != nil {
-		return l.pidStoreErr
+		return 0, l.pidStoreErr
 	}
 
+	leftUntouched := 0
 	for _, group := range l.stopGroups() {
-		if err := l.pidStore.stopAll(ctx, group, opts); err != nil {
-			return err
+		notStopped, err := l.pidStore.stopAll(ctx, group, opts)
+		leftUntouched += notStopped
+		if err != nil {
+			return leftUntouched, err
 		}
 	}
 
@@ -662,7 +707,7 @@ func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) error {
 	l.pids = make(map[string]int)
 	l.mu.Unlock()
 
-	return nil
+	return leftUntouched, nil
 }
 
 // stopGroups returns the tracked processes, grouped by their dependency

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -681,4 +684,57 @@ func containsString(haystack []string, needle string) bool {
 	}
 
 	return false
+}
+
+// TestApi_Runner_StopUnverified verifies that a tracked process whose
+// identity cannot be verified is left untouched by Stop and is signaled only
+// when the caller asks for it explicitly, so the library never kills a
+// process it cannot prove it started.
+func TestApi_Runner_StopUnverified(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "pids.json")
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// An entry written by an older version of the tool: it carries no start
+	// time, so the identity of the process cannot be confirmed.
+	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
+	if err := os.WriteFile(pidFile, []byte(content), 0644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	var logs bytes.Buffer
+	runner := NewRunner(NewConfig(),
+		WithPIDStore(pidFile),
+		WithLogger(logger.New(logger.WithWriter(&logs))),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := runner.Stop(ctx, "legacy"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Fatal("Stop signaled a process whose identity cannot be verified")
+	}
+	if !strings.Contains(logs.String(), "cannot verify the process identity") {
+		t.Errorf("expected a warning about the unverified identity, got %q", logs.String())
+	}
+
+	if err := runner.StopUnverified(ctx, "legacy"); err != nil {
+		t.Fatalf("StopUnverified: %v", err)
+	}
+	if launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("StopUnverified did not stop the process")
+	}
+	if !strings.Contains(logs.String(), "cannot be verified, stopping it anyway") {
+		t.Errorf("expected a loud warning before the signal, got %q", logs.String())
+	}
 }

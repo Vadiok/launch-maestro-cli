@@ -31,3 +31,24 @@ make lint
 # or
 golangci-lint run ./...
 ```
+
+## Auto-fix Commands
+Some linting issues can be fixed automatically without manual code analysis.
+Prefer these before hand-fixing reported issues:
+
+```bash
+# Fix + format: runs enabled linters and applies formatters defined in config
+golangci-lint run --fix
+
+# Format only (no linters)
+golangci-lint fmt
+
+# Fix only specific linters
+golangci-lint run --enable-only=<linter> --fix
+```
+
+Notes:
+- `--fix` applies only fixes and formatters supported by the enabled linters/formatters; remaining issues still need manual fixes.
+- `--enable-only=<linter>` restricts the run to a single linter (useful to auto-fix e.g. `misspell` or `godot` without noise from others).
+- `golangci-lint fmt` applies formatters defined in the `formatters:` section of `.golangci.yml`. This project currently has no `formatters:` section, so `fmt` is a no-op until formatters (e.g. `gofmt`, `goimports`) are added there.
+- Review the diff after auto-fixing; do not blindly commit.

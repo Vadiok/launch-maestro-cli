@@ -52,7 +52,7 @@ commands:
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelStop()
 
-	if err := launch.Stop(stopCtx, "parent", StopOptions{}); err != nil {
+	if _, err := launch.Stop(stopCtx, "parent", StopOptions{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 

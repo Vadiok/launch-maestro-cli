@@ -11,7 +11,7 @@ Console utility for parallel command execution from YAML configuration. It launc
 - **Timeouts** — `timeout` for commands not running detached
 - **Environment variables** — support for `${VAR}` and `$VAR` in config
 - **Working directory** — `cwd` for each command
-- **Shell mode** — `shell: true` for pipelines and complex commands (the shell of the platform: `sh`/`bash` on Unix, `cmd.exe` on Windows)
+- **Shell mode** — `shell: true` for pipelines and complex commands (the documented shell of the platform: `/bin/sh` on Unix-like systems, `cmd.exe` on Windows; a command may name its own shell with `shell_path`)
 - **Detached mode** — `detach: true` (default) launches processes detached from terminal
 - **Strict config parsing** — unknown YAML fields are rejected; non-fatal problems are reported as warnings
 
@@ -160,11 +160,25 @@ The PID file records the start time of every process, so a PID that was
 reused by an unrelated process after the tracked one exited is never
 signaled.
 
+A process whose identity cannot be verified — for example an entry written by
+an older version of the tool, which carries no start time — is not signaled
+either: the warning is printed on standard error, the entry stays in the PID
+file, and the command is reported as *not* stopped. Pass `--force-unverified`
+to signal it anyway:
+
+```bash
+launch-maestro-cli stop -config config.yaml -name "my-app" --force-unverified
+```
+
+The override prints a loud warning before the signal, so it is never silent.
+
 Stopping a command that is not tracked is not an error: the warning is
 printed on standard error and the command exits with status 0. When
 `stop-all` finds no tracked process, it reports that there is nothing to
 stop and also exits with status 0. The success line on standard output is
-printed only when a process was stopped.
+printed only when a process was stopped; when some of the tracked processes
+were left untouched, `stop-all` reports how many of them were not stopped
+instead of claiming that all commands stopped.
 
 If the PID file cannot be parsed, the launch is refused and the file is left
 untouched, so that the processes it tracks are not orphaned. Fix or remove
@@ -251,7 +265,65 @@ permissions, since they may contain secrets in `env`.
 | `env` | map[string]string | | Environment variables |
 | `cwd` | string | | Working directory |
 | `detach` | bool | | Run in background (default `true`) |
-| `shell` | bool | | Run via shell (default `false`). The `cmd` field is passed to the shell as a raw command string, the `args` are quoted for the shell of the platform, so an argument with spaces stays a single word |
+| `shell` | bool | | Run via shell (default `false`). The `cmd` field is passed to the shell as a raw command string, so shell operators keep working; the `args` are encoded for the shell of the platform, so each of them reaches the command byte for byte (see [Shell mode](#shell-mode)) |
+| `shell_path` | string | | Shell used when `shell` is `true` (default: `/bin/sh` on Unix-like systems, `cmd.exe` on Windows). The choice is made per command. Has no effect when `shell` is `false` |
+
+### Shell mode
+
+With `shell: true` the `cmd` field is passed to the shell as a raw command
+string and is never quoted, so pipelines and the other operators keep working.
+The `args` are appended to that string, and each of them is encoded so that it
+reaches the command byte for byte.
+
+The shell is chosen per command:
+
+| Platform | Default shell | Flags |
+|----------|---------------|-------|
+| Linux, macOS, the other Unix-like systems | `/bin/sh` | `-c` |
+| Windows | `cmd.exe` | `/S /C` |
+
+The environment variable `SHELL` is never consulted: the shell of the login
+environment may be `fish`, `nushell` or `csh`, whose `-c` and quoting rules
+differ from POSIX, so one configuration would behave differently on two
+machines. A command that needs another shell names it with `shell_path`:
+
+```yaml
+commands:
+  - name: "with-bash"
+    cmd: "./my-app --flag"
+    shell: true
+    shell_path: "/bin/bash"
+
+  - name: "with-the-default"
+    cmd: "./my-app --flag"
+    shell: true
+```
+
+On Unix-like systems every argument is wrapped in single quotes, and a single
+quote inside it is written as `'\''`, so the shell neither expands nor
+interprets the argument.
+
+On Windows the argument is read by two parsers: the program reads the command
+line with the rules of `CommandLineToArgvW`, and `cmd.exe` reads it first. The
+encoding serves both: the argument is encoded with the rules of the C runtime
+(one pair of double quotes, `"` becomes `\"`, and the backslashes in front of a
+`"` are doubled), every metacharacter that `cmd.exe` would act on outside a
+quoted region (`&`, `|`, `<`, `>`, `^` and the newline) is escaped with `^`, and
+the whole payload is wrapped in one pair of double quotes and handed to
+`cmd.exe /S /C`.
+
+Two limitations remain on Windows:
+
+- `cmd.exe` expands a percent reference to a variable that is set, and no
+  quoting prevents it. When an argument contains such a reference and the
+  variable is set in the environment of the command, a warning that names the
+  command, the position of the argument and the reference itself (never the
+  text of the argument) is printed on standard error before the command
+  starts, and the run continues. A reference to a variable that is not set
+  reaches the command unchanged, and so does `!VAR!`, because the delayed
+  expansion of `cmd.exe` is off by default.
+- A `shell_path` that names another shell on Windows replaces `cmd.exe`, and
+  the arguments then follow the quoting rules of that shell.
 
 ### Environment variables
 
@@ -282,6 +354,11 @@ A file with several YAML documents is rejected: the configuration must be a
 single document. Every second document is rejected, also when it is empty or
 holds no commands at all. A `---` separator as the final line of the file is
 tolerated and does not count as a second document.
+
+The forms `${VAR:-default}` and `${VAR:?message}` are supported. Every other
+form, such as `${VAR:=default}` or `${VAR:+alternative}`, is not: it expands to
+an empty string and is reported as a warning that names the command and the
+form, so a configuration that relies on it does not fail silently.
 
 ### Health checks
 
@@ -346,6 +423,22 @@ In this example:
 1. `database` starts first
 2. Then `migrations` (waits for completion, since `detach: false`)
 3. `api-server` and `worker` start in parallel
+
+## Exit status
+
+| Code | Meaning |
+|------|---------|
+| `0` | The invocation did what it was asked to do: every command was started, every requested process was stopped (or was already gone, or was deliberately left untouched), a `stop` of an untracked command reported a warning, or `-version` printed the version |
+| `1` | An error was printed on standard error: an invalid or refused configuration, a command that failed to start or failed its health check, or an interrupted run |
+
+An interrupted run (`SIGINT` or `SIGTERM`) starts no further process: commands
+that were already running are stopped, and every command that was not started
+is named in the error and in a structured log entry, then the tool exits with
+status 1:
+
+```text
+Error: run interrupted: 2 commands were not started: api, web: context canceled
+```
 
 ## Docker
 

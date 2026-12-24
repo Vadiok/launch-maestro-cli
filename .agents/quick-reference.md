@@ -39,6 +39,7 @@ type Command struct {
     HealthCheck *HealthCheck      `yaml:"health_check,omitempty"`
     Detach      *bool             `yaml:"detach,omitempty"`  // default: true
     Shell       bool              `yaml:"shell,omitempty"`   // default: false
+    ShellPath   string            `yaml:"shell_path,omitempty"` // default: /bin/sh, cmd.exe on Windows
 }
 
 // DelaySeconds and TimeoutSeconds wrap time.Duration with YAML
@@ -53,6 +54,17 @@ type Command struct {
 | Change launch logic | `internal/launcher/launcher.go` |
 | Add logging | Use `logger.New()` → `log.Info/Error/...` |
 | New test | `*_test.go` in same package |
+
+## Behavior Contracts
+
+| Situation | Contract | Code |
+|-----------|----------|------|
+| Shell mode, Unix-like | `/bin/sh -c`, single-quoted arguments, `$SHELL` never consulted | `internal/config/shell_unix.go` |
+| Shell mode, Windows | `cmd.exe /S /C` with C-runtime argument encoding plus caret escaping, payload set as the raw `SysProcAttr.CmdLine` | `internal/config/shell_windows.go`, `internal/config/shell.go`, `internal/launcher/shellcmd_windows.go` |
+| Shell mode, percent references | warning naming the argument position and the reference before the start; the run continues | `internal/launcher/shellwarn.go` |
+| Stop of an unverifiable or reused process | nothing is signaled, the command is reported as not stopped | `internal/launcher/pidstore.go` |
+| `--force-unverified` / `StopUnverified` | signals after a loud warning | `internal/launcher/pidstore.go`, `cmd/launch-maestro-cli/main.go` |
+| Interrupted run | no process starts after the interruption, every skipped command is named once in the log and in the error, exit status 1 | `internal/launcher/launcher.go` |
 
 ## Test Patterns
 
