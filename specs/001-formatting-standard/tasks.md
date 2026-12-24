@@ -34,9 +34,9 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Purpose**: Confirm the configuration baseline the stories build on; change nothing.
 
-- [ ] T001 Verify `.golangci.yml` satisfies FR-001/FR-002 and record the result: `version: "2"`, `run.go: "1.27"`, `run.tests: true`, `formatters.enable` containing `gofumpt` and `goimports`, and `formatters.settings.goimports.local-prefixes` equal to `github.com/vadiok/launch-maestro-cli` (`data-model.md` FormattingStandard.schemaVersion, FormattingStandard.goVersion, FormattingStandard.lintTests, FormattingStandard.localImportPrefix)
-- [ ] T002 [P] Verify `.golangci.yml` formatter extras and exclusions against `data-model.md` FormattingStandard.gofumptExtras, FormattingStandard.importGroups and FormattingStandard.excludedPaths: `gci` sections `standard → default → prefix(module)` with `custom-order: true`, and exclusions covering `bin` and `vendor`
-- [ ] T003 [P] Verify `.editorconfig` and `.gitattributes` against `data-model.md` FormattingStandard.lineEnding, FormattingStandard.indent and FormattingStandard.finalNewline: LF for all text, tabs for `*.go` and Makefiles, two spaces for YAML/JSON/MD, `* text=auto eol=lf`
+- [X] T001 Verify `.golangci.yml` satisfies FR-001/FR-002 and record the result: `version: "2"`, `run.go: "1.27"`, `run.tests: true`, `formatters.enable` containing `gofumpt` and `goimports`, and `formatters.settings.goimports.local-prefixes` equal to `github.com/vadiok/launch-maestro-cli` (`data-model.md` FormattingStandard.schemaVersion, FormattingStandard.goVersion, FormattingStandard.lintTests, FormattingStandard.localImportPrefix)
+- [X] T002 [P] Verify `.golangci.yml` formatter extras and exclusions against `data-model.md` FormattingStandard.gofumptExtras, FormattingStandard.importGroups and FormattingStandard.excludedPaths: `gci` sections `standard → default → prefix(module)` with `custom-order: true`, and exclusions covering `bin` and `vendor`
+- [X] T003 [P] Verify `.editorconfig` and `.gitattributes` against `data-model.md` FormattingStandard.lineEnding, FormattingStandard.indent and FormattingStandard.finalNewline: LF for all text, tabs for `*.go` and Makefiles, two spaces for YAML/JSON/MD, `* text=auto eol=lf`
 
 **Checkpoint**: Baseline documented; no file modified.
 
@@ -48,9 +48,9 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **⚠️ CRITICAL**: `make fmt-check` currently fails on every run with `Error: unknown flag: --fast`; nothing downstream can be verified until this is fixed.
 
-- [ ] T004 Replace the `fmt-check` recipe in `Makefile` with `golangci-lint fmt --diff` so the target is formatting-only, non-mutating, and exits non-zero on deviation (FR-004; `data-model.md` FormattingStandard.localImportPrefix governs which configuration it reads)
-- [ ] T005 Update the `.PHONY` declaration and `help` output in `Makefile`: add `fmt` and `fmt-check`, and replace the stale "gofmt + goimports" label with an accurate description naming the configured formatters (FR-003, FR-013)
-- [ ] T006 Run `make fmt-check` on the clean tree and record the exit status (expected 0) as the baseline evidence for SC-002
+- [X] T004 Replace the `fmt-check` recipe in `Makefile` with `golangci-lint fmt --diff` so the target is formatting-only, non-mutating, and exits non-zero on deviation (FR-004; `data-model.md` FormattingStandard.localImportPrefix governs which configuration it reads)
+- [X] T005 Update the `.PHONY` declaration and `help` output in `Makefile`: add `fmt` and `fmt-check`, and replace the stale "gofmt + goimports" label with an accurate description naming the configured formatters (FR-003, FR-013)
+- [X] T006 Run `make fmt-check` on the clean tree and record the exit status (expected 0) as the baseline evidence for SC-002
 
 **Checkpoint**: `make fmt` and `make fmt-check` both behave correctly; the check no longer errors on a clean tree.
 
@@ -62,9 +62,9 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Independent Test**: On a clean tree `make fmt` changes nothing; with a formatting-only deviation both `make fmt-check` and `golangci-lint run` fail and name the file; `make fmt` restores compliance.
 
-- [ ] T007 [US1] Confirm the `fmt` target in `Makefile` is a no-op on the clean tree: run it, then `git status --porcelain`, and record an empty result as SC-002 evidence
-- [ ] T008 [US1] Execute quickstart scenario 2 as written in `specs/001-formatting-standard/quickstart.md`: introduce the import-group deviation in `internal/config/config.go`, capture `make fmt-check` and `golangci-lint run ./internal/config/` exit codes and messages, then discard the probe with `git checkout -- internal/config/config.go` (SC-001; `data-model.md` VerificationEvidence)
-- [ ] T009 [US1] Execute quickstart scenario 3 to prove the fixer restores compliance and the check then exits 0 (SC-001, SC-002)
+- [X] T007 [US1] Confirm the `fmt` target in `Makefile` is a no-op on the clean tree: run it, then `git status --porcelain`, and record an empty result as SC-002 evidence
+- [X] T008 [US1] Execute quickstart scenario 2 as written in `specs/001-formatting-standard/quickstart.md`: introduce the import-group deviation in `internal/config/config.go`, capture `make fmt-check` and `golangci-lint run ./internal/config/` exit codes and messages, then discard the probe with `git checkout -- internal/config/config.go` (SC-001; `data-model.md` VerificationEvidence)
+- [X] T009 [US1] Execute quickstart scenario 3 to prove the fixer restores compliance and the check then exits 0 (SC-001, SC-002)
 
 **Checkpoint**: US1 is independently verifiable with the two Make targets alone.
 
@@ -76,9 +76,9 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Independent Test**: A branch containing one unformatted file fails the lint job; the clean branch passes.
 
-- [ ] T010 [US2] Add a formatting-check step to the `lint` job in `.github/workflows/ci.yml`, running `make fmt-check` before the `golangci/golangci-lint-action@v9` step and named so the failure reads as a formatting failure (FR-006; pending confirmation of clarify Q3, whose alternative removes this step and relies on the action)
-- [ ] T011 [US2] Confirm the action's own formatter reporting still works alongside the new step by re-running quickstart scenario 4 and recording both exit codes (`golangci-lint run` already reports `File is not properly formatted (gci)`, verified in plan §Summary)
-- [ ] T012 [US2] Verify local and CI parity by running the formatting check through the pinned version `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 fmt --diff` and recording exit 0 on the clean tree (SC-001, FR-006)
+- [X] T010 [US2] Add a formatting-check step to the `lint` job in `.github/workflows/ci.yml`, running `make fmt-check` before the `golangci/golangci-lint-action@v9` step and named so the failure reads as a formatting failure (FR-006; pending confirmation of clarify Q3, whose alternative removes this step and relies on the action)
+- [X] T011 [US2] Confirm the action's own formatter reporting still works alongside the new step by re-running quickstart scenario 4 and recording both exit codes (`golangci-lint run` already reports `File is not properly formatted (gci)`, verified in plan §Summary)
+- [X] T012 [US2] Verify local and CI parity by running the formatting check through the pinned version `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 fmt --diff` and recording exit 0 on the clean tree (SC-001, FR-006)
 
 **Checkpoint**: CI enforcement is in place and attributable, with parity to the pinned toolchain.
 
@@ -90,8 +90,8 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Independent Test**: The change set has one tooling commit; a second commit appears only if the formatter changes files, and that commit touches Go sources only.
 
-- [ ] T013 [US3] Run `golangci-lint fmt` and decide the commit split: if it produces a diff, stage only those Go files for a separate reformat commit; if not, record `34b8bca "Auto formatter"` as the cited reformat commit in the PR description instead of creating an empty commit (FR-011; `data-model.md` ChangeSet.reformatCommit, ChangeSet.ordering)
-- [ ] T014 [US3] Confirm no test file is touched by either commit: `git diff --name-only -- '*_test.go'` must be empty, and `git show --stat` must show the tooling commit touching only `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md` (FR-012, SC-004; `data-model.md` ChangeSet.toolingCommit, ChangeSet.forbidden)
+- [X] T013 [US3] Run `golangci-lint fmt` and decide the commit split: if it produces a diff, stage only those Go files for a separate reformat commit; if not, record `34b8bca "Auto formatter"` as the cited reformat commit in the PR description instead of creating an empty commit (FR-011; `data-model.md` ChangeSet.reformatCommit, ChangeSet.ordering)
+- [X] T014 [US3] Confirm no test file is touched by either commit: `git diff --name-only -- '*_test.go'` must be empty, and `git show --stat` must show the tooling commit touching only `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md` (FR-012, SC-004; `data-model.md` ChangeSet.toolingCommit, ChangeSet.forbidden)
 
 **Checkpoint**: The change set is reviewable as intent plus consequence.
 
@@ -103,8 +103,8 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Independent Test**: A file added under an editor honouring the declared rules is stored with LF and the file type's indentation; untouched files do not change.
 
-- [ ] T015 [US4] Normalize only the three documentation files edited by this change (`README.md`, `AGENTS.md`, `.agents/linting-config.md`) for final newline and trailing whitespace, leaving every other non-Go file byte-identical (FR-010; clarify Q2 = C; `data-model.md` FormattingStandard.finalNewline)
-- [ ] T016 [US4] Verify the attributes take effect on a freshly added file: create a temporary file at the repository root, commit it locally, confirm `git ls-files --eol` reports `i/lf` for it, then remove it from history (SC-005)
+- [X] T015 [US4] Normalize only the three documentation files edited by this change (`README.md`, `AGENTS.md`, `.agents/linting-config.md`) for final newline and trailing whitespace, leaving every other non-Go file byte-identical (FR-010; clarify Q2 = C; `data-model.md` FormattingStandard.finalNewline)
+- [X] T016 [US4] Verify the attributes take effect on a freshly added file: create a temporary file at the repository root, commit it locally, confirm `git ls-files --eol` reports `i/lf` for it, then remove it from history (SC-005)
 
 **Checkpoint**: Line-ending and indentation rules are declared and demonstrably applied.
 
@@ -116,10 +116,10 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Independent Test**: Reading the docs yields no statement that contradicts `.golangci.yml`, `Makefile` or `ci.yml`.
 
-- [ ] T017 [P] [US5] Update the Development section of `README.md` to list `make fmt` and `make fmt-check` with accurate descriptions and name `.golangci.yml` as the authoritative configuration (FR-013, SC-006)
-- [ ] T018 [P] [US5] Update the Code Style section of `AGENTS.md` to replace "Use `gofmt` and `goimports`" with the enforced standard: `gofumpt`, `goimports` with the module path as local prefix, `gci` grouping, and the fact that `golangci-lint run` and CI fail on formatter findings (FR-014)
-- [ ] T019 [P] [US5] Rewrite the formatter guidance in `.agents/linting-config.md`: document the `formatters:` block, remove the false "no `formatters:` section, `fmt` is a no-op" claim at line 53, and describe `golangci-lint fmt`, `fmt --diff` and CI reporting (FR-014, FR-015)
-- [ ] T020 [US5] Execute quickstart scenario 6 to sweep for contradictions across all three documents and the `Makefile` help text, confirming the stale-claim grep returns nothing (SC-006)
+- [X] T017 [P] [US5] Update the Development section of `README.md` to list `make fmt` and `make fmt-check` with accurate descriptions and name `.golangci.yml` as the authoritative configuration (FR-013, SC-006)
+- [X] T018 [P] [US5] Update the Code Style section of `AGENTS.md` to replace "Use `gofmt` and `goimports`" with the enforced standard: `gofumpt`, `goimports` with the module path as local prefix, `gci` grouping, and the fact that `golangci-lint run` and CI fail on formatter findings (FR-014)
+- [X] T019 [P] [US5] Rewrite the formatter guidance in `.agents/linting-config.md`: document the `formatters:` block, remove the false "no `formatters:` section, `fmt` is a no-op" claim at line 53, and describe `golangci-lint fmt`, `fmt --diff` and CI reporting (FR-014, FR-015)
+- [X] T020 [US5] Execute quickstart scenario 6 to sweep for contradictions across all three documents and the `Makefile` help text, confirming the stale-claim grep returns nothing (SC-006)
 
 **Checkpoint**: Documentation and configuration agree.
 
@@ -129,10 +129,10 @@ Single Go module at the repository root; tooling configuration lives at the root
 
 **Purpose**: Final gate and evidence capture.
 
-- [ ] T021 Run the full local gate from the repository root: `make fmt && make vet && make test && make lint`, and record every exit status (constitution IV; `data-model.md` VerificationEvidence)
-- [ ] T022 Run `go test -race ./...` and record the pass count, confirming SC-003 with zero test-file edits
-- [ ] T023 [P] Re-run quickstart scenarios 1–8 end to end and append the observed exit codes to the PR description (SC-001 through SC-006)
-- [ ] T024 [P] Verify the documentation diff contains no non-ASCII artifacts and that new text is English-only (constitution II)
+- [X] T021 Run the full local gate from the repository root: `make fmt && make vet && make test && make lint`, and record every exit status (constitution IV; `data-model.md` VerificationEvidence)
+- [X] T022 Run `go test -race ./...` and record the pass count, confirming SC-003 with zero test-file edits
+- [X] T023 [P] Re-run quickstart scenarios 1–8 end to end and append the observed exit codes to the PR description (SC-001 through SC-006)
+- [X] T024 [P] Verify the documentation diff contains no non-ASCII artifacts and that new text is English-only (constitution II)
 
 ---
 
@@ -209,3 +209,48 @@ today).
 history, this task list is dominated by repair, wiring and proof tasks. That is intentional: the
 acceptance criteria are behavioral claims about existing tooling, and each one is closed by a recorded
 exit status rather than new code.
+
+---
+
+## Recorded Evidence
+
+Captured on 2026-12-24 from the repository root, `golangci-lint` 2.15.0 (the CI pin),
+Go 1.27.5, on the tooling commit `1ee37cd`.
+
+| Criterion | Command | Observation |
+|-----------|---------|-------------|
+| SC-002 | `make fmt` then `git status --porcelain` | exit 0, zero modified files |
+| SC-001 (fail) | probe: blank line removed after `"time"` in `internal/config/config.go`, then `make fmt-check` | `make` exit 2 (recipe exit 1); diff names `internal/config/config.go` |
+| SC-001 (fail) | same probe, `golangci-lint run ./internal/config/` | exit 1, `internal/config/config.go:15:1: File is not properly formatted (gci)` |
+| SC-001 (restore) | `make fmt` then `make fmt-check` | exit 0, 0 issues; tree clean |
+| SC-001 / FR-006 | pinned `go run ...@v2.15.0 fmt --diff` | exit 0 on the clean tree (local/CI parity) |
+| SC-003 | `make fmt && make vet && make test && make lint` | 0 / 0 / 0 / 0; 393 passing cases, `0 issues` |
+| SC-003 | `go test -race ./...` | exit 0, all five packages `ok`; `git diff --name-only -- '*_test.go'` empty |
+| SC-004 | `git show --stat --oneline HEAD` | `1ee37cd` touches `Makefile`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `.agents/linting-config.md` only; zero `*_test.go`. `golangci-lint fmt` produced no diff, so no reformat commit; `34b8bca` is cited instead |
+| SC-005 | CRLF probe file added, committed, `git ls-files --eol` | `i/lf  w/crlf  attr/text=auto eol=lf`; probe removed from history afterwards |
+| SC-006 | `grep -n -i "no formatters\|gofmt + goimports"` across the three docs and `Makefile` | exit 1 (no matches) |
+
+---
+
+## Phase 9: Convergence
+
+**Purpose**: Close the gaps found by `/speckit.converge` between the specification, plan and
+completed tasks and the current codebase. Ordered by severity; completing these is the job of
+`/speckit.implement`.
+
+- [X] T025 Correct the stale formatter note in `.agents/skills/autofix-lint.md:25`, which still claims the project has no `formatters:` section and that `fmt` is a no-op: describe `golangci-lint fmt` as applying the configured `gofumpt`, `goimports` and `gci` formatters, and `golangci-lint fmt --diff` as the non-mutating check per FR-015 (contradicts)
+- [X] T026 Replace the "gofmt + goimports" label on `make fmt` in `.agents/development-setup.md:39` with the enforced formatter set and add `make fmt-check` to that command list, matching `Makefile:17-18` per FR-014 (contradicts)
+- [X] T027 Add the formatting gate to the "CI Pipeline" list and the pre-commit checklist in `.agents/development-setup.md:60-69`, so the lint job's `make fmt-check` step (`.github/workflows/ci.yml:59-62`) is documented as a required check per FR-014 (partial)
+- [X] T028 Update the editor setup in `.agents/development-setup.md:75-88` so the recommended format-on-save configuration applies the enforced standard (`gofumpt`, `goimports` with the module prefix, `gci` grouping) instead of `"go.formatTool": "goimports"` alone per FR-014 (partial)
+- [X] T029 Remove or replace the reference to `make install-tools` in `.agents/development-setup.md:11`, which does not exist in `Makefile`, so the setup guide documents only real targets per FR-014 (contradicts)
+- [X] T030 Make the `fmt` and `fmt-check` recipes in `Makefile` report a clear, actionable message when `golangci-lint` is not on `PATH`, instead of failing with a bare "No such file or directory" in the shell's locale per the missing-toolchain edge case in spec.md (partial)
+- [X] T031 Draft the PR description for this change set: cite the tooling commit `1ee37cd`, cite `34b8bca "Auto formatter"` as the reformat commit (`golangci-lint fmt` produced no diff), and include the exit codes recorded in the Recorded Evidence table per T013 and T023 (missing)
+
+---
+
+## Phase 10: Convergence
+
+**Purpose**: Close the single gap left after the Phase 9 work. Completing this is the job of
+`/speckit.implement`.
+
+- [X] T032 Squash the follow-up commit `281021e` (agent-doc alignment plus the `Makefile` toolchain guard) into the tooling commit `1ee37cd`, keeping the spec-only commits `70cedda` and `583a9bb` separate, so the change set is exactly one tooling commit plus the cited reformat commit `34b8bca` as required by SC-004 (partial)
