@@ -542,7 +542,7 @@ func (c *Config) Save(path string) error {
 	}
 
 	dir := filepath.Dir(absPath)
-	if err = os.MkdirAll(dir, 0750); err != nil {
+	if err = os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("failed to create directories %s: %w", dir, err)
 	}
 
@@ -562,7 +562,7 @@ func (c *Config) Save(path string) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp config file %s: %w", tmpName, err)
 	}
-	if err := os.Chmod(tmpName, 0600); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return fmt.Errorf("failed to set permissions on %s: %w", tmpName, err)
 	}
 	if err := os.Rename(tmpName, absPath); err != nil {

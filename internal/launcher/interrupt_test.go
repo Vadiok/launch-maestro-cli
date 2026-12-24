@@ -16,11 +16,11 @@ import (
 // interruptedRun starts the run of the given configuration, waits until the
 // named command is started, cancels the context and returns the error of the
 // run together with the captured log.
-func interruptedRun(t *testing.T, yamlContent string, startedName string) (string, error) {
+func interruptedRun(t *testing.T, yamlContent, startedName string) (string, error) {
 	t.Helper()
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -161,7 +161,7 @@ func cancelledRun(t *testing.T, yamlContent string, pause time.Duration) (string
 	t.Helper()
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

@@ -67,7 +67,8 @@ func killProcessTree(pid int, force bool) error {
 func killWindows(pid int) error {
 	h, err := windows.OpenProcess(
 		windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
-		false, uint32(pid))
+		false, uint32(pid),
+	)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return os.ErrProcessDone

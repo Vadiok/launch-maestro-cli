@@ -1,4 +1,5 @@
 version: "2"
+
 linters:
   enable:
     - asasalint
@@ -141,6 +142,30 @@ linters:
       case:
         rules:
           yaml: snake
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+    - gci
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/vadiok/launch-maestro-cli
+    gofumpt:
+      extra:
+        group-params: true
+        clothe-returns: true
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/vadiok/launch-maestro-cli)
+      custom-order: true
+  exclusions:
+    generated: lax
+    paths:
+      - bin
+      - vendor
 run:
   go: "1.27"
   timeout: 5m

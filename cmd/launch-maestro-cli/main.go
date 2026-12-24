@@ -254,7 +254,7 @@ func addCmd(args []string, globalConfigPath string) error {
 	return nil
 }
 
-func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, shellPath string, envStr, cwd, dependsOnStr string) (*config.Command, error) {
+func buildCommand(name, cmdStr, argsStr, delayStr, timeoutStr string, detach, shell bool, shellPath, envStr, cwd, dependsOnStr string) (*config.Command, error) {
 	var delay time.Duration
 	if delayStr != "" {
 		duration, err := config.ParseDurationSeconds(delayStr)

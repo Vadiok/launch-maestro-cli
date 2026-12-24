@@ -23,7 +23,7 @@ func launchTestFixture(t *testing.T, yamlContent string) (*Launcher, context.Con
 
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -137,7 +137,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -204,7 +204,7 @@ commands:
 func TestLauncher_LaunchAll_WithCWD(t *testing.T) {
 	tmpDir := t.TempDir()
 	subDir := filepath.Join(tmpDir, "subdir")
-	if err := os.Mkdir(subDir, 0755); err != nil {
+	if err := os.Mkdir(subDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
@@ -216,7 +216,7 @@ commands:
     detach: true
 `
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -305,7 +305,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -472,7 +472,7 @@ commands:
     args: ["100"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -483,7 +483,7 @@ commands:
 
 	// A store that holds the JSON value null must not stop the launch.
 	pidFile := filepath.Join(tmpDir, "pids.json")
-	if err := os.WriteFile(pidFile, []byte("null"), 0644); err != nil {
+	if err := os.WriteFile(pidFile, []byte("null"), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 
@@ -645,7 +645,7 @@ commands:
     args: ["100"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -752,7 +752,7 @@ commands:
 func TestLauncher_LaunchAll_CorruptPIDStore(t *testing.T) {
 	tmpDir := t.TempDir()
 	pidFile := filepath.Join(tmpDir, "pids.json")
-	if err := os.WriteFile(pidFile, []byte("not json"), 0644); err != nil {
+	if err := os.WriteFile(pidFile, []byte("not json"), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 
@@ -803,7 +803,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -852,7 +852,7 @@ commands:
     args: ["100"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

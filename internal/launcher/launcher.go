@@ -537,7 +537,7 @@ func healthCheckContext(ctx context.Context, timeout time.Duration) (context.Con
 
 // healthCheckResult returns the error that ends the health check, or nil when
 // the next probe may be started.
-func healthCheckResult(ctx context.Context, healthCtx context.Context) error {
+func healthCheckResult(ctx, healthCtx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

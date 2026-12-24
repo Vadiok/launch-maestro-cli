@@ -27,7 +27,7 @@ commands:
     args: ["-c", "sleep 300 & sleep 300 & wait"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -89,7 +89,7 @@ commands:
       interval: 0.05
       timeout: 0.5
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

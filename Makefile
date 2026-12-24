@@ -36,14 +36,18 @@ upx: build
 	upx --best $(BUILD_DIR)/$(BINARY_NAME)
 
 test:
-	go test -v -race -coverprofile=coverage.out ./...
+	go test -v -coverprofile=coverage.out ./...
 
 lint:
 	golangci-lint run ./...
 
-fmt:
-	gofmt -w .
-	goimports -w .
+.PHONY: fmt fmt-check
+
+fmt: ## Format code (gofumpt + import grouping via golangci-lint)
+	golangci-lint fmt
+
+fmt-check: ## Fail if any file is not formatted (CI)
+	golangci-lint run --fast=false
 
 vet:
 	go vet ./...

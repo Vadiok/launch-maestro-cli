@@ -82,7 +82,7 @@ commands:
     detach: true
     delay: 1e10
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -324,7 +324,7 @@ commands:
     detach: true
     delay: 1e10
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -422,7 +422,7 @@ func TestStopAllCmd_NothingTracked(t *testing.T) {
 func TestStopCmd_BrokenPIDStore(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 	pidFile := configPath + ".pids.json"
-	if err := os.WriteFile(pidFile, []byte("not json"), 0644); err != nil {
+	if err := os.WriteFile(pidFile, []byte("not json"), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 
@@ -504,7 +504,7 @@ func TestRemoveCmd_RemovesCommand(t *testing.T) {
 // commands of the configuration.
 func TestListCmd_ListsCommands(t *testing.T) {
 	emptyPath := filepath.Join(t.TempDir(), "empty.yaml")
-	if err := os.WriteFile(emptyPath, []byte("commands: []\n"), 0644); err != nil {
+	if err := os.WriteFile(emptyPath, []byte("commands: []\n"), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	stdout, _ := captureOutput(t, func() {
@@ -570,7 +570,7 @@ func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 	pidFile := configPath + ".pids.json"
 	content := `{"gone":{"pid":` + strconv.Itoa(deadPID(t)) + `}}`
-	if err := os.WriteFile(pidFile, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 
@@ -605,7 +605,7 @@ commands:
     env:
       TOKEN: "${MISSING_TOKEN}"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -623,7 +623,7 @@ commands:
 
 	// A configuration that is not valid is refused.
 	invalidPath := filepath.Join(t.TempDir(), "invalid.yaml")
-	if err := os.WriteFile(invalidPath, []byte("commands:\n  - name: \"\"\n    cmd: \"echo\"\n"), 0644); err != nil {
+	if err := os.WriteFile(invalidPath, []byte("commands:\n  - name: \"\"\n    cmd: \"echo\"\n"), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	if err := validateCmd([]string{"-config", invalidPath}, ""); err == nil {
@@ -839,7 +839,7 @@ commands:
     args: ["100"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -852,7 +852,7 @@ func writeEmptyConfig(t *testing.T) string {
 	t.Helper()
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(configPath, []byte("commands: []\n"), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte("commands: []\n"), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -873,7 +873,7 @@ commands:
     detach: true
     delay: 1e10
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -926,7 +926,7 @@ func writeLegacyPIDStore(t *testing.T, configPath string) *exec.Cmd {
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 
 	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
-	if err := os.WriteFile(configPath+".pids.json", []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath+".pids.json", []byte(content), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 

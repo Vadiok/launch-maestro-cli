@@ -80,7 +80,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -106,7 +106,7 @@ func TestLoad_MissingConfigFile(t *testing.T) {
 func TestLoad_InvalidYAML(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("invalid: yaml: ["), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte("invalid: yaml: ["), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -123,7 +123,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -140,7 +140,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -160,7 +160,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -179,7 +179,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -198,7 +198,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -220,7 +220,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -244,7 +244,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -295,7 +295,7 @@ func checkSecondsUnmarshal[T interface{ UnmarshalYAML(node *yaml.Node) error }](
 	for _, testCase := range cases {
 		target := newTarget()
 		node := &yaml.Node{Kind: yaml.ScalarNode, Value: testCase.input}
-		if err := target.UnmarshalYAML(node); (testCase.wantErr) == (err == nil) {
+		if err := target.UnmarshalYAML(node); testCase.wantErr == (err == nil) {
 			if err == nil {
 				t.Errorf("input %q: expected error, got nil", testCase.input)
 			} else {
@@ -363,7 +363,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -449,7 +449,7 @@ commands:
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(configPath, []byte(testCase.yaml), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(testCase.yaml), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -500,7 +500,7 @@ commands:
   - name: "second"
     cmd: "app2"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -570,7 +570,7 @@ commands:
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(testCase.content), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -617,7 +617,7 @@ commands:
 		for _, testCase := range tests {
 			t.Run(loader.name+"/"+testCase.name, func(t *testing.T) {
 				configPath := filepath.Join(t.TempDir(), "config.yaml")
-				if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+				if err := os.WriteFile(configPath, []byte(testCase.content), 0o644); err != nil {
 					t.Fatalf("write config: %v", err)
 				}
 
@@ -667,7 +667,7 @@ commands:
   - name: "first"
     cmd: "app1"
     ` + testCase.setting + ": " + testCase.value + "\n"
-			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -698,7 +698,7 @@ commands:
     cmd: "app2"
     timeout: 1e10
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -764,7 +764,7 @@ commands:
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(configPath, []byte(testCase.content), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(testCase.content), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -806,7 +806,7 @@ commands:
   - name: "first"
     cmd: "app1"
     ` + testCase.settings + "\n"
-			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -848,7 +848,7 @@ commands:
   - name: "first"
     cmd: "app1"
     ` + testCase.settings + "\n"
-			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -877,7 +877,7 @@ commands:
       PORT: "8080"
       URL: "http://$HOST:$PORT"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -911,7 +911,7 @@ commands:
     cmd: "app"
     args: ["--port", "${TEST_MISSING_PORT}"]
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -938,7 +938,7 @@ commands:
     cmd: "app"
     args: ["${TEST_UNSUPPORTED:=x}", "${TEST_UNSUPPORTED:=x}", "${TEST_OTHER:+y}"]
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -966,7 +966,7 @@ commands:
     cmd: "app"
     args: ["--port", "${TEST_REQUIRED_PORT:?the port is required}"]
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -990,7 +990,7 @@ commands:
     env:
       TEST_PATH: "/opt/bin:$TEST_PATH"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1013,7 +1013,7 @@ commands:
       A: "$B"
       B: "$A"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1035,7 +1035,7 @@ commands:
     timeout:
       a: b
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1213,7 +1213,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1434,7 +1434,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1505,7 +1505,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1586,7 +1586,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1615,7 +1615,7 @@ func TestSave_CreatesParentDirectoriesAndRestrictsPermissions(t *testing.T) {
 	if info.IsDir() {
 		t.Error("expected a file, got a directory")
 	}
-	if info.Mode().Perm() != 0600 {
+	if info.Mode().Perm() != 0o600 {
 		t.Errorf("permissions: got %o, want 0600", info.Mode().Perm())
 	}
 
@@ -1674,7 +1674,7 @@ func assertWarningTable(t *testing.T, prefix, wantText string, cases []warningCa
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(configPath, []byte(prefix+testCase.line), 0644); err != nil {
+			if err := os.WriteFile(configPath, []byte(prefix+testCase.line), 0o644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -1705,7 +1705,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1739,7 +1739,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -1767,7 +1767,7 @@ commands:
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

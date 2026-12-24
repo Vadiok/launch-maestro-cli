@@ -30,7 +30,7 @@ commands:
     args: ["1"]
     detach: true
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -66,7 +66,7 @@ commands:
     args: ["1"]
     delay: 1e10
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -598,7 +598,7 @@ commands:
     env:
       TOKEN: "${APP_TOKEN}"
 `
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -706,7 +706,7 @@ func TestApi_Runner_StopUnverified(t *testing.T) {
 	// An entry written by an older version of the tool: it carries no start
 	// time, so the identity of the process cannot be confirmed.
 	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
-	if err := os.WriteFile(pidFile, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
 

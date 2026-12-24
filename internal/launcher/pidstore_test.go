@@ -32,7 +32,7 @@ func TestPIDStore_Load_MissingFile(t *testing.T) {
 
 func TestPIDStore_Load_EmptyFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
-	if err := os.WriteFile(path, nil, 0644); err != nil {
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -47,7 +47,7 @@ func TestPIDStore_Load_EmptyFile(t *testing.T) {
 
 func TestPIDStore_Load_NullFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
-	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("null"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -76,7 +76,7 @@ func TestPIDStore_Load_NullFile(t *testing.T) {
 
 func TestPIDStore_Put_NullFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
-	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("null"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -107,7 +107,7 @@ func TestPIDStore_Put_NullFile(t *testing.T) {
 func TestPIDStore_Load_NullEntry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := `{"dropped":null,"kept":{"pid":123}}`
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -144,7 +144,7 @@ func TestPIDStore_Load_NullFileKeepsKnownEntries(t *testing.T) {
 		t.Fatal("expected the recorded process to be tracked before the unusable load")
 	}
 
-	if err := os.WriteFile(path, []byte("null"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("null"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	if err := store.Load(); err != nil {
@@ -165,7 +165,7 @@ func TestPIDStore_Load_NullFileKeepsKnownEntries(t *testing.T) {
 func TestPIDStore_Load_NullEntryKeepsKnownEntries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := `{"dropped":null}`
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -240,7 +240,7 @@ func assertPIDStorePersisted(t *testing.T, path string, expected map[string]int)
 
 func TestPIDStore_Load_CorruptFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
-	if err := os.WriteFile(path, []byte("not json"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("not json"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -254,7 +254,7 @@ func TestPIDStore_Load_CorruptFile(t *testing.T) {
 func TestPIDStore_Load_LegacyFormat(t *testing.T) {
 	// Older versions stored the PIDs without the start time of the process.
 	path := filepath.Join(t.TempDir(), "pids.json")
-	if err := os.WriteFile(path, []byte(`{"first":123,"second":456}`), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(`{"first":123,"second":456}`), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -275,7 +275,7 @@ func TestPIDStore_Load_LegacyAndNullEntries(t *testing.T) {
 	// without a process identity.
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := `{"legacy":123,"current":{"pid":456},"dropped":null}`
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -313,7 +313,7 @@ func TestPIDStore_Stop_PIDReused(t *testing.T) {
 	// reused by an unrelated process.
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := fmt.Sprintf(`{"reused":{"pid":%d,"startTime":1}}`, cmd.Process.Pid)
-	if writeErr := os.WriteFile(path, []byte(content), 0644); writeErr != nil {
+	if writeErr := os.WriteFile(path, []byte(content), 0o644); writeErr != nil {
 		t.Fatalf("write pid store: %v", writeErr)
 	}
 
@@ -457,7 +457,7 @@ func TestPIDStore_ConcurrentStores(t *testing.T) {
 	}
 
 	for rep := range repetitionCount {
-		if err := os.WriteFile(path, nil, 0644); err != nil {
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
 			t.Fatalf("clear store file: %v", err)
 		}
 
@@ -504,7 +504,7 @@ func TestPIDStore_CannotLockWarnsAndWrites(t *testing.T) {
 	// file itself can still be written.
 	tmpDir := t.TempDir()
 	lockPath := filepath.Join(tmpDir, "pids.json.lock")
-	if err := os.WriteFile(lockPath, nil, 0444); err != nil {
+	if err := os.WriteFile(lockPath, nil, 0o444); err != nil {
 		t.Fatalf("create lock file: %v", err)
 	}
 
@@ -631,7 +631,7 @@ func TestPIDStore_Stop_UnverifiableEntry(t *testing.T) {
 	// An entry written by an older version of the tool: it carries no start
 	// time, so the identity of the process cannot be confirmed.
 	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
-	if writeErr := os.WriteFile(path, []byte(content), 0644); writeErr != nil {
+	if writeErr := os.WriteFile(path, []byte(content), 0o644); writeErr != nil {
 		t.Fatalf("write pid store: %v", writeErr)
 	}
 
@@ -674,7 +674,7 @@ func TestPIDStore_Stop_AllowUnverified(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
-	if writeErr := os.WriteFile(path, []byte(content), 0644); writeErr != nil {
+	if writeErr := os.WriteFile(path, []byte(content), 0o644); writeErr != nil {
 		t.Fatalf("write pid store: %v", writeErr)
 	}
 

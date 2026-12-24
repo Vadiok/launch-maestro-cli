@@ -213,7 +213,7 @@ func parseBracedReference(text string) envReference {
 // parseDefaultReference parses the reference of the form ${VAR:-default}. The
 // default may contain further references, so the closing brace of the
 // reference is the one that balances them.
-func parseDefaultReference(text string, name string, prefixLength int) envReference {
+func parseDefaultReference(text, name string, prefixLength int) envReference {
 	operandStart := prefixLength + 2
 	end := findReferenceEnd(text[operandStart:])
 	if end < 0 {
@@ -231,7 +231,7 @@ func parseDefaultReference(text string, name string, prefixLength int) envRefere
 
 // parseRequiredReference parses the reference of the form ${VAR:?message}. The
 // message is used verbatim, so it ends at the first closing brace.
-func parseRequiredReference(text string, name string, prefixLength int) envReference {
+func parseRequiredReference(text, name string, prefixLength int) envReference {
 	operandStart := prefixLength + 2
 	end := strings.IndexByte(text[operandStart:], '}')
 	if end < 0 {
@@ -250,7 +250,7 @@ func parseRequiredReference(text string, name string, prefixLength int) envRefer
 // unsupportedReference builds the reference of a form that the expander does
 // not support. The raw text of the reference reaches to the closing brace
 // that balances the nested references.
-func unsupportedReference(text string, name string) envReference {
+func unsupportedReference(text, name string) envReference {
 	end := findReferenceEnd(text[2:])
 	length := len(text)
 	if end >= 0 {
