@@ -351,3 +351,12 @@ With multiple developers, and only where the files do not overlap:
 - [X] T065 Add default-shell tests: `/bin/sh` is used instead of `$SHELL`, a per-command `shell_path` overrides the default, and two commands in one config may name different shells (FR-015/FR-016 / T035) (missing)
 - [X] T066 Report stop outcomes truthfully: a process left untouched because its identity is unverifiable (no override) or because its PID was reused must be reported as not stopped, not as "stopped" (FR-005) (contradicts)
 - [X] T067 Update `.agents/to-do/BUGS.md` to describe the actual resolved state of BUG-5/BUG-7 etc., keeping BUG-1, BUG-2, BUG-3, R1–R21 and F1–F30 untouched (FR-023 / T051) (contradicts)
+
+## Phase 11: Convergence
+
+- [ ] T068 Quote a Windows argument that carries an embedded double quote but no space or tab, so that `cmd.exe` and `CommandLineToArgvW` cannot strip or re-split it, and add table cases plus a Windows-only case for such an argument to the encoder and byte-for-byte checks (FR-007/FR-021 / SC-005 / T021/T028) (partial)
+- [ ] T069 Reconcile the delivery form of the feature with FR-024: the working tree is clean and the changes are committed and pushed as `df33b03`, while the requirement demands they stay uncommitted — restore the uncommitted form or record the deviation (FR-024 / T054/T062) (contradicts)
+- [ ] T070 Document in README.md which identity check each platform uses (pidfd on Linux, process handle on Windows, start-time comparison elsewhere) and the residual window that the comparison leaves on platforms without a non-recyclable handle (FR-004 / SC-008 / T046) (partial)
+- [ ] T071 Run the concurrency check of SC-002 for the 100 consecutive repetitions it requires instead of the reduced count, and record the result (SC-002 / T008) (partial)
+- [ ] T072 Report a percent reference to a variable that is set to an empty value, which `cmd.exe` still expands, and add a case for it (FR-025 / T026) (partial)
+- [ ] T073 Review the unrequested additions that no requirement asks for — the new `.agents/skills/autofix-lint.md` and the "Auto-fix Commands" section of `.agents/linting-config.md` — and justify or drop them (FR-022 / T046-T049) (unrequested)
