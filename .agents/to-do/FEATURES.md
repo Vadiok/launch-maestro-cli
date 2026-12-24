@@ -1,163 +1,278 @@
-# Feature Backlog — launch-maestro-cli
+# FEATURES.md — Enhancements, hardening and tooling improvements
 
-Priority: **P1** (high value / unblocks others) · **P2** (useful) · **P3** (nice to have).
+Reviewed: `main` @ `4cb0f62` (2026-12-24).
+Scope: everything that is not a defect — new capabilities, API/UX improvements,
+CI/release/Docker work and refactors. Defects live in `BUGS.md`.
 
----
+## How to work with this file
 
-## Process management
+- One task = one branch = one PR unless noted otherwise.
+- A task is done only when every checkbox is ticked.
+- Global definition of done: `make test`, `make lint`, `go test -race ./...` green;
+  Windows/macOS cross-builds compile; README/docs updated for user-visible changes.
 
-### F1. Reverse-topological, parallel `stop-all` — P1
-Stop dependents before their dependencies, concurrently with a bounded grace
-period. (Also fixes B12.) Requires the config's dependency graph at stop time.
-
-### F2. PID identity & richer store metadata — P1
-Persist start time / cmdline / config hash alongside each PID (versioned JSON
-schema). Enables safe PID-reuse checks (B2) and a much more informative `status`.
-
-### F3. Double-launch protection & `restart` — P1
-Detect already-running commands on `run` (B5); add `restart` (stop + run) and
-`--force`/`--restart` flags.
-
-### F4. Process supervision / restart policy — P2
-Per-command `restart: on-failure|always|no` with `max_retries` and backoff,
-turning the launcher into a lightweight supervisor for non-detached commands.
-
-### F5. Per-command log capture — P2
-Detached processes currently get `/dev/null` stdio. Add optional `log_file` per
-command and a `logs` subcommand to tail them.
-
-### F6. Health-check enhancements — P2
-Per-probe timeout (B1), `initial_delay`, exponential backoff, and built-in probe
-types (`tcp: host:port`, `http: url`) in addition to command probes.
-
-### F7. Global fail-fast mode — P2
-`--fail-fast` cancels sibling launches on the first failure (today only the failed
-command's dependents are skipped).
+Priority: **High** — do first, unblocks verification of other work; **Medium** —
+clear user/consumer value; **Low** — polish and hygiene.
 
 ---
 
-## CLI / UX
+## FEA-01 · High · Run tests on Windows and macOS in CI
 
-### F8. `--log-level` and `--log-format` flags — P1
-The logger already supports level/format/fields; expose them on the CLI for
-debugging (`--log-level debug --log-format text`).
+**Area:** `.github/workflows/ci.yml`.
 
-### F9. Machine-readable output — P2
-`status --json`, `list --json`, and `validate --json` for scripting and GUIs.
+**Problem.** Tests run only on `ubuntu-latest`, while the riskiest code is
+platform-specific: `taskkill` trees, `cmd.exe` / `CommandLineToArgvW` quoting,
+darwin sysctl start time. Windows-tagged tests never execute anywhere in CI;
+cross-build only compiles.
 
-### F10. `--dry-run` execution plan — P2
-Print the resolved topological order, delays and health checks without launching.
-
-### F11. `add` support for health checks & better `--env` parsing — P2
-`--health-check`, `--health-interval`, `--health-timeout` flags; shell-like parsing
-for `--env` so values may contain commas.
-
-### F12. Config ergonomics — P3
-`edit` subcommand, `--cascade` preview, and `init` templates (e.g. a sample
-database→migrations→api stack).
+**Acceptance checklist**
+- [ ] Test job uses a matrix: `ubuntu-latest`, `macos-latest`, `windows-latest`.
+- [ ] Windows-tagged tests (`shell_windows_test.go`, `shellcmd_windows_test.go`, …) actually run and pass.
+- [ ] `-race` enabled where supported; documented where it is not.
+- [ ] Module/build caching works on all three OSes; total CI time stays reasonable.
+- [ ] A deliberately failing platform-specific test is caught by the matrix (one-off verification).
 
 ---
 
-## Public API (`api/`)
+## FEA-02 · High · Release workflow: test gate, UPX decision, provenance
 
-### F13. Complete the API surface for GUI consumers — P1
-- `HealthCheck` type alias (B7) and `LoadConfigRaw` edit-mode loader (B8).
-- `Status()` / `IsRunning(name)` backed by the PID store.
-- `Validate` returning warnings, `Order` preview (exists) plus a `Plan` struct.
-- Runner lifecycle (`Close`), and start/stop/health event callbacks (partly present).
+**Area:** `.github/workflows/release.yml`, `Makefile` (release targets).
 
-### F14. Config immutability & concurrency guarantees — P2
-Document/ensure the runner's deep copy (present) and make `PIDStore` safe for
-concurrent use (B10) so a GUI can edit and run simultaneously.
+**Problem.** The release workflow runs no tests or lint on the tag — only the
+local `make release` does, and a tag can be pushed directly. UPX `--best` on Linux
+binaries frequently triggers antivirus false positives. Checksums exist (good),
+but there is no build provenance.
 
----
-
-## Platform
-
-### F15. Windows process-tree management — P1
-Job Objects to kill a whole process tree on stop/timeout (B3 on Windows), and
-`GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` for graceful shutdown where possible.
-
-### F16. Windows shell mode — P2
-`cmd /C` / `powershell -Command` selection and proper arg quoting (B6).
-
-### F17. Restore macOS / Windows test coverage — P1
-macOS tests were removed from CI; the darwin runtime path is now compile-only.
-Re-add macOS (and ideally Windows) test runners, non-blocking or scheduled, so
-signal/session semantics are actually exercised.
+**Acceptance checklist**
+- [ ] Tests + lint run on tag push (reusable workflow shared with CI, or a gate job before build).
+- [ ] UPX removed or made opt-in via an explicit workflow input; decision recorded in the workflow/README.
+- [ ] `actions/attest-build-provenance` (or equivalent) added for the released artifacts.
+- [ ] Checksum generation preserved; release notes/instructions updated.
+- [ ] Dry-run verified (test tag or `act`): gate fails on a broken test, artifacts attest on success.
 
 ---
 
-## Config
+## FEA-03 · Medium · Complete the public `api` surface for the GUI use case
 
-### F18. Smarter environment expansion — P2
-`${VAR:-default}`, `${VAR:?error}`, cross-references within a command's `env`,
-and warnings for unset variables (B19).
+**Area:** `api/api.go`, `api/api_test.go`.
 
-### F19. Comment-preserving YAML edits — P3
-`add`/`remove` currently drop comments and formatting (yaml.v3 marshal). Round-trip
-via `yaml.Node` to preserve user comments.
+**Problem.** External consumers (the stated Wails GUI goal) cannot query process
+status: the CLI reaches into `launcher.NewPIDStore` directly, which is internal.
+`api.Validate` discards warnings and its doc points consumers to `internal/config`,
+which they cannot import. `Runner.Stop` / `StopAll` discard `StopResult`, so callers
+cannot distinguish "stopped" from "left untouched".
 
-### F20. Config composition — P3
-`include:` / profiles / overlays for sharing common command definitions across
-environments.
-
----
-
-## Observability & integrations
-
-### F21. Metrics and events — P3
-Optional Prometheus metrics (launch counts, failures, durations) and a structured
-event stream for GUIs.
-
-### F22. Docker usage guidance / supervisor mode — P2
-Document that detached children die when the ENTRYPOINT exits; provide a
-`--foreground`/supervisor mode that keeps the container alive while children run,
-and inject version ldflags into the image (B17).
-
-### F23. TUI / Wails GUI — P3
-An interactive terminal UI or a Wails desktop app built on the `api` package
-(progress, start/stop buttons, live status).
+**Acceptance checklist**
+- [ ] `Runner.Status()` (tracked entries with running/stopped state) and `Runner.Running()` added, without exposing internal packages.
+- [ ] Stop/StopAll return an api-level result type (stopped / gone / left-untouched counts).
+- [ ] Warnings are obtainable: `ValidateWithWarnings` or a changed `Validate` signature (breaking change documented).
+- [ ] Doc comments no longer reference `internal/...` for external consumers.
+- [ ] Tests cover the new methods; a compile-only example demonstrates usage from outside the module.
+- [ ] README/api docs updated.
 
 ---
 
-## CI / CD & release
+## FEA-04 · Medium · Configurable logging and a single warning stream
 
-### F24. Proactive, reproducible security scanning — P1
-Pin `govulncheck`, add a daily `schedule:` run, and add Dependabot for
-`github-actions` (B20, B21).
+**Area:** `cmd/launch-maestro-cli/main.go`, `internal/logger`, subcommand warning output.
 
-### F25. Release hardening — P2
-Top-level least-privilege permissions, auto `prerelease` for `-rc` tags, a
-native-arch smoke test (`-version`, `validate config.example.yaml`), SHA-pinned
-third-party actions, and optional build provenance attestations (B22).
+**Problem.** `logger` supports level/format/options but the CLI exposes none of
+it. Warnings go to stdout in `add`/`validate` but to stderr (slog) in `run`/`stop`
+— inconsistent for scripting.
 
-### F26. Fix and extend the Makefile release flow — P1
-Repair the `VERSION=`/`read -p` bugs (B13), run checks before tagging, push
-`HEAD` + tag, align `cross-build` with the release matrix and inject version
-ldflags (B15, B16).
-
----
-
-## Docs / project
-
-### F27. Documentation accuracy pass — P1
-Fix `config.example.yaml`, `.agents/quick-reference.md` and
-`.agents/testing-standards.md` (B23); translate stray Russian comments (B24);
-document the PID file location/lifecycle and Windows stop semantics.
-
-### F28. Licensing strategy for the public API — P2
-GPL-3.0 forces any GUI linking `api/` to be GPL. If a proprietary/commercial
-frontend is planned, consider MIT/Apache-2.0 for the project or LGPL for `api/`.
-
-### F30. Testing depth — P2
-Add tests for SIGTERM-ignoring escalation, group-kill of shell children,
-double-launch guard, corrupt PID store, concurrent `Put`/`Stop` under `-race`,
-plus fuzzing of the YAML parser and benchmarks for large configs.
+**Acceptance checklist**
+- [ ] Global `-log-level` and `-log-format` flags wired into `logger.New` (defaults unchanged).
+- [ ] All warnings go to stderr in every subcommand; stdout carries only result output.
+- [ ] Tests capture both streams and assert placement.
+- [ ] README documents the flags and the stream contract.
+- [ ] Merged after BUG-06 so the new debug level does not re-expose secrets.
 
 ---
 
-## Suggested roadmap
-- **P1:** F1, F2, F3, F8, F13, F15, F17, F24, F26, F27.
-- **P2:** F4, F5, F6, F7, F9, F10, F11, F14, F16, F18, F22, F25, F28, F30.
-- **P3:** F12, F19, F20, F21, F23.
+## FEA-05 · Medium · Comment-preserving config edits
+
+**Area:** `internal/config/config.go` (`Save`, `AddCommand`, `RemoveCommand`), `init` path.
+
+**Problem.** `Save` re-marshals the whole config, so `add` / `remove` / `init`
+destroy comments, key order and anchors in user-edited files.
+
+**Acceptance checklist**
+- [ ] `add`/`remove` perform surgical edits via `yaml.Node`, preserving comments, order and anchors of untouched parts.
+- [ ] New files (init/add to empty) keep a clean deterministic format.
+- [ ] Atomic write (temp + rename) and `0600` permissions preserved.
+- [ ] Round-trip tests with a commented, anchored fixture file.
+- [ ] Strict parsing (`KnownFields`) and multi-document rejection unchanged.
+
+---
+
+## FEA-06 · Medium · Support YAML anchors/aliases in `StringOrList`
+
+**Area:** `internal/config/config.go` (`StringOrList.UnmarshalYAML` — used by
+`args`, `depends_on`, `health_check.command`).
+
+**Problem.** `AliasNode` is explicitly rejected, so natural YAML reuse
+(`args: *common_args`) fails although anchors are a core YAML feature.
+
+**Acceptance checklist**
+- [ ] `AliasNode` decodes its target (scalar and sequence anchors both work).
+- [ ] Invalid targets produce the existing clear type error; recursive aliases fail safely.
+- [ ] Tests: anchored args, anchored depends_on, anchored health-check command.
+- [ ] README documents anchor support.
+- [ ] Lands before FEA-05 so the node-based writer is built with aliases in mind.
+
+---
+
+## FEA-07 · Medium · `add` ergonomics: repeatable `--env`, command-name charset validation
+
+**Area:** `cmd/launch-maestro-cli/main.go` (`addCmd`, `parseEnv`),
+`internal/config` validation.
+
+**Problem.** `--env "OPTS=a,b"` is impossible: comma is the separator with no
+escaping. Meanwhile nothing forbids commas in command names, which `depends_on`
+(comma-split) can then never reference.
+
+**Acceptance checklist**
+- [ ] `--env KEY=VAL` is repeatable (`flag.Var`); values may contain commas.
+- [ ] Backward compatibility decided and documented (legacy comma-split form kept or deprecated with a warning).
+- [ ] Command names containing commas are rejected by `add` and `validate` with a clear error (or an explicit documented alternative).
+- [ ] Tests: repeated flags, comma values, invalid names, legacy form.
+- [ ] README `add` flag table updated.
+
+---
+
+## FEA-08 · Low · Batch the `status` pruning into one store update
+
+**Area:** `internal/launcher/pidstore.go`, `cmd/launch-maestro-cli/main.go` (`statusCmd`).
+
+**Problem.** `status` calls `Delete` per stopped entry; each call is a full
+flock + read + write + rename cycle — N rewrite cycles for N dead processes.
+
+**Acceptance checklist**
+- [ ] All stopped entries are pruned in a single `update` pass (one lock, one write).
+- [ ] Output and exit codes unchanged; no write when nothing is pruned.
+- [ ] Test asserts a single write cycle for multiple dead entries (via a counting seam or file mtime/content checks).
+- [ ] `-race` green; starts after BUG-02 to avoid pidstore conflicts.
+
+---
+
+## FEA-09 · Low · Lower the `go` directive to the real minimum
+
+**Area:** `go.mod`, `.github/workflows/ci.yml`, `Dockerfile`, README.
+
+**Problem.** `go 1.27.5` pins a patch version, forcing every library consumer
+(the GUI) onto that toolchain or newer. Nothing in the code appears to need it
+(range-over-int needs 1.22; slog 1.21; `exec.Cmd.Cancel`/`WaitDelay` 1.20).
+
+**Acceptance checklist**
+- [ ] Actual minimum identified by building and testing with an older toolchain (candidate: 1.22/1.23).
+- [ ] `go` directive set to that minimum; no `toolchain` pin unless justified.
+- [ ] CI tests on both the minimum and the latest Go (coordinate with FEA-01 matrix).
+- [ ] Docker builder image and README requirements updated.
+- [ ] An external module on the minimum toolchain can import `api` (compile check).
+
+---
+
+## FEA-10 · Low · CLI structure refactor
+
+**Area:** `cmd/launch-maestro-cli/` (split `main.go` per subcommand),
+`internal/config/config.go` (`hasCommand`).
+
+**Problem.** `main.go` is ~660 lines mixing ten subcommands and table rendering;
+`absPath + ".pids.json"` is duplicated in four places; `hasCommand` is an O(n²)
+linear scan although a names map already exists during validation.
+
+**Acceptance checklist**
+- [ ] Subcommands split into per-command files; `main.go` holds only wiring.
+- [ ] One `pidStorePath(configPath)` helper used everywhere.
+- [ ] Dependency validation reuses the names map (no behavior change).
+- [ ] All existing tests pass unchanged; `make lint` clean; no exported behavior differences.
+- [ ] Scheduled last among all `main.go` work to avoid rebases (see ordering).
+
+---
+
+## FEA-11 · Low · Fail-fast policy when a detached PID cannot be persisted
+
+**Area:** `internal/launcher/pidstore.go` (`Put`), `internal/launcher/launcher.go`
+(`recordProcess`).
+
+**Problem.** If persistence fails, `Put` only warns: the detached process is
+running but untracked — exactly the orphan scenario the tool exists to prevent.
+
+**Acceptance checklist**
+- [ ] Policy decided and documented: fail the launch (and terminate the just-started process) or exit non-zero with a loud warning.
+- [ ] Implementation matches the policy; the failure names the command and the store path.
+- [ ] Test with an unwritable store location covers the chosen policy.
+- [ ] README "PID file" section documents the behavior.
+- [ ] Starts after BUG-01/BUG-02 (same code area).
+
+---
+
+## FEA-12 · Low · Docker: document distroless limits, offer a shell-capable variant
+
+**Area:** `Dockerfile`, `README.md`, `Makefile`.
+
+**Problem.** The distroless image has no `/bin/sh` and no user binaries, so
+`shell: true` and most configured commands cannot work inside it. README only
+mentions the detach nuance.
+
+**Acceptance checklist**
+- [ ] README documents the distroless limitation explicitly (no shell, bring your own binaries).
+- [ ] Optional alpine/busybox variant (`Dockerfile.alpine` + `make docker-build-alpine`) or a documented decision to skip it.
+- [ ] Smoke test: `shell: true` command works in the shell-capable variant.
+- [ ] Version build-arg wiring preserved in both variants.
+
+---
+
+## Execution order and parallelization
+
+### Hard ordering constraints
+
+| Task | Must follow | Reason |
+| --- | --- | --- |
+| FEA-02 | FEA-01; BUG-12 (merge order) | Reuses the CI test workflow as the release gate; both touch `Makefile`. |
+| FEA-04 | BUG-06 | Exposing a debug level before argv redaction would re-leak secrets. |
+| FEA-05 | FEA-06 | The node-based writer must handle anchors from day one. |
+| FEA-08 | BUG-02 | Same `pidstore.go` update/remove code. |
+| FEA-11 | BUG-01, BUG-02 | Same pidstore/launcher code; builds on the fixed identity logic. |
+| FEA-10 | BUG-04, BUG-05, BUG-08, BUG-11, BUG-14, FEA-04, FEA-07, FEA-03 (merge order) | Every `main.go` change lands first; the refactor goes last to avoid rebases. |
+| FEA-03 | BUG-04, BUG-05, BUG-08 (merge order, soft) | Signature changes touch the same `main.go` call sites. |
+| FEA-07 | BUG-04, BUG-05 (merge order, soft) | Both edit `main.go` flag/dispatch code. |
+| FEA-09 | FEA-01 (coordinate) | The min-version job plugs into the new CI matrix. |
+
+### Recommended tracks (one branch per track)
+
+| Track / branch | Tasks in order | Files owned |
+| --- | --- | --- |
+| 1 `ci/matrix-and-release` | FEA-01 → FEA-02 | `ci.yml`, `release.yml`, `Makefile` |
+| 2 `feat/api-surface` | FEA-03 | `api/` (+ `main.go` call sites at merge time) |
+| 3 `feat/logging` | FEA-04 | `main.go` flags, `internal/logger` |
+| 4 `feat/config-editing` | FEA-06 → FEA-05 | `internal/config/config.go` |
+| 5 `feat/add-ergonomics` | FEA-07 | `addCmd`, config validation |
+| 6 `feat/pidstore-policy` | FEA-08 → FEA-11 | `pidstore.go`, `recordProcess` |
+| 7 `chore/go-min-version` | FEA-09 | `go.mod`, CI matrix, `Dockerfile` |
+| 8 `refactor/cli-structure` | FEA-10 | `cmd/launch-maestro-cli/*` |
+| 9 `docs/docker-variant` | FEA-12 | `Dockerfile*`, README, `Makefile` |
+
+### Safe to run in parallel (different branches)
+
+- **Day one, fully parallel:** track 1 (FEA-01), track 4 (FEA-06), track 7 (FEA-09),
+  track 2 (FEA-03 api-side code) — disjoint files.
+- Track 6 runs in parallel with everything except BUG-01/BUG-02 (merge after them).
+- Tracks 3 and 5 develop in parallel but merge after the `main.go` bug fixes
+  (BUG-04/BUG-05) and after BUG-06 for track 3.
+- Track 9 is independent except `Makefile`/README overlap with track 1 — merge after
+  FEA-02 or accept a trivial rebase.
+- Track 8 (FEA-10) is the final `main.go` task; nothing else touches `cmd/` while it is open.
+
+### Merge hotspots
+
+- `main.go`: BUG-04/05/08/11/14 → FEA-03 call sites → FEA-04 → FEA-07 → FEA-10.
+- `pidstore.go`: BUG-01 → BUG-02 → BUG-05 → FEA-08 → FEA-11.
+- `Makefile`: BUG-12 → FEA-02 → FEA-12.
+- `README.md`: touched by many tasks; expect small, easy-to-resolve conflicts.
+
+### Cross-file dependencies (see BUGS.md)
+
+- FEA-01 unverified-in-CI fixes: BUG-09 (Windows env) and the Windows side of BUG-03
+  become verifiable only after FEA-01 — prioritize it.
+- BUG-13 (AGENTS.md) should be re-checked after FEA-05/FEA-06 change config behavior.
