@@ -25,6 +25,21 @@ The project uses `golangci-lint` with a custom config (`.golangci.yml`).
 - `goconst` - String constant extraction
 - `mnd` - Magic number detection
 
+## Formatters
+
+Formatting is configured in the `formatters:` section of `.golangci.yml` and is the
+authoritative standard for this repository:
+
+- `gofumpt` - Strict superset of `gofmt` (extra `group-params`, `clothe-returns`)
+- `goimports` - Import organizer with `local-prefixes: github.com/vadiok/launch-maestro-cli`
+- `gci` - Import grouping in `standard`, third-party, then project order (`custom-order: true`)
+
+Exclusions: `bin` and `vendor` paths, plus generated files (`generated: lax`).
+
+The `lint` job in CI runs `make fmt-check` before the linter, so an unformatted file fails
+the build with a message that names formatting; `golangci-lint run` reports the same
+deviation as a `File is not properly formatted (<formatter>)` issue.
+
 ## Run Linter
 ```bash
 make lint
@@ -50,5 +65,6 @@ golangci-lint run --enable-only=<linter> --fix
 Notes:
 - `--fix` applies only fixes and formatters supported by the enabled linters/formatters; remaining issues still need manual fixes.
 - `--enable-only=<linter>` restricts the run to a single linter (useful to auto-fix e.g. `misspell` or `godot` without noise from others).
-- `golangci-lint fmt` applies formatters defined in the `formatters:` section of `.golangci.yml`. This project currently has no `formatters:` section, so `fmt` is a no-op until formatters (e.g. `gofmt`, `goimports`) are added there.
+- `golangci-lint fmt` applies the formatters defined in the `formatters:` section of `.golangci.yml` (`gofumpt`, `goimports`, `gci`); this is what `make fmt` runs.
+- `golangci-lint fmt --diff` prints the diff without writing and exits non-zero when any file deviates; this is what `make fmt-check` runs, and it is the CI formatting gate.
 - Review the diff after auto-fixing; do not blindly commit.

@@ -7,8 +7,8 @@
 git clone <repo-url>
 cd launch-maestro-cli
 
-# Install dev tools
-make install-tools  # installs golangci-lint, goimports
+# Install dev tools (the pinned linter bundles gofumpt, goimports and gci)
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
 # Verify setup
 make test
@@ -21,8 +21,8 @@ make build
 | Tool | Version | Install Command |
 |------|---------|-----------------|
 | Go | 1.27+ | [go.dev](https://go.dev/dl/) |
-| golangci-lint | latest | `go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest` |
-| goimports | latest | `go install golang.org/x/tools/cmd/goimports@latest` |
+| golangci-lint | v2.15.0 (CI pin) | `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0` |
+| goimports | optional | Bundled in golangci-lint; install separately only for editor integration |
 
 ## Common Commands (via Makefile)
 
@@ -36,8 +36,11 @@ make test
 # Run linter (golangci-lint)
 make lint
 
-# Format code (gofmt + goimports)
+# Format code (gofumpt, goimports, gci grouping)
 make fmt
+
+# Verify formatting without writing files (what CI runs)
+make fmt-check
 
 # Static analysis (go vet)
 make vet
@@ -58,15 +61,16 @@ make run ARGS="-config config.example.yaml"
 ## CI Pipeline
 
 All checks must pass:
-1. `go build ./...`
-2. `go vet ./...`
-3. `go test -race -coverprofile=coverage.out ./...`
-4. `golangci-lint run ./...`
+1. `make fmt-check` - formatting (gofumpt, goimports, gci); the `lint` job runs this before the linter
+2. `go build ./...`
+3. `go vet ./...`
+4. `go test -race -coverprofile=coverage.out ./...`
+5. `golangci-lint run ./...`
 
 ## Pre-commit Checklist
 
 ```bash
-make fmt && make vet && make test && make lint
+make fmt && make fmt-check && make vet && make test && make lint
 ```
 
 ## IDE Configuration
@@ -78,7 +82,7 @@ Install extensions:
 - Configure `settings.json`:
 ```json
 {
-  "go.formatTool": "goimports",
+  "go.formatTool": "gofumpt",
   "go.lintTool": "golangci-lint",
   "go.lintFlags": ["--config=.golangci.yml"],
   "editor.formatOnSave": true,
@@ -87,11 +91,14 @@ Install extensions:
   }
 }
 ```
+`gofumpt` is the enforced formatter. The standard also applies `gci` import grouping, which
+format-on-save does not do, so run `make fmt` before committing and `make fmt-check` to confirm.
 
 ### GoLand / IntelliJ
 
-- Enable "Go fmt" and "Go imports" on save
+- Enable `gofumpt` formatting and import optimization on save
 - Configure golangci-lint as external tool
+- Run `make fmt` before committing: the standard also applies `gci` import grouping
 
 ## Project Structure Details
 

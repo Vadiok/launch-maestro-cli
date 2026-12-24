@@ -499,13 +499,21 @@ stops and the detached commands it started die with it. Use commands with
 
 ```bash
 make test          # Run tests
-make lint          # Run linters
-make fmt           # Format code
+make lint          # Run all configured linters
+make fmt           # Apply the project formatting standard
+make fmt-check     # Verify formatting, fail on any diff (no writes)
 make build         # Build
 make coverage      # Run tests with coverage report
 make cross-build   # Cross-build for multiple platforms
 make docker-build  # Build Docker image
 ```
+
+Formatting is part of the required quality gates. `make fmt` applies the standard and
+`make fmt-check` verifies it without modifying files; the `lint` job in CI runs
+`make fmt-check` before the linter, so unformatted code cannot be merged. `.golangci.yml`
+is the authoritative configuration for both formatting and linting: it enables `gofumpt`,
+`goimports` with `github.com/vadiok/launch-maestro-cli` as the local import prefix, and
+`gci` import grouping, and `golangci-lint run` reports formatter findings as issues.
 
 ## License
 

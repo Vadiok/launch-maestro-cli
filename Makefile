@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt vet tidy clean install run help coverage cross-build docker-build
+.PHONY: build test lint fmt fmt-check vet tidy clean install run help coverage cross-build docker-build
 
 BINARY_NAME=launch-maestro-cli
 BUILD_DIR=./bin
@@ -14,7 +14,8 @@ help:
 	@echo "  make build        - Build binary"
 	@echo "  make test         - Run tests"
 	@echo "  make lint         - Run golangci-lint"
-	@echo "  make fmt          - Format code (gofmt + goimports)"
+	@echo "  make fmt          - Format code (gofumpt + import grouping)"
+	@echo "  make fmt-check    - Verify formatting, fail on any diff (no writes)"
 	@echo "  make vet          - Run go vet"
 	@echo "  make tidy         - go mod tidy"
 	@echo "  make clean        - Remove binaries"
@@ -41,13 +42,24 @@ test:
 lint:
 	golangci-lint run ./...
 
-.PHONY: fmt fmt-check
+# Fail with an actionable message instead of a bare "command not found" when the
+# linter toolchain is missing; both formatting targets depend on it.
+define require_golangci_lint
+	@command -v golangci-lint >/dev/null 2>&1 || { \
+		echo "Error: golangci-lint is not installed or not on PATH." >&2; \
+		echo "Install the version CI pins:" >&2; \
+		echo "  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0" >&2; \
+		exit 1; \
+	}
+endef
 
 fmt: ## Format code (gofumpt + import grouping via golangci-lint)
+	$(require_golangci_lint)
 	golangci-lint fmt
 
 fmt-check: ## Fail if any file is not formatted (CI)
-	golangci-lint run --fast=false
+	$(require_golangci_lint)
+	golangci-lint fmt --diff
 
 vet:
 	go vet ./...

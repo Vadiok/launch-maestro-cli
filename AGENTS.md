@@ -38,8 +38,9 @@ cmd/
 
 ### 3. Code Style
 - Follow standard Go conventions (Effective Go, Go Code Review Comments)
-- Use `gofmt` and `goimports` for formatting
-- Run `golangci-lint` before committing (see `.golangci.yml`)
+- Format with `make fmt`: `gofumpt`, `goimports` with `github.com/vadiok/launch-maestro-cli` as the local import prefix, and `gci` import grouping (`standard`, third-party, project)
+- Verify with `make fmt-check` before committing; it fails on any deviation and never writes files
+- Run `golangci-lint` before committing (see `.golangci.yml`, the authoritative formatting and linting configuration); it reports formatter findings, and the CI `lint` job runs `make fmt-check` before the linter
 - Prefer explicit error handling over panics
 - Use `context.Context` for cancellation/timeouts
 

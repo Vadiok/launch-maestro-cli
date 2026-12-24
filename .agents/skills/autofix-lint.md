@@ -22,5 +22,6 @@ User asks to fix linting issues, or `golangci-lint run` reports issues that may 
 
 ## Notes
 - `--fix` only fixes issues for which the linter/formatter provides a fix; the rest need manual work.
-- `golangci-lint fmt` applies formatters from the `formatters:` section of `.golangci.yml`. This project currently has no `formatters:` section, so `fmt` is a no-op until formatters (e.g. `gofmt`, `goimports`) are added there.
+- `golangci-lint fmt` applies the formatters configured in the `formatters:` section of `.golangci.yml`: `gofumpt`, `goimports` with `github.com/vadiok/launch-maestro-cli` as the local prefix, and `gci` import grouping. This is what `make fmt` runs.
+- `golangci-lint fmt --diff` prints the same changes without writing and exits non-zero when any file deviates. This is what `make fmt-check` and the CI `lint` job run.
 - See `.agents/linting-config.md` for the full linter configuration.
