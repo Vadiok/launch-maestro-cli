@@ -441,15 +441,22 @@ func TestPIDStore_ConcurrentSaves(t *testing.T) {
 }
 
 // TestPIDStore_ConcurrentStores verifies that ten concurrent store instances
-// recording different commands into the same file lose no entry.
+// recording different commands into the same file lose no entry, across the
+// 100 consecutive repetitions that SC-002 requires. A short run repeats the
+// scenario fewer times.
 func TestPIDStore_ConcurrentStores(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 
 	const stores = 10
 	const entriesPerStore = 20
-	const repeats = 20 // Reduced from 100 to 20 for faster test execution
+	const repeats = 100
 
-	for rep := range repeats {
+	repetitionCount := repeats
+	if testing.Short() {
+		repetitionCount = 20
+	}
+
+	for rep := range repetitionCount {
 		if err := os.WriteFile(path, nil, 0644); err != nil {
 			t.Fatalf("clear store file: %v", err)
 		}

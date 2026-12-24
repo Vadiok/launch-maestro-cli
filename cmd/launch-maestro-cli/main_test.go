@@ -31,12 +31,12 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 	defer stopTrackedProcesses(t, configPath)
 
-	if err := run(configPath, false); err != nil {
+	if err := run(context.Background(), configPath, false); err != nil {
 		t.Fatalf("first run: %v", err)
 	}
 	firstPID := trackedPID(t, configPath)
 
-	err := run(configPath, false)
+	err := run(context.Background(), configPath, false)
 	if err == nil {
 		t.Fatal("expected the second run to be refused")
 	}
@@ -52,7 +52,7 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 
 	// With restart the running processes are stopped and the configuration
 	// is launched again.
-	if err := run(configPath, true); err != nil {
+	if err := run(context.Background(), configPath, true); err != nil {
 		t.Fatalf("run with restart: %v", err)
 	}
 	secondPID := trackedPID(t, configPath)
@@ -86,7 +86,7 @@ commands:
 		t.Fatalf("write config: %v", err)
 	}
 
-	err := run(configPath, false)
+	err := run(context.Background(), configPath, false)
 	if err == nil {
 		t.Fatal("expected the run to be refused")
 	}
@@ -212,6 +212,52 @@ func TestAddCmd_RefusesOutOfRangeConfig(t *testing.T) {
 	})
 }
 
+// TestAddCmd_WritesShellPath verifies that the shell path given on the command
+// line is written to the configuration file.
+func TestAddCmd_WritesShellPath(t *testing.T) {
+	configPath := writeEmptyConfig(t)
+
+	_, _ = captureOutput(t, func() {
+		if err := addCmd([]string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell", "--shell_path", "/bin/bash"}, ""); err != nil {
+			t.Errorf("add: %v", err)
+		}
+	})
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected one command, got %d", len(cfg.Commands))
+	}
+	command := cfg.Commands[0]
+	if !command.Shell {
+		t.Error("expected the command to run through the shell")
+	}
+	if command.ShellPath != "/bin/bash" {
+		t.Errorf("shell_path: got %q, want %q", command.ShellPath, "/bin/bash")
+	}
+}
+
+// TestAddCmd_WarnsShellPathWithoutShell verifies that adding a shell path
+// without the shell reports the setting that has no effect.
+func TestAddCmd_WarnsShellPathWithoutShell(t *testing.T) {
+	configPath := writeEmptyConfig(t)
+
+	stdout, _ := captureOutput(t, func() {
+		if err := addCmd([]string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell_path", "/bin/bash"}, ""); err != nil {
+			t.Errorf("add: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, `command "shelled": shell_path has no effect unless shell is true`) {
+		t.Errorf("expected the warning about the shell path that has no effect, got %q", stdout)
+	}
+	if !strings.Contains(stdout, `command "shelled" added to`) {
+		t.Errorf("expected the success line, got %q", stdout)
+	}
+}
+
 // TestRemoveCmd_RefusesOutOfRangeConfig verifies that the remove command
 // refuses a configuration file that already holds a duration outside the
 // representable range and leaves the file unchanged.
@@ -265,7 +311,7 @@ func TestStopAllCmd_StopsWithRefusedConfig(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 	defer stopTrackedProcesses(t, configPath)
 
-	if err := run(configPath, false); err != nil {
+	if err := run(context.Background(), configPath, false); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	pid := trackedPID(t, configPath)
@@ -294,6 +340,38 @@ commands:
 	}
 	if launcher.IsProcessRunning(pid) {
 		t.Error("the tracked process was not stopped")
+	}
+}
+
+// TestRun_InterruptedReportsCommandsNotStarted verifies that an interrupted
+// run ends with an error that names the commands it did not start, so that the
+// tool exits with a non-zero status and prints no success line.
+func TestRun_InterruptedReportsCommandsNotStarted(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, stderr := captureOutput(t, func() {
+		err := run(ctx, configPath, false)
+		if err == nil {
+			t.Fatal("expected an error for the interrupted run")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+		}
+		for _, want := range []string{"error running commands", "run interrupted", "sleeper"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("expected the error to contain %q, got %v", want, err)
+			}
+		}
+	})
+
+	if strings.Contains(stderr, "all commands started") {
+		t.Errorf("expected no success line after an interruption, got %q", stderr)
+	}
+	if _, err := os.Stat(configPath + ".pids.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no command to be tracked, got %v", err)
 	}
 }
 
@@ -471,7 +549,7 @@ func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
 		t.Errorf("expected the empty store to be reported, got %q", stdout)
 	}
 
-	if err := run(configPath, false); err != nil {
+	if err := run(context.Background(), configPath, false); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	defer stopTrackedProcesses(t, configPath)
@@ -762,6 +840,19 @@ commands:
     detach: true
 `
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	return configPath
+}
+
+// writeEmptyConfig writes a configuration without commands and returns its
+// path.
+func writeEmptyConfig(t *testing.T) string {
+	t.Helper()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("commands: []\n"), 0644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

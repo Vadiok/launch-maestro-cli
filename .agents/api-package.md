@@ -62,4 +62,9 @@ and the reference before such a command starts.
 `Runner.Run` returns an error wrapping `context.Canceled` when the context is
 canceled or the process receives a signal before every command was started.
 The error names every command that was not started, and no process is started
-after the interruption; commands that were already running are stopped.
+after the interruption. An interruption that leaves no command to report — it
+arrives after the last command was started, or while a readiness probe runs —
+is reported all the same, so the run never ends as a successful one. The
+commands that were already started are not stopped: a detached process is
+released and outlives the run, while a process that runs without detaching is
+a child of the tool and is terminated with the run.

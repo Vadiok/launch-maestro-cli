@@ -69,8 +69,8 @@ The override applies to the one named command. `stop-all` has no such option.
 Before the process is signaled, the tool writes a loud warning that names the
 command and states that the identity could not be verified:
 
-```text
-warning: the identity of command "api" cannot be verified, stopping it anyway
+```json
+{"time":"…","level":"WARN","msg":"the identity of command cannot be verified, stopping it anyway","name":"api","pid":4242}
 ```
 
 The process is then signaled as described above, and the success line is
@@ -84,14 +84,18 @@ not changed in place.
 
 | Situation | Message | The invocation |
 |---|---|---|
-| The command is not tracked | `warning: command "api" is not tracked` | ends successfully, status 0 |
+| The command is not tracked | `warning: command is not tracked` | ends successfully, status 0 |
 | The identifier was reused | `warning: pid reused by another process, leaving it untouched` | ends successfully, status 0 |
 | The identity cannot be confirmed | `warning: cannot verify the process identity, leaving it untouched` | ends successfully, status 0, the command is reported as not stopped |
-| The identity cannot be confirmed and the override is used | `warning: the identity of command "api" cannot be verified, stopping it anyway` | stops the process, status 0 |
+| The identity cannot be confirmed and the override is used | `warning: the identity of command cannot be verified, stopping it anyway` | stops the process, status 0 |
 | The process was stopped | `command "api" stopped` on standard output | ends successfully, status 0 |
 
 The warnings are written through the logger, which writes JSON on standard
-error. The success line is written on standard output, as it is today.
+error. The text of the table is the `msg` of the entry; the name of the command
+is written as its `name` attribute and the process identifier as its `pid`
+attribute, so that the fields can be read without parsing the message. The
+success line is written on standard output, as it is today, and it names the
+command in its text.
 
 ## The exit status
 

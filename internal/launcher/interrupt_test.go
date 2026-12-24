@@ -138,7 +138,7 @@ func TestLauncher_LaunchAll_InterruptionErrorListsEverySkippedCommand(t *testing
 	launch := New(logger.New(), &config.Config{})
 	launch.skipped = []string{"beta", "alpha"}
 
-	err := launch.interruptionError()
+	err := launch.interruptionError(context.Background())
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -151,5 +151,204 @@ func TestLauncher_LaunchAll_InterruptionErrorListsEverySkippedCommand(t *testing
 	}
 	if strings.Index(message, "alpha") > strings.Index(message, "beta") {
 		t.Errorf("expected the commands to be sorted, got %q", message)
+	}
+}
+
+// cancelledRun starts the run of the given configuration, cancels the context
+// after the given pause and returns the captured log, the launcher and the
+// error of the run.
+func cancelledRun(t *testing.T, yamlContent string, pause time.Duration) (string, *Launcher, error) {
+	t.Helper()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	var logs strings.Builder
+	launch := New(logger.New(logger.WithWriter(&logs)), cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- launch.LaunchAll(ctx)
+	}()
+
+	time.Sleep(pause)
+	cancel()
+
+	select {
+	case runErr := <-done:
+		return logs.String(), launch, runErr
+	case <-time.After(20 * time.Second):
+		t.Fatal("the interrupted run did not end")
+
+		return "", nil, nil
+	}
+}
+
+// TestLauncher_LaunchAll_InterruptedBeforeStartingDetachedCommand verifies
+// that a detached command whose launch delay is interrupted is not started at
+// all and is reported as skipped.
+func TestLauncher_LaunchAll_InterruptedBeforeStartingDetachedCommand(t *testing.T) {
+	logs, launch, err := cancelledRun(t, `
+commands:
+  - name: "delayed"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+    delay: 30
+`, 100*time.Millisecond)
+
+	if err == nil {
+		t.Fatal("expected an error for the interrupted run")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "delayed") {
+		t.Errorf("expected the error to name the command that was not started, got %v", err)
+	}
+	if pids := launch.GetPIDs(); len(pids) != 0 {
+		t.Errorf("expected no process to be started, got %v", pids)
+	}
+	if strings.Contains(logs, "command started in background") {
+		t.Errorf("expected the command not to be started, got:\n%s", logs)
+	}
+	if count := strings.Count(logs, "command skipped: the run was interrupted"); count != 1 {
+		t.Errorf("expected one log entry for the skipped command, got %d:\n%s", count, logs)
+	}
+}
+
+// TestLauncher_LaunchAll_DependencyFailureIsNotReportedAsInterruption verifies
+// that a command skipped because a dependency failed keeps its own report: the
+// report of the interruption names only the command that was not started
+// because of the interruption.
+func TestLauncher_LaunchAll_DependencyFailureIsNotReportedAsInterruption(t *testing.T) {
+	logs, _, err := cancelledRun(t, `
+commands:
+  - name: "failing"
+    cmd: "false"
+    detach: false
+  - name: "dependent"
+    cmd: "sleep"
+    args: ["100"]
+    detach: false
+    depends_on: ["failing"]
+  - name: "delayed"
+    cmd: "sleep"
+    args: ["100"]
+    detach: false
+    delay: 30
+  - name: "waiting"
+    cmd: "sleep"
+    args: ["100"]
+    detach: false
+    depends_on: ["delayed"]
+`, 700*time.Millisecond)
+
+	if err == nil {
+		t.Fatal("expected an error for the interrupted run")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+	message := err.Error()
+	if !strings.Contains(message, "2 commands were not started") {
+		t.Errorf("expected the report to count the commands that were not started, got %q", message)
+	}
+	if !strings.Contains(message, "delayed") || !strings.Contains(message, "waiting") {
+		t.Errorf("expected the report to name the commands that were not started, got %q", message)
+	}
+	if strings.Contains(message, `"dependent"`) {
+		t.Errorf("expected the dependency failure to be reported on its own, got %q", message)
+	}
+	if !strings.Contains(message, `"failing"`) {
+		t.Errorf("expected the report to name the command that failed, got %q", message)
+	}
+	if count := strings.Count(logs, "skipping command: dependency failed"); count != 1 {
+		t.Errorf("expected one log entry for the dependency failure, got %d:\n%s", count, logs)
+	}
+	if count := strings.Count(logs, "command skipped: the run was interrupted"); count != 2 {
+		t.Errorf("expected one log entry per skipped command, got %d:\n%s", count, logs)
+	}
+}
+
+// TestLauncher_InterruptionError_InterruptionAfterLastCommandStarted verifies
+// that the report of an interruption that left no command to skip is still an
+// error.
+func TestLauncher_InterruptionError_InterruptionAfterLastCommandStarted(t *testing.T) {
+	launch := New(logger.New(), &config.Config{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := launch.interruptionError(ctx)
+	if err == nil {
+		t.Fatal("expected an error for the interrupted run")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "no command was started after the interruption") {
+		t.Errorf("expected the error to report the interruption, got %v", err)
+	}
+}
+
+// TestLauncher_InterruptionError_RunNotInterrupted verifies that a run that
+// was not interrupted reports no error.
+func TestLauncher_InterruptionError_RunNotInterrupted(t *testing.T) {
+	launch := New(logger.New(), &config.Config{})
+
+	if err := launch.interruptionError(context.Background()); err != nil {
+		t.Errorf("expected no error for a run that was not interrupted, got %v", err)
+	}
+}
+
+// TestLauncher_LaunchAll_InterruptedDuringHealthCheck verifies that an
+// interruption that arrives while a readiness probe runs is reported as a
+// failed health check of the command that was started: the command is not
+// reported as skipped, because it was started.
+func TestLauncher_LaunchAll_InterruptedDuringHealthCheck(t *testing.T) {
+	logs, launch, err := cancelledRun(t, `
+commands:
+  - name: "probed"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+    health_check:
+      command: ["sleep", "30"]
+      timeout: 60
+`, 300*time.Millisecond)
+
+	defer func() {
+		for _, pid := range launch.GetPIDs() {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Kill()
+			}
+		}
+	}()
+
+	if err == nil {
+		t.Fatal("expected the interrupted run to end with an error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), `"probed" health check failed`) {
+		t.Errorf("expected the error to report the failed health check, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "no command was started after the interruption") {
+		t.Errorf("expected the error to report the interruption without a skipped command, got %v", err)
+	}
+	if strings.Contains(logs, "command skipped: the run was interrupted") {
+		t.Errorf("expected the command not to be reported as skipped, got:\n%s", logs)
 	}
 }

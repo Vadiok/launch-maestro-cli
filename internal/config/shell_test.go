@@ -66,6 +66,16 @@ func TestEncodeWindowsArgument(t *testing.T) {
 			want: `"say \"hi\""`,
 		},
 		{
+			name: "an embedded double quote without a space",
+			arg:  `say"hi"`,
+			want: `"say\"hi\""`,
+		},
+		{
+			name: "a single embedded double quote without a space",
+			arg:  `a"b`,
+			want: `"a\"b"`,
+		},
+		{
 			name: "spaces, an embedded quote and a metacharacter",
 			arg:  `it's a "test" & more`,
 			want: `"it's a \"test\" & more"`,
@@ -185,6 +195,18 @@ func TestEncodeWindowsCommandLine(t *testing.T) {
 			want: `"echo "say \"hi\"""`,
 		},
 		{
+			name: "an argument with an embedded quote and no space",
+			cmd:  "echo",
+			args: []string{`say"hi"`},
+			want: `"echo "say\"hi\"""`,
+		},
+		{
+			name: "a metacharacter after an unquoted quote of an argument",
+			cmd:  "echo",
+			args: []string{`a"b&c`},
+			want: `"echo "a\"b^&c""`,
+		},
+		{
 			name: "a metacharacter inside the quotes of the raw command",
 			cmd:  `echo "a & b"`,
 			want: `"echo "a & b""`,
@@ -225,10 +247,13 @@ func TestEncodeWindowsCommandLine(t *testing.T) {
 }
 
 // TestPercentReferences checks which percent references of an argument are
-// reported: only the references to variables that are set, because a
-// reference to a variable that is not set reaches cmd.exe unchanged.
+// reported: the references to variables that are set, including a variable
+// that is set to an empty value, because cmd.exe expands those; a reference
+// to a variable that is not set reaches cmd.exe unchanged and is not
+// reported.
 func TestPercentReferences(t *testing.T) {
 	t.Setenv("TEST_PERCENT_HOME", "/home/user")
+	t.Setenv("TEST_PERCENT_EMPTY", "")
 
 	tests := []struct {
 		name string
@@ -246,6 +271,17 @@ func TestPercentReferences(t *testing.T) {
 			arg:  "%FROM_THE_MAP%",
 			env:  map[string]string{"FROM_THE_MAP": "value"},
 			want: []string{"%FROM_THE_MAP%"},
+		},
+		{
+			name: "a variable that is set to an empty value",
+			arg:  "%TEST_PERCENT_EMPTY%",
+			want: []string{"%TEST_PERCENT_EMPTY%"},
+		},
+		{
+			name: "a variable of the env map that is set to an empty value",
+			arg:  "%EMPTY_FROM_THE_MAP%",
+			env:  map[string]string{"EMPTY_FROM_THE_MAP": ""},
+			want: []string{"%EMPTY_FROM_THE_MAP%"},
 		},
 		{
 			name: "a variable that is not set",

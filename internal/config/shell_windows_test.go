@@ -91,6 +91,11 @@ func TestPayloadIsDecodedByCommandLineToArgvW(t *testing.T) {
 			args: []string{`say "hi"`, "a b"},
 		},
 		{
+			name: "an embedded quote without a space",
+			cmd:  "app.exe",
+			args: []string{`say"hi"`, `a"b`},
+		},
+		{
 			name: "backslashes",
 			cmd:  "app.exe",
 			args: []string{`C:\path\to\`, `a b\`},
@@ -141,6 +146,10 @@ func TestCmdExeDeliversTheArgumentsByteForByte(t *testing.T) {
 		{
 			name: "spaces and quotes",
 			args: []string{"hello world", `say "hi"`, "it's a test"},
+		},
+		{
+			name: "quotes without spaces",
+			args: []string{`say"hi"`, `a"b&c`},
 		},
 		{
 			name: "metacharacters",

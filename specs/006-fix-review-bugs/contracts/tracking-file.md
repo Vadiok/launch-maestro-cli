@@ -85,10 +85,11 @@ creatable.
 | The lock cannot be taken and a command is recorded | The command is recorded anyway |
 | The lock cannot be taken | The tracking file stays readable and undamaged |
 
-The warning is written through the logger:
+The warning is written through the logger, which names the tracking file in the
+`path` attribute of the entry:
 
-```text
-warning: cannot lock the pid store <config>.pids.json, concurrent invocations may lose entries
+```json
+{"time":"…","level":"WARN","msg":"cannot lock the pid store, concurrent invocations may lose entries","path":"<config>.pids.json"}
 ```
 
 The guarantee that concurrent invocations never lose an entry therefore holds

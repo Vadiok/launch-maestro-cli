@@ -41,14 +41,19 @@ func isWindowsMetacharacter(char byte) bool {
 // runtime argument parser (CommandLineToArgvW), so that the program receives
 // the argument byte for byte: the argument is wrapped in double quotes, a
 // literal double quote inside it becomes \", and the backslashes in front of
-// a double quote are doubled. An argument that contains no spaces or tabs is
-// returned unchanged, because it needs no quoting.
+// a double quote are doubled. An argument that contains no spaces, tabs or
+// double quotes is returned unchanged, because it needs no quoting.
+//
+// An argument that carries a double quote is always quoted, even when it
+// carries no space or tab: an unquoted double quote is stripped by the C
+// runtime parser, and cmd.exe counts the quoted regions of the payload, so an
+// unquoted quote would change both the argument and the escaping around it.
 func encodeWindowsArgument(arg string) string {
 	if len(arg) == 0 {
 		return `""`
 	}
 
-	if !strings.ContainsAny(arg, " \t") {
+	if !strings.ContainsAny(arg, " \t\"") {
 		return arg
 	}
 
@@ -155,9 +160,11 @@ func encodeWindowsCommandLine(cmd string, args []string) string {
 }
 
 // PercentReferences returns the percent references of an argument that refer
-// to variables set in the given environment. A reference to a variable that is
-// not set reaches cmd.exe unchanged, so it is not reported. The environment of
-// the command takes precedence over the environment of the process.
+// to variables set in the given environment. A variable that is set to an
+// empty value is reported as well, because cmd.exe expands the reference to
+// the empty string all the same. A reference to a variable that is not set
+// reaches cmd.exe unchanged, so it is not reported. The environment of the
+// command takes precedence over the environment of the process.
 func PercentReferences(arg string, env map[string]string) []string {
 	var refs []string
 
@@ -178,7 +185,7 @@ func PercentReferences(arg string, env map[string]string) []string {
 		if name != "" {
 			if _, ok := env[name]; ok {
 				refs = append(refs, "%"+name+"%")
-			} else if value, found := osLookupEnv(name); found && value != "" {
+			} else if _, found := osLookupEnv(name); found {
 				refs = append(refs, "%"+name+"%")
 			}
 		}

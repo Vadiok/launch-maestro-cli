@@ -74,10 +74,13 @@ the rules of `CommandLineToArgvW`, and `cmd.exe` reads it first, to find the
 command and to look for the metacharacters that would start a second command.
 The two parsers disagree about the backslash, so the encoding serves both:
 
-1. The argument is encoded with the rules of the C runtime: it is wrapped in
-   double quotes, a literal `"` inside it becomes `\"`, and the backslashes in
-   front of a `"` are doubled. This is the encoding that makes the program
-   receive the argument byte for byte.
+1. The argument is encoded with the rules of the C runtime: an argument that
+   carries a space, a tab or a `"` is wrapped in double quotes, a literal `"`
+   inside it becomes `\"`, and the backslashes in front of a `"` are doubled.
+   This is the encoding that makes the program receive the argument byte for
+   byte. An argument that carries no space, tab or `"` is passed unchanged: an
+   unquoted `"` would be stripped by the C runtime parser and would move the
+   quoted regions that `cmd.exe` counts.
 2. Every character that `cmd.exe` treats as a metacharacter (`&`, `|`, `<`,
    `>`, `^` and the newline) and that lies outside a quoted region of the
    command line is escaped with `^`, the escape character of `cmd.exe`. The
@@ -110,6 +113,7 @@ the arguments arrive unchanged.
 | Argument contains | Result |
 |---|---|
 | `%VAR%` and `VAR` is set in the environment of the command | `cmd.exe` expands it; the tool warns before the command starts and names the argument |
+| `%VAR%` and `VAR` is set to an empty value | `cmd.exe` expands it to the empty string; the tool warns as well |
 | `%VAR%` and `VAR` is not set | The argument reaches the command unchanged; no warning |
 | `!VAR!` | The argument reaches the command unchanged; the delayed expansion of `cmd.exe` is off by default; no warning |
 

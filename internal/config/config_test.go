@@ -1634,22 +1634,47 @@ func TestSave_CreatesParentDirectoriesAndRestrictsPermissions(t *testing.T) {
 func TestLoad_WarnsTimeoutWithDetach(t *testing.T) {
 	// detach defaults to true, so a timeout is ignored and must produce a
 	// warning whether detach is set explicitly or not.
-	tests := []struct {
-		name         string
-		detachLine   string
-		wantWarnings int
-	}{
-		{name: "detach true warns", detachLine: "    detach: true\n", wantWarnings: 1},
-		{name: "detach omitted warns", detachLine: "", wantWarnings: 1},
-		{name: "detach false does not warn", detachLine: "    detach: false\n", wantWarnings: 0},
-	}
+	assertWarningTable(t,
+		"commands:\n  - name: \"test\"\n    cmd: \"echo\"\n    timeout: 5\n",
+		"timeout is ignored when detach is true",
+		[]warningCase{
+			{name: "detach true warns", line: "    detach: true\n", wantWarnings: 1},
+			{name: "detach omitted warns", line: "", wantWarnings: 1},
+			{name: "detach false does not warn", line: "    detach: false\n", wantWarnings: 0},
+		})
+}
 
-	for _, testCase := range tests {
+func TestLoad_WarnsShellPathWithoutShell(t *testing.T) {
+	// shell_path only applies to a command that runs through the shell, so
+	// the setting is reported as ignored when shell is false (the default).
+	assertWarningTable(t,
+		"commands:\n  - name: \"test\"\n    cmd: \"echo\"\n    shell_path: \"/bin/bash\"\n",
+		`command "test": shell_path has no effect unless shell is true`,
+		[]warningCase{
+			{name: "shell false warns", line: "    shell: false\n", wantWarnings: 1},
+			{name: "shell omitted warns", line: "", wantWarnings: 1},
+			{name: "shell true does not warn", line: "    shell: true\n", wantWarnings: 0},
+		})
+}
+
+// warningCase describes one case of a warning check: the line appended to the
+// configuration and the number of warnings it must produce.
+type warningCase struct {
+	name         string
+	line         string
+	wantWarnings int
+}
+
+// assertWarningTable loads the configuration built from the given prefix and
+// the line of every case, and checks the number of warnings and the text of the
+// first one.
+func assertWarningTable(t *testing.T, prefix, wantText string, cases []warningCase) {
+	t.Helper()
+
+	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			yamlContent := "commands:\n  - name: \"test\"\n    cmd: \"echo\"\n    timeout: 5\n" + testCase.detachLine
-			tmpDir := t.TempDir()
-			configPath := filepath.Join(tmpDir, "config.yaml")
-			if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(configPath, []byte(prefix+testCase.line), 0644); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 
@@ -1661,7 +1686,7 @@ func TestLoad_WarnsTimeoutWithDetach(t *testing.T) {
 			if len(cfg.Warnings) != testCase.wantWarnings {
 				t.Fatalf("expected %d warning(s), got %d: %v", testCase.wantWarnings, len(cfg.Warnings), cfg.Warnings)
 			}
-			if testCase.wantWarnings > 0 && !strings.Contains(cfg.Warnings[0], "timeout is ignored when detach is true") {
+			if testCase.wantWarnings > 0 && !strings.Contains(cfg.Warnings[0], wantText) {
 				t.Errorf("unexpected warning: %q", cfg.Warnings[0])
 			}
 		})

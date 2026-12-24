@@ -22,6 +22,7 @@ probe is running, or after the last command has been started.
 | The context was canceled and a command would be started | No further process is started |
 | A command runs without detaching and the context is canceled | The process group is terminated, as it is today, and the run reports the interruption |
 | The last command has already been started when the interruption arrives | The started commands keep running; the run reports the interruption |
+| A readiness probe runs and the context is canceled | The command was already started, so it is not reported as skipped: its health check fails with the cancellation, and the run reports the interruption |
 | The run ends normally | The status of the run is unchanged: the success message and the status 0 |
 
 The commands that were skipped because of the interruption are collected while
@@ -40,7 +41,15 @@ When the run ends, it returns an error that names every command that was not
 started:
 
 ```text
-run interrupted: 2 commands were not started: api, worker
+run interrupted: 2 commands were not started: api, worker: context canceled
+```
+
+An interruption that leaves no command to report — it arrived after the last
+command was started, or while a readiness probe was running — is reported all
+the same, so that the run never ends as a successful one:
+
+```text
+run interrupted: no command was started after the interruption: context canceled
 ```
 
 The error wraps `context.Canceled`, so that a caller of the library can
@@ -49,7 +58,7 @@ recognize the condition with `errors.Is(err, context.Canceled)`.
 The CLI prints the error on standard error and ends with a non-zero status:
 
 ```text
-Error: error running commands: run interrupted: 2 commands were not started: api, worker
+Error: error running commands: run interrupted: 2 commands were not started: api, worker: context canceled
 ```
 
 ## The exit status

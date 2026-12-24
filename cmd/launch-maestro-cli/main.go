@@ -57,15 +57,26 @@ func main() {
 		os.Exit(0)
 	}
 
-	if err := runCommand(flag.Args(), *configPath, *restart); err != nil {
+	// The context carries the interruption of the tool to the run of a
+	// configuration, which reports the commands it did not start.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	err := runCommand(ctx, flag.Args(), *configPath, *restart)
+	cancel()
+
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
 
-func runCommand(args []string, globalConfigPath string, restart bool) error {
+// runCommand dispatches the sub-command given on the command line. The
+// context carries the interruption of the process: it is canceled when the
+// user interrupts the tool, and the run of a configuration reports the
+// interruption through it.
+func runCommand(ctx context.Context, args []string, globalConfigPath string, restart bool) error {
 	if len(args) == 0 {
-		return run(configPathOrDefault(globalConfigPath), restart)
+		return run(ctx, configPathOrDefault(globalConfigPath), restart)
 	}
 
 	return runSubcommand(args[0], args[1:], globalConfigPath)
@@ -105,7 +116,11 @@ func configPathOrDefault(configPath string) string {
 	return configPath
 }
 
-func run(configPath string, restart bool) error {
+// run launches the commands of the configuration. The context carries the
+// interruption of the tool: an interrupted run reports the commands it did not
+// start and ends with an error, even when the interruption arrived after the
+// last command was started.
+func run(ctx context.Context, configPath string, restart bool) error {
 	log := logger.New()
 
 	cfg, err := config.Load(configPath)
@@ -115,9 +130,6 @@ func run(configPath string, restart bool) error {
 	for _, warning := range cfg.Warnings {
 		log.Warn(warning)
 	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 
 	absPath, err := filepath.Abs(configPath)
 	if err != nil {
@@ -224,8 +236,17 @@ func addCmd(args []string, globalConfigPath string) error {
 		return err
 	}
 
+	// A command may carry a setting that has no effect, such as a shell path
+	// without the shell. The warning is shown so that the setting is not
+	// added silently.
+	warnings := cfg.Warnings
+
 	if err := cfg.Save(*configPath); err != nil {
 		return err
+	}
+
+	for _, warning := range warnings {
+		_, _ = fmt.Fprintf(os.Stdout, "warning: %s\n", warning)
 	}
 
 	_, _ = fmt.Fprint(os.Stdout, "command ", strconv.Quote(*name), " added to ", *configPath, "\n")

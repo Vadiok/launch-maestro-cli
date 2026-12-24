@@ -136,7 +136,7 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	waitGroup.Wait()
 	close(errCh)
 
-	return errors.Join(l.collectLaunchErrors(errCh), l.interruptionError())
+	return errors.Join(l.collectLaunchErrors(errCh), l.interruptionError(ctx))
 }
 
 // runCommand waits for the dependencies of the command, launches it and runs
@@ -208,15 +208,24 @@ func (l *Launcher) markSkipped(name string) {
 }
 
 // interruptionError returns the error that reports the commands that were
-// not started because the run was interrupted. It returns nil when no
-// command was skipped.
-func (l *Launcher) interruptionError() error {
+// not started because the run was interrupted. It returns nil when the run
+// was not interrupted.
+//
+// An interruption that arrives after the last command was started leaves no
+// command to report, but the run was interrupted all the same: it returns an
+// error that wraps the error of the context, so that the run does not end as
+// a successful one.
+func (l *Launcher) interruptionError(ctx context.Context) error {
 	l.mu.Lock()
 	skipped := make([]string, len(l.skipped))
 	copy(skipped, l.skipped)
 	l.mu.Unlock()
 
 	if len(skipped) == 0 {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("run interrupted: no command was started after the interruption: %w", err)
+		}
+
 		return nil
 	}
 

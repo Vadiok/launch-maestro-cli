@@ -121,6 +121,7 @@ launch-maestro-cli -config config.yaml -restart
 | `--timeout` | number (seconds) | | Execution timeout in seconds (for `detach: false`) — must be within the representable range (see below) |
 | `--detach` | bool | `true` | Run in background |
 | `--shell` | bool | `false` | Run via shell |
+| `--shell_path` | string | | Shell to run the command through, e.g. `/bin/bash` (only with `--shell`; without it the setting has no effect and `add` reports it) |
 | `--env` | string | | Environment variables as `KEY=VAL`, comma-separated |
 | `-cwd` | string | | Working directory |
 | `--depends_on` | string | | Dependency names, comma-separated |
@@ -159,6 +160,18 @@ number of commands.
 The PID file records the start time of every process, so a PID that was
 reused by an unrelated process after the tracked one exited is never
 signaled.
+
+Which identity check the tool uses depends on the platform:
+
+| Platform | Identity check | Residual window |
+|----------|----------------|-----------------|
+| Linux | The process instance is pinned with a `pidfd` and signaled through it; the start time must match as well | None: a handle cannot be moved to another process |
+| Windows | The process is pinned with a process handle and terminated through it; the creation time must match as well | None: a handle cannot be moved to another process |
+| macOS, other platforms | The start time is compared again immediately before the signal | The PID can be reused between that comparison and the signal, so an unrelated process can be signaled in that window; the window is the time of one `kill` call |
+
+Where a pinned handle cannot be opened — for example when the process does
+not belong to the user — the start-time comparison is the only protection,
+the same as on the platforms that have no handle.
 
 A process whose identity cannot be verified — for example an entry written by
 an older version of the tool, which carries no start time — is not signaled
@@ -305,23 +318,23 @@ interprets the argument.
 
 On Windows the argument is read by two parsers: the program reads the command
 line with the rules of `CommandLineToArgvW`, and `cmd.exe` reads it first. The
-encoding serves both: the argument is encoded with the rules of the C runtime
-(one pair of double quotes, `"` becomes `\"`, and the backslashes in front of a
-`"` are doubled), every metacharacter that `cmd.exe` would act on outside a
-quoted region (`&`, `|`, `<`, `>`, `^` and the newline) is escaped with `^`, and
-the whole payload is wrapped in one pair of double quotes and handed to
-`cmd.exe /S /C`.
+encoding serves both: an argument that carries a space, a tab or a double quote
+is wrapped in one pair of double quotes, `"` becomes `\"`, and the backslashes
+in front of a `"` are doubled; every metacharacter that `cmd.exe` would act on
+outside a quoted region (`&`, `|`, `<`, `>`, `^` and the newline) is escaped
+with `^`; and the whole payload is wrapped in one pair of double quotes and
+handed to `cmd.exe /S /C`.
 
 Two limitations remain on Windows:
 
-- `cmd.exe` expands a percent reference to a variable that is set, and no
-  quoting prevents it. When an argument contains such a reference and the
-  variable is set in the environment of the command, a warning that names the
-  command, the position of the argument and the reference itself (never the
-  text of the argument) is printed on standard error before the command
-  starts, and the run continues. A reference to a variable that is not set
-  reaches the command unchanged, and so does `!VAR!`, because the delayed
-  expansion of `cmd.exe` is off by default.
+- `cmd.exe` expands a percent reference to a variable that is set — including a
+  variable that is set to an empty value — and no quoting prevents it. When an
+  argument contains such a reference and the variable is set in the environment
+  of the command, a warning that names the command, the position of the
+  argument and the reference itself (never the text of the argument) is printed
+  on standard error before the command starts, and the run continues. A
+  reference to a variable that is not set reaches the command unchanged, and so
+  does `!VAR!`, because the delayed expansion of `cmd.exe` is off by default.
 - A `shell_path` that names another shell on Windows replaces `cmd.exe`, and
   the arguments then follow the quoting rules of that shell.
 
@@ -349,6 +362,20 @@ instead:
 ```yaml
     args: ["--port", "${APP_PORT:?the port is required}"]
 ```
+
+The forms resolve as follows:
+
+1. `$VAR` and `${VAR}` expand to the value of the variable. A variable that is
+   set to an empty value expands to an empty string without a warning; only a
+   variable that is not set is reported.
+2. `${VAR:-default}` expands to the value of the variable when it is set to a
+   non-empty value, and to the default otherwise — so the default is used both
+   for a variable that is not set and for one that is set to an empty value.
+3. The default of `${VAR:-default}` is resolved only when it is used, so
+   `${A:-${B}}` resolves `B` only when `A` is unset or empty.
+4. `${VAR:?message}` fails the configuration when the variable is not set or is
+   set to an empty value.
+5. `$$` is a literal dollar sign and is not expanded.
 
 A file with several YAML documents is rejected: the configuration must be a
 single document. Every second document is rejected, also when it is empty or
@@ -431,14 +458,27 @@ In this example:
 | `0` | The invocation did what it was asked to do: every command was started, every requested process was stopped (or was already gone, or was deliberately left untouched), a `stop` of an untracked command reported a warning, or `-version` printed the version |
 | `1` | An error was printed on standard error: an invalid or refused configuration, a command that failed to start or failed its health check, or an interrupted run |
 
-An interrupted run (`SIGINT` or `SIGTERM`) starts no further process: commands
-that were already running are stopped, and every command that was not started
-is named in the error and in a structured log entry, then the tool exits with
-status 1:
+An interrupted run (`SIGINT` or `SIGTERM`) starts no further process: every
+command that was not started is named in the error and in a structured log
+entry, and the tool exits with status 1:
 
 ```text
-Error: run interrupted: 2 commands were not started: api, web: context canceled
+Error: error running commands: run interrupted: 2 commands were not started: api, web: context canceled
 ```
+
+The commands that were already started are not stopped by the interruption:
+
+- a command with `detach: true` is released, so it outlives the run;
+- a command with `detach: false` is a child of the tool, so it is terminated
+  together with the run, after a grace period.
+
+An interruption that arrives after the last command was started leaves no
+command to report; the run still fails, and the report says
+`run interrupted: no command was started after the interruption`. An
+interruption that arrives while a readiness probe runs reports the command as a
+failed health check, for example
+`command "db" health check failed: context canceled`, together with the
+interruption.
 
 ## Docker
 
