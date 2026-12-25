@@ -1,3 +1,15 @@
+## Convergence Findings
+| ID | Gap Type | Severity | Source | Evidence | Remaining Work |
+|----|----------|----------|--------|----------|----------------|
+| F1 | partial | MEDIUM | FR-015 |   function always uses case-insensitive dedup () and filtering (), regardless of platform. On Linux/macOS this incorrectly treats  and  as the same key, violating FR-015 scenario 4 which requires case-sensitive platforms to preserve current behavior. | Fix  to only apply case-insensitive deduplication/filtering on Windows; on case-sensitive platforms (Linux, macOS) use exact string matching |
+
+**Summary metrics:**
+
+- Requirements / acceptance criteria checked: 15 (FR-001 through FR-015)
+- Plan decisions checked: 1 (FR-015 Windows case-insensitive env dedup)
+- Constitution principles checked: 8 (all passed)
+- Findings by gap type: missing: 0, partial: 1, contradicts: 0, unrequested: 0
+- Findings by severity: CRITICAL: 0, HIGH: 0, MEDIUM: 1, LOW: 0>
 ---
 description: "Task list for Process-signal and launcher-runtime safety (007-process-signal-safety)"
 ---
@@ -238,3 +250,59 @@ With multiple developers:
 - Platform-specific code must live in build-tagged files (`procid_*.go`, `sysproc_*.go`) (Constitution Principle VI)
 - Tests must use the standard library only; no `testify`/`gomock` (Constitution Technical Constraints)
 - Changes are confined to `internal/launcher/`; no `api/` changes, no config schema changes (plan.md Constitution Check)
+
+## Phase 9: Convergence
+
+- [X] T033 Fix `buildEnv` function to only apply case-insensitive deduplication and filtering on Windows; on case-sensitive platforms (Linux, macOS) use exact string matching per FR-015 (<source-ref>FR-015</source-ref> <gap-type>partial</gap-type>)
+
+### Dependencies & Execution Order
+
+### Phase Dependencies
+
+- **Setup (Phase 1)**: No dependencies - can start immediately
+- **Foundational (Phase 2)**: Depends on Setup completion - BLOCKS all user stories
+- **User Stories (Phase 3-7)**: All depend on Foundational phase completion
+  - User stories can proceed in parallel (if staffed) or sequentially in priority order (P1 → P2 → P3)
+  - US1 and US2 (both P1) are independent and can be implemented in parallel
+  - US3 and US4 (both P2) are independent and can be implemented in parallel
+  - US5 (P3) can start once P1 and P2 stories are complete
+- **Polish (Phase 8)**: Depends on all user stories being complete
+
+### User Story Dependencies
+
+- **User Story 1 (P1)**: Can start after Foundational (Phase 2) - No dependencies on other stories
+- **User Story 2 (P1)**: Can start after Foundational (Phase 2) - No dependencies on other stories; independent of US1
+- **User Story 3 (P2)**: Can start after Foundational (Phase 2) - No dependencies on other stories
+- **User Story 4 (P2)**: Can start after Foundational (Phase 2) - No dependencies on other stories
+- **User Story 5 (P3)**: Can start after Foundational (Phase 2) - No dependencies on other stories
+
+### Within Each User Story
+
+- Tests before or alongside implementation
+- Core fix before verification
+- Story complete before moving to next priority
+
+### Parallel Opportunities
+
+- All Setup tasks marked [P] can run in parallel
+- All Foundational tasks marked [P] can run in parallel (within Phase 2)
+- Once Foundational phase completes, all user stories can start in parallel (if team capacity allows)
+- US1 and US2 (both P1) can be implemented in parallel by different developers
+- US3 and US4 (both P2) can be implemented in parallel by different developers
+- All tasks marked [P] within a story can run in parallel (different files, no dependencies)
+- Polish tasks marked [P] can run in parallel## Convergence Findings
+
+| ID | Gap Type | Severity | Source | Evidence | Remaining Work |
+|----|----------|----------|--------|----------|----------------|
+| F1 | partial | MEDIUM | FR-015 | internal/launcher/launcher.go buildEnv function always uses case-insensitive dedup and filtering, regardless of platform. On Linux/macOS this incorrectly treats VAR and var as the same key, violating FR-015 scenario 4 which requires case-sensitive platforms to preserve current behavior. | Fix buildEnv to only apply case-insensitive dedup/filtering on Windows; on case-sensitive platforms (Linux, macOS) use exact string matching |
+
+**Summary metrics:**
+
+- Requirements / acceptance criteria checked: 15 (FR-001 through FR-015)
+- Plan decisions checked: 1 (FR-015 Windows case-insensitive env dedup)
+- Constitution principles checked: 8 (all passed)
+- Findings by gap type: missing: 0, partial: 1, contradicts: 0, unrequested: 0
+- Findings by severity: CRITICAL: 0, HIGH: 0, MEDIUM: 1, LOW: 0
+## Phase 10: Convergence
+
+- [ ] T034 Fix buildEnv function to only apply case-insensitive deduplication and filtering on Windows; on case-sensitive platforms (Linux, macOS) use exact string matching per FR-015 (<source-ref>FR-015</source-ref> <gap-type>partial</gap-type>)
