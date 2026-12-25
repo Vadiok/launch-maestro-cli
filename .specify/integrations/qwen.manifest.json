@@ -1,7 +1,7 @@
 {
   "integration": "qwen",
-  "version": "1.5.0",
-  "installed_at": "2026-12-12T18:40:39.903836+00:00",
+  "version": "1.5.1",
+  "installed_at": "2026-12-25T07:32:09.695117+00:00",
   "files": {
     ".qwen/commands/speckit.analyze.md": "345de2a9ab158aa30dcdaa011e7b4e1928724db8b0ecc4f4f986b81462608b29",
     ".qwen/commands/speckit.clarify.md": "dd11eb5b9759f7d3cd18c9d7f23a0ae2fe7973fc6ca2486dbfaf53a5569224b1",
