@@ -601,9 +601,22 @@ func probeTimeout(ctx context.Context) time.Duration {
 func (l *Launcher) buildEnv(customEnv map[string]string) []string {
 	env := os.Environ()
 	result := make([]string, 0, len(env)+len(customEnv))
+
+	// Quick path: if no custom environment, just return inherited env.
+	if len(customEnv) == 0 {
+		return env
+	}
+
+	// Build a set of custom keys for fast lookup.
+	customKeys := make(map[string]bool, len(customEnv))
+	for k := range customEnv {
+		customKeys[k] = true
+	}
+
 	for _, e := range env {
 		key := strings.SplitN(e, "=", 2)[0]
-		if _, exists := customEnv[key]; !exists {
+		// Skip inherited entry if a custom key exactly matches.
+		if !customKeys[key] {
 			result = append(result, e)
 		}
 	}

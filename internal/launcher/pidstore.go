@@ -16,8 +16,9 @@ import (
 )
 
 // stopGracePeriod is how long stop waits for a process to exit after
-// SIGTERM before escalating to SIGKILL.
-const stopGracePeriod = 10 * time.Second
+// SIGTERM before escalating to SIGKILL. It is a variable so that tests can
+// shrink it.
+var stopGracePeriod = 10 * time.Second
 
 // maxStopConcurrency limits how many processes are stopped at the same time.
 const maxStopConcurrency = 8
@@ -25,6 +26,28 @@ const maxStopConcurrency = 8
 // errStopGraceExpired is returned when a process is still running after the
 // stop grace period.
 var errStopGraceExpired = errors.New("stop grace period expired")
+
+// errGroupIdentityUnverified is returned when the identity of a process
+// cannot be re-confirmed right before a raw group signal is sent, so the
+// group signal is withheld.
+var errGroupIdentityUnverified = errors.New("process identity could not be re-confirmed, group signal withheld") //nolint
+
+// errGroupIdentityReused is returned when the PID is owned by another
+// process than the tracked one, so the group signal is withheld.
+var errGroupIdentityReused = errors.New("process identifier was reused by another process, group signal withheld") //nolint
+
+// recheckStartTime re-reads the start time of a process. It is a variable
+// so tests can simulate a PID being taken over by another process between
+// the identity check and the group signal.
+var recheckStartTime = processStartTime //nolint
+
+// groupTerminate and groupForceKill are the group signal handlers used
+// after the identity of the tracked process has been re-checked. They are
+// variables so tests can observe them instead of signaling real processes.
+var (
+	groupTerminate = terminateProcess //nolint
+	groupForceKill = forceKillProcess //nolint
+)
 
 // ErrCommandNotTracked is returned when stopping a command that has no
 // tracked process. The CLI matches it to report the situation as a warning
@@ -506,6 +529,46 @@ func (s *PIDStore) write(entries map[string]trackedProcess) error {
 	return nil
 }
 
+// removeIfSame deletes the entry for name only when it still identifies the
+// same process (same pid and start time) as when the caller took the
+// snapshot. It reports whether the entry was removed. The comparison happens
+// inside the same locked read-modify-write that persists the removal, so an
+// entry that was replaced by a concurrent invocation is never removed.
+func (s *PIDStore) removeIfSame(name string, snapshot trackedProcess) (bool, error) {
+	removed := false
+	err := s.update(func(data map[string]trackedProcess) {
+		current, ok := data[name]
+		if !ok {
+			return
+		}
+		if current.PID != snapshot.PID || current.StartTime != snapshot.StartTime {
+			return
+		}
+		delete(data, name)
+		removed = true
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return removed, nil
+}
+
+// removeTracked removes the entry for name only when it still identifies the
+// given snapshot. A replaced entry is kept, because it belongs to a newer
+// process that must stay tracked. Failures are logged instead of returned,
+// so the caller can carry on with the stop result it already has.
+func (s *PIDStore) removeTracked(name string, snapshot trackedProcess) {
+	removed, err := s.removeIfSame(name, snapshot)
+	switch {
+	case err != nil:
+		s.log.Warn("failed to persist pid store", "path", s.path, "error", err)
+	case !removed:
+		s.log.Info("the tracked entry was replaced by another invocation, keeping the new entry",
+			"name", name, "pid", snapshot.PID)
+	}
+}
+
 // remove deletes name from the store and persists the change.
 func (s *PIDStore) remove(name string) error {
 	return s.update(func(data map[string]trackedProcess) {
@@ -540,7 +603,7 @@ func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) (Sto
 
 	if err := terminateTracked(entry, handle); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
-			_ = s.remove(name)
+			s.removeTracked(name, entry)
 			s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 
 			return StopResultGone, nil
@@ -553,9 +616,7 @@ func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) (Sto
 		return StopResultLeftUntouched, err
 	}
 
-	if err := s.remove(name); err != nil {
-		return StopResultLeftUntouched, err
-	}
+	s.removeTracked(name, entry)
 	s.log.Info("process stopped", "name", name, "pid", entry.PID)
 
 	return StopResultStopped, nil
@@ -576,7 +637,7 @@ func (s *PIDStore) checkIdentity(
 	case identityReused:
 		// The PID was reused by an unrelated process: signaling it would
 		// terminate a process that was never launched by launch-maestro.
-		_ = s.remove(name)
+		s.removeTracked(name, entry)
 		s.log.Warn("pid reused by another process, leaving it untouched", "name", name, "pid", entry.PID)
 
 		return StopResultLeftUntouched, false
@@ -590,7 +651,7 @@ func (s *PIDStore) checkIdentity(
 		}
 		s.log.Warn("the identity of command cannot be verified, stopping it anyway", "name", name, "pid", entry.PID)
 	case identityGone:
-		_ = s.remove(name)
+		s.removeTracked(name, entry)
 		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 
 		return StopResultGone, false
@@ -617,6 +678,57 @@ func terminateTracked(entry trackedProcess, handle processHandle) error {
 	}
 
 	return terminateProcess(entry.PID)
+}
+
+// signalGroupAfterVerify re-checks the identity of entry and, only when the
+// process still owns its identifier, signals the process group through sig.
+//
+// The pinned handle protects only the tracked instance itself, so a signal
+// to the process group is sent by raw pid and must be preceded by a fresh
+// identity check: a PID that was taken over by an unrelated process in the
+// meantime must never receive the signal. An entry whose start time was
+// never recorded cannot be re-checked, so the group signal is sent only
+// when the operator explicitly allows unverified processes. A process that
+// is already gone is reported as os.ErrProcessDone.
+func signalGroupAfterVerify(entry trackedProcess, allowUnverified bool, sig func(int) error) error { //nolint
+	startTime, ok := recheckStartTime(entry.PID)
+	if !ok {
+		if IsProcessRunning(entry.PID) {
+			if allowUnverified {
+				return sig(entry.PID)
+			}
+
+			return errGroupIdentityUnverified
+		}
+
+		return os.ErrProcessDone
+	}
+	if entry.StartTime != 0 {
+		if startTime != entry.StartTime {
+			return errGroupIdentityReused
+		}
+
+		return sig(entry.PID)
+	}
+	if !allowUnverified {
+		return errGroupIdentityUnverified
+	}
+
+	return sig(entry.PID)
+}
+
+// logGroupSignalOutcome reports why a group signal was not delivered. A
+// missing process group is not worth a warning: the tracked process is the
+// one that matters and it was signaled through its handle or is gone.
+func logGroupSignalOutcome(log *slog.Logger, entry trackedProcess, err error) { //nolint
+	switch {
+	case err == nil, errors.Is(err, os.ErrProcessDone):
+	case errors.Is(err, errGroupIdentityUnverified), errors.Is(err, errGroupIdentityReused):
+		log.Warn("skipped the process group signal, the identity of the tracked process could not be re-confirmed",
+			"pid", entry.PID)
+	default:
+		log.Warn("could not signal the process group", "pid", entry.PID, "error", err)
+	}
 }
 
 // waitForStop waits for the terminated process to exit and escalates to
