@@ -19,7 +19,7 @@ orphaned.
 ## Commands
 - `stop -name X` — gracefully stop a detached command (SIGTERM → 10s → SIGKILL). A command that is not tracked is reported as a warning and the invocation ends successfully
 - `stop -name X -force-unverified` — also signal a process whose identity cannot be verified, after a loud warning
-- `stop-all` — stop all tracked commands in topological order. When no process is tracked, it reports that there is nothing to stop
+- `stop-all` — stop all tracked commands in reverse dependency order (a command is stopped before the commands it depends on). When no process is tracked, it reports that there is nothing to stop
 
 ## Process identity
 Every entry of the PID file records the start time of its process. Before a
@@ -41,6 +41,7 @@ before the signal.
 
 ## Files
 - `internal/launcher/pidstore.go` — atomic JSON store
-- `internal/launcher/sysproc_linux.go` — Setsid, process group signals
-- `internal/launcher/sysproc_darwin.go` — zombie detection via the kernel process table
-- `internal/launcher/sysproc_otherunix.go` — zombie detection fallback (not supported, a zombie counts as running)
+- `internal/launcher/sysproc_unix.go` — Unix process-group signal helpers (Setsid, pgid management); zombie detection is handled by platform-specific files
+- `internal/launcher/sysproc_linux.go` — Linux-specific: `isZombie` detection via `/proc` only; does NOT contain process-group management or Setsid
+- `internal/launcher/sysproc_darwin.go` — Darwin-specific: `isZombie` detection via `unix.SysctlKinfoProc("kern.proc.pid.<pid>")` only; does NOT use kqueue/ or contain process-group management
+- `internal/launcher/sysproc_windows.go` — Windows-specific: process-group management via `CREATE_NEW_PROCESS_GROUP`/`DETACHED_PROCESS`, tree kill via `taskkill /T`; does NOT use `SetConsoleCtrlHandler`

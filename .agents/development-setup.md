@@ -20,7 +20,7 @@ make build
 
 | Tool | Version | Install Command |
 |------|---------|-----------------|
-| Go | 1.27+ | [go.dev](https://go.dev/dl/) |
+| Go | 1.27.5 | [go.dev](https://go.dev/dl/) |
 | golangci-lint | v2.15.0 (CI pin) | `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0` |
 | goimports | optional | Bundled in golangci-lint; install separately only for editor integration |
 
@@ -101,31 +101,42 @@ format-on-save does not do, so run `make fmt` before committing and `make fmt-ch
 - Run `make fmt` before committing: the standard also applies `gci` import grouping
 
 ## Project Structure Details
-
+ 
 ```
 launch-maestro-cli/
-├── AGENTS.md              # AI agent instructions (this file)
-├── DEVELOPMENT.md         # This file
-├── CONTRIBUTING.md        # Contribution guidelines
-├── TESTING.md             # Testing conventions
-├── .golangci.yml          # Linter configuration
-├── go.mod / go.sum        # Go module files
-├── Makefile               # Build automation
-├── config.example.yaml    # Example configuration
-├── bin/                   # Build output (gitignored)
+├── AGENTS.md              # AI agent instructions
+├── .agents/
+│   ├── development-setup.md   # This file
+│   ├── quick-reference.md     # Project structure quick reference
+│   ├── process-management.md  # PID/store/stop mechanics
+│   ├── skills/                # Skill helper guides
+│   │   ├── autofix-lint.md
+│   │   ├── add-config-field.md
+│   │   └── debug-process-issues.md
+│   └── to-do/
+│       ├── BUGS.md            # Defect tracking
+│       └── FEATURES.md        # Enhancement tracking
+├── api/                       # Public Go API wrapping config and launcher
+│   ├── api.go
+│   └── api_test.go
 ├── cmd/
 │   └── launch-maestro-cli/    # CLI entry point
 │       └── main.go
 ├── internal/
-│   ├── config/            # Config package (exported types)
+│   ├── config/                # Config types, YAML, validation, topo sort
 │   │   ├── config.go
 │   │   └── config_test.go
-│   ├── launcher/          # Core execution logic
+│   ├── launcher/              # Core execution logic
 │   │   ├── launcher.go
 │   │   └── launcher_test.go
-│   └── logger/            # Logging abstraction
+│   └── logger/                # Logging abstraction
 │       └── logger.go
-└── README.md              # User documentation
+├── .golangci.yml              # Linter configuration
+├── go.mod / go.sum            # Go module files
+├── Makefile                   # Build automation
+├── config.example.yaml        # Example configuration
+├── bin/                       # Build output (gitignored)
+├── README.md                  # User documentation
 ```
 
 ## Adding New Features

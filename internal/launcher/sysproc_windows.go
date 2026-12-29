@@ -25,7 +25,7 @@ func sysProcAttr(detached bool) *syscall.SysProcAttr {
 
 // killProcessGroup terminates the process and its descendants. Windows has
 // no POSIX process groups, so the whole tree is terminated with taskkill.
-func killProcessGroup(pid int, _ syscall.Signal) error { return terminateProcess(pid) }
+func killProcessGroup(pid int, _ syscall.Signal) error { return killProcessTree(pid, false) }
 
 // terminateProcess terminates the process and all of its descendants.
 func terminateProcess(pid int) error { return killProcessTree(pid, false) }
@@ -33,6 +33,16 @@ func terminateProcess(pid int) error { return killProcessTree(pid, false) }
 // forceKillProcess terminates the process and all of its descendants without
 // giving them a chance to clean up.
 func forceKillProcess(pid int) error { return killProcessTree(pid, true) }
+
+// killProcessGroupWithWatchdog terminates the process tree on Windows. Since
+// taskkill with /T already terminates the whole tree, this is equivalent to
+// forceKillProcess when force is true, and to killProcessGroup otherwise.
+func killProcessGroupWithWatchdog(pid int, force bool) error {
+	if force {
+		return forceKillProcess(pid)
+	}
+	return killProcessGroup(pid, 0)
+}
 
 // killProcessTree terminates the process with pid and all of its descendants
 // using taskkill. When taskkill is not available, the process itself is
@@ -100,4 +110,11 @@ func processGone(pid int) bool {
 	}
 
 	return code != stillActive
+}
+
+// processGroupAlive reports whether the process with pid is still running.
+// Windows has no POSIX process groups, so the liveness of the leader is the
+// best available approximation; taskkill /T terminates the whole tree.
+func processGroupAlive(pid int) bool {
+	return pid > 0 && !processGone(pid)
 }

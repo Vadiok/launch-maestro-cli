@@ -1306,14 +1306,54 @@ func TestConfig_AddCommand_Invalid(t *testing.T) {
 }
 
 func TestConfig_AddCommand_InvalidDependency(t *testing.T) {
-	cfg := &Config{Commands: []Command{{Name: "a", Cmd: "echo"}}}
+	cfg := &Config{
+		Commands: []Command{{Name: "a", Cmd: "echo", Args: StringOrList{"hello"}}},
+		Warnings: []string{"pre-existing warning"},
+	}
 
 	err := cfg.AddCommand(Command{Name: "b", Cmd: "echo", DependsOn: []string{"missing"}})
 	if err == nil {
 		t.Fatal("expected error for missing dependency")
 	}
 	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if cfg.Commands[0].Name != "a" || cfg.Commands[0].Cmd != "echo" ||
+		len(cfg.Commands[0].Args) != 1 || cfg.Commands[0].Args[0] != "hello" {
+		t.Errorf("expected original command to be restored, got %+v", cfg.Commands[0])
+	}
+	if len(cfg.Warnings) != 1 || cfg.Warnings[0] != "pre-existing warning" {
+		t.Errorf("expected Warnings to be restored, got %v", cfg.Warnings)
+	}
+}
+
+// TestConfig_AddCommand_FailureLeavesWarningsUnchanged verifies that a failed
+// AddCommand leaves Warnings unchanged, so a failed add has no observable
+// side effects on the configuration's warnings list (BUG-10, FR-9).
+func TestConfig_AddCommand_FailureLeavesWarningsUnchanged(t *testing.T) {
+	cfg := &Config{
+		Commands: []Command{{Name: "a", Cmd: "echo"}},
+		Warnings: []string{"pre-existing warning"},
+	}
+
+	originalWarnings := make([]string, len(cfg.Warnings))
+	copy(originalWarnings, cfg.Warnings)
+
+	err := cfg.AddCommand(Command{Name: "a", Cmd: "ls"}) // duplicate name
+	if err == nil {
+		t.Fatal("expected error for duplicate command name")
+	}
+
+	if len(cfg.Commands) != 1 {
 		t.Errorf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if len(cfg.Warnings) != len(originalWarnings) {
+		t.Errorf("expected %d warnings, got %d: %v", len(originalWarnings), len(cfg.Warnings), cfg.Warnings)
+	}
+	for i := range originalWarnings {
+		if cfg.Warnings[i] != originalWarnings[i] {
+			t.Errorf("warning %d: got %q, want %q", i, cfg.Warnings[i], originalWarnings[i])
+		}
 	}
 }
 

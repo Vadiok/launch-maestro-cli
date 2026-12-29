@@ -109,6 +109,34 @@ and launches it again:
 launch-maestro-cli -config config.yaml -restart
 ```
 
+`-restart` is only valid for the main command (no subcommand). Using it with
+a subcommand such as `list` or `stop-all` is rejected with a clear usage
+error and exit code 2:
+
+```bash
+launch-maestro-cli -restart list   # rejected: usage error, exit code 2
+```
+
+### Logging
+
+The tool writes structured logs to standard error as JSON. The default level is
+`Info`: entries record the command name and PID, never the command's argument
+values or full command line.
+
+The working directory (`cwd`), detach mode (`detach`), and full command-line
+details (the `full_cmd` field) are logged only at `Debug` level. Values supplied
+through a command's `env` field are never written to logs at any level.
+
+Debug logging is opt-in. The CLI does not expose a log-level flag yet; the
+global `-log-level` and `-log-format` flags are tracked as FEA-04. Go API
+consumers can enable Debug logging by passing a `*slog.Logger` configured at
+Debug level to `api.WithLogger`:
+
+```go
+log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+runner := api.NewRunner(cfg, api.WithLogger(log))
+```
+
 ### `add` command flags
 
 | Flag | Type | Default | Description |
@@ -165,8 +193,8 @@ Which identity check the tool uses depends on the platform:
 
 | Platform | Identity check | Residual window |
 |----------|----------------|-----------------|
-| Linux | The process instance is pinned with a `pidfd` and signaled through it; the start time must match as well | None: a handle cannot be moved to another process |
-| Windows | The process is pinned with a process handle and terminated through it; the creation time must match as well | None: a handle cannot be moved to another process |
+| Linux | The process instance is pinned with a `pidfd` and signaled through it; the start time must match as well; the process group is then signaled by raw PID after identity re-verification | The tracked instance is protected by the handle, but the group signal is sent by raw PID after re-verification: a PID reused between re-verification and the `kill` call can receive the group signal |
+| Windows | The process is pinned with a process handle and terminated through it; the creation time must match as well; the process group is then signaled by raw PID after identity re-verification | The tracked instance is protected by the handle, but the group signal is sent by raw PID after re-verification: a PID reused between re-verification and the `kill` call can receive the group signal |
 | macOS, other platforms | The start time is compared again immediately before the signal | The PID can be reused between that comparison and the signal, so an unrelated process can be signaled in that window; the window is the time of one `kill` call |
 
 Where a pinned handle cannot be opened — for example when the process does
@@ -411,7 +439,10 @@ commands:
 The probe command is executed directly (not via a shell) and is considered
 successful when it exits with code 0. If the probe does not succeed within
 `timeout`, the command is marked as failed and dependent commands are not
-launched.
+launched. A timed-out or canceled probe terminates the whole probe process
+tree: the probe process and any children it spawned are signaled with
+SIGTERM, then escalated to SIGKILL after the grace period, so no probe
+process outlives the readiness check.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -456,7 +487,8 @@ In this example:
 | Code | Meaning |
 |------|---------|
 | `0` | The invocation did what it was asked to do: every command was started, every requested process was stopped (or was already gone, or was deliberately left untouched), a `stop` of an untracked command reported a warning, or `-version` printed the version |
-| `1` | An error was printed on standard error: an invalid or refused configuration, a command that failed to start or failed its health check, or an interrupted run |
+| `1` | An error was printed on standard error: an invalid or refused configuration, a command that failed to start or failed its health check, or the run was interrupted (`SIGINT` or `SIGTERM`) |
+| `2` | A usage error: `-restart` used with a subcommand, an unknown subcommand, or a flag parsing error |
 
 An interrupted run (`SIGINT` or `SIGTERM`) starts no further process: every
 command that was not started is named in the error and in a structured log

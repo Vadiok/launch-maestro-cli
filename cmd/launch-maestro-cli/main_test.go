@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -12,8 +13,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/launcher"
@@ -64,6 +67,134 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 	}
 	if !launcher.IsProcessRunning(secondPID) {
 		t.Error("the process of the restarted run is not running")
+	}
+}
+
+// TestRunCommand_RejectsRestartWithSubcommand verifies that -restart used
+// together with an explicit subcommand is rejected with a clear usage error
+// (BUG-11, FR-8).
+func TestRunCommand_RejectsRestartWithSubcommand(t *testing.T) {
+	err := runCommand(context.Background(), []string{"list"}, "", true)
+	if err == nil {
+		t.Fatal("expected an error for -restart with a subcommand")
+	}
+	if !errors.Is(err, errRestartWithSubcommand) {
+		t.Errorf("expected errRestartWithSubcommand, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "-restart can only be used with the main command") {
+		t.Errorf("expected the error to name the -restart restriction, got %q", err.Error())
+	}
+}
+
+// TestIsUsageError_FlagParseError verifies that a flag.Parse error from a
+// subcommand FlagSet is classified as a usage error (exit code 2), replacing
+// the old "flag:" message-prefix check (BUG-11, T069).
+func TestIsUsageError_FlagParseError(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("name", "", "a name")
+
+	err := fs.Parse([]string{"-unknown-flag"})
+	if err == nil {
+		t.Fatal("expected flag.Parse to return an error for an unknown flag")
+	}
+
+	if !isUsageError(err) {
+		t.Errorf("flag parse error should be a usage error, got %v", err)
+	}
+}
+
+// TestIsUsageError_FlagParseErrors verifies that every FlagSet parse error,
+// including invalid flag values, is classified as a usage error (exit code 2)
+// instead of relying on a message prefix heuristic (BUG-11, T083).
+func TestIsUsageError_FlagParseErrors(t *testing.T) {
+	tests := []struct {
+		name  string
+		args  []string
+		setup func(*flag.FlagSet)
+	}{
+		{
+			name: "unknown flag",
+			args: []string{"-unknown-flag"},
+			setup: func(fs *flag.FlagSet) {
+				fs.String("name", "", "a name")
+			},
+		},
+		{
+			name: "missing argument",
+			args: []string{"-name"},
+			setup: func(fs *flag.FlagSet) {
+				fs.String("name", "", "a name")
+			},
+		},
+		{
+			name: "invalid boolean value",
+			args: []string{"-detach=maybe"},
+			setup: func(fs *flag.FlagSet) {
+				fs.Bool("detach", true, "detach")
+			},
+		},
+		{
+			name: "invalid value",
+			args: []string{"-count=abc"},
+			setup: func(fs *flag.FlagSet) {
+				fs.Int("count", 0, "a count")
+			},
+		},
+		{
+			name:  "bad flag syntax",
+			args:  []string{"---bad"},
+			setup: func(*flag.FlagSet) {},
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			testCase.setup(fs)
+
+			err := fs.Parse(testCase.args)
+			if err == nil {
+				t.Fatal("expected flag.Parse to return an error")
+			}
+			if !isUsageError(err) {
+				t.Errorf("flag parse error %q should be a usage error", err)
+			}
+		})
+	}
+}
+
+// errFlagPrefixNonUsage is an operational error whose message starts with
+// "flag" but is not produced by the flag package.
+var errFlagPrefixNonUsage = errors.New("flagrant violation")
+
+// TestIsUsageError_NonUsageError verifies that an operational error is not
+// classified as a usage error (exit code 1).
+func TestIsUsageError_NonUsageError(t *testing.T) {
+	if isUsageError(errConfigAlreadyRunning) {
+		t.Error("operational error should not be a usage error")
+	}
+	if isUsageError(errFlagPrefixNonUsage) {
+		t.Error("an error starting with flag but unrelated to flag parsing should not be a usage error")
+	}
+	if isUsageError(nil) {
+		t.Error("nil should not be a usage error")
+	}
+}
+
+// TestIsUsageError_RestartWithSubcommand verifies that errRestartWithSubcommand
+// is classified as a usage error (exit code 2).
+func TestIsUsageError_RestartWithSubcommand(t *testing.T) {
+	if !isUsageError(errRestartWithSubcommand) {
+		t.Error("errRestartWithSubcommand should be a usage error")
+	}
+}
+
+// TestIsUsageError_UnknownCommand verifies that errUnknownCommand is
+// classified as a usage error (exit code 2).
+func TestIsUsageError_UnknownCommand(t *testing.T) {
+	if !isUsageError(errUnknownCommand) {
+		t.Error("errUnknownCommand should be a usage error")
 	}
 }
 
@@ -179,7 +310,7 @@ func TestAddCmd_RejectsOutOfRangeDuration(t *testing.T) {
 			}
 
 			args := append([]string{"-config", configPath, "-name", "other", "-cmd", "echo"}, testCase.args...)
-			err = addCmd(args, "")
+			err = addCmd(context.Background(), args, "")
 			if err == nil {
 				t.Fatal("expected an error for an out-of-range duration")
 			}
@@ -208,7 +339,7 @@ func TestAddCmd_RefusesOutOfRangeConfig(t *testing.T) {
 	configPath := writeOutOfRangeConfig(t)
 
 	assertOutOfRangeConfigRefused(t, configPath, func() error {
-		return addCmd([]string{"-config", configPath, "-name", "other", "-cmd", "echo"}, "")
+		return addCmd(context.Background(), []string{"-config", configPath, "-name", "other", "-cmd", "echo"}, "")
 	})
 }
 
@@ -218,7 +349,7 @@ func TestAddCmd_WritesShellPath(t *testing.T) {
 	configPath := writeEmptyConfig(t)
 
 	_, _ = captureOutput(t, func() {
-		if err := addCmd([]string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell", "--shell_path", "/bin/bash"}, ""); err != nil {
+		if err := addCmd(context.Background(), []string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell", "--shell_path", "/bin/bash"}, ""); err != nil {
 			t.Errorf("add: %v", err)
 		}
 	})
@@ -245,7 +376,7 @@ func TestAddCmd_WarnsShellPathWithoutShell(t *testing.T) {
 	configPath := writeEmptyConfig(t)
 
 	stdout, _ := captureOutput(t, func() {
-		if err := addCmd([]string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell_path", "/bin/bash"}, ""); err != nil {
+		if err := addCmd(context.Background(), []string{"-config", configPath, "-name", "shelled", "-cmd", "echo", "--shell_path", "/bin/bash"}, ""); err != nil {
 			t.Errorf("add: %v", err)
 		}
 	})
@@ -265,7 +396,7 @@ func TestRemoveCmd_RefusesOutOfRangeConfig(t *testing.T) {
 	configPath := writeOutOfRangeConfig(t)
 
 	assertOutOfRangeConfigRefused(t, configPath, func() error {
-		return removeCmd([]string{"-config", configPath, "-name", "sleeper"}, "")
+		return removeCmd(context.Background(), []string{"-config", configPath, "-name", "sleeper"}, "")
 	})
 }
 
@@ -330,7 +461,7 @@ commands:
 
 	var stopErr error
 	_, stderr := captureOutput(t, func() {
-		stopErr = stopAllCmd([]string{"-config", configPath}, "")
+		stopErr = stopAllCmd(context.Background(), []string{"-config", configPath}, "")
 	})
 	if stopErr != nil {
 		t.Fatalf("stop-all: %v", stopErr)
@@ -382,7 +513,7 @@ func TestStopCmd_UntrackedCommand(t *testing.T) {
 	pidFile := configPath + ".pids.json"
 
 	stdout, stderr := captureOutput(t, func() {
-		if err := stopCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
+		if err := stopCmd(context.Background(), []string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
 			t.Errorf("stop: %v", err)
 		}
 	})
@@ -398,13 +529,37 @@ func TestStopCmd_UntrackedCommand(t *testing.T) {
 	}
 }
 
+// TestStopCmd_AlreadyGoneNoSuccessLine verifies that stopping a tracked
+// process that has already exited does not report it as stopped (T090).
+func TestStopCmd_AlreadyGoneNoSuccessLine(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+	content := `{"gone":{"pid":` + strconv.Itoa(deadPID(t)) + `}}`
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	stdout, stderr := captureOutput(t, func() {
+		if err := stopCmd(context.Background(), []string{"-config", configPath, "-name", "gone"}, ""); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "stopped") {
+		t.Errorf("expected no success line for an already-gone process, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "already stopped") {
+		t.Errorf("expected the store to log that the process was already stopped, got %q", stderr)
+	}
+}
+
 // TestStopAllCmd_NothingTracked verifies that stopping everything with
 // nothing tracked reports it instead of claiming that all commands stopped.
 func TestStopAllCmd_NothingTracked(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 
 	stdout, stderr := captureOutput(t, func() {
-		if err := stopAllCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := stopAllCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("stop-all: %v", err)
 		}
 	})
@@ -428,7 +583,7 @@ func TestStopCmd_BrokenPIDStore(t *testing.T) {
 
 	var stopErr error
 	_, _ = captureOutput(t, func() {
-		stopErr = stopCmd([]string{"-config", configPath, "-name", "sleeper"}, "")
+		stopErr = stopCmd(context.Background(), []string{"-config", configPath, "-name", "sleeper"}, "")
 	})
 
 	if stopErr == nil {
@@ -445,7 +600,7 @@ func TestInitCmd_CreatesConfig(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 
 	stdout, _ := captureOutput(t, func() {
-		if err := initCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := initCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("init: %v", err)
 		}
 	})
@@ -457,12 +612,12 @@ func TestInitCmd_CreatesConfig(t *testing.T) {
 	}
 
 	// An existing file is not overwritten without --force.
-	if err := initCmd([]string{"-config", configPath}, ""); !errors.Is(err, errConfigFileExists) {
+	if err := initCmd(context.Background(), []string{"-config", configPath}, ""); !errors.Is(err, errConfigFileExists) {
 		t.Errorf("expected errConfigFileExists, got %v", err)
 	}
 
 	// With --force the file is overwritten.
-	if err := initCmd([]string{"-config", configPath, "-force"}, ""); err != nil {
+	if err := initCmd(context.Background(), []string{"-config", configPath, "-force"}, ""); err != nil {
 		t.Errorf("init with force: %v", err)
 	}
 }
@@ -473,12 +628,12 @@ func TestRemoveCmd_RemovesCommand(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 
 	// A missing name is refused.
-	if err := removeCmd([]string{"-config", configPath}, ""); !errors.Is(err, errNameFlagRequired) {
+	if err := removeCmd(context.Background(), []string{"-config", configPath}, ""); !errors.Is(err, errNameFlagRequired) {
 		t.Errorf("expected errNameFlagRequired, got %v", err)
 	}
 
 	stdout, _ := captureOutput(t, func() {
-		if err := removeCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
+		if err := removeCmd(context.Background(), []string{"-config", configPath, "-name", "sleeper"}, ""); err != nil {
 			t.Errorf("remove: %v", err)
 		}
 	})
@@ -495,7 +650,7 @@ func TestRemoveCmd_RemovesCommand(t *testing.T) {
 	}
 
 	// A command that is not in the configuration is refused.
-	if err := removeCmd([]string{"-config", configPath, "-name", "sleeper"}, ""); err == nil {
+	if err := removeCmd(context.Background(), []string{"-config", configPath, "-name", "sleeper"}, ""); err == nil {
 		t.Error("expected an error for a command that is not in the configuration")
 	}
 }
@@ -508,7 +663,7 @@ func TestListCmd_ListsCommands(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 	stdout, _ := captureOutput(t, func() {
-		if err := listCmd([]string{"-config", emptyPath}, ""); err != nil {
+		if err := listCmd(context.Background(), []string{"-config", emptyPath}, ""); err != nil {
 			t.Errorf("list: %v", err)
 		}
 	})
@@ -518,7 +673,7 @@ func TestListCmd_ListsCommands(t *testing.T) {
 
 	configPath := writeSleeperConfig(t)
 	stdout, _ = captureOutput(t, func() {
-		if err := listCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := listCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("list: %v", err)
 		}
 	})
@@ -530,7 +685,7 @@ func TestListCmd_ListsCommands(t *testing.T) {
 
 	// A configuration that cannot be read is refused.
 	missingPath := filepath.Join(t.TempDir(), "missing.yaml")
-	if err := listCmd([]string{"-config", missingPath}, ""); err == nil {
+	if err := listCmd(context.Background(), []string{"-config", missingPath}, ""); err == nil {
 		t.Error("expected an error for a configuration that cannot be read")
 	}
 }
@@ -541,7 +696,7 @@ func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
 	configPath := writeSleeperConfig(t)
 
 	stdout, _ := captureOutput(t, func() {
-		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := statusCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("status: %v", err)
 		}
 	})
@@ -555,7 +710,7 @@ func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
 	defer stopTrackedProcesses(t, configPath)
 
 	stdout, _ = captureOutput(t, func() {
-		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := statusCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("status: %v", err)
 		}
 	})
@@ -575,7 +730,7 @@ func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
 	}
 
 	stdout, _ := captureOutput(t, func() {
-		if err := statusCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := statusCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("status: %v", err)
 		}
 	})
@@ -610,7 +765,7 @@ commands:
 	}
 
 	stdout, _ := captureOutput(t, func() {
-		if err := validateCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := validateCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("validate: %v", err)
 		}
 	})
@@ -626,7 +781,7 @@ commands:
 	if err := os.WriteFile(invalidPath, []byte("commands:\n  - name: \"\"\n    cmd: \"echo\"\n"), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	if err := validateCmd([]string{"-config", invalidPath}, ""); err == nil {
+	if err := validateCmd(context.Background(), []string{"-config", invalidPath}, ""); err == nil {
 		t.Error("expected an error for an invalid configuration")
 	}
 }
@@ -945,7 +1100,7 @@ func TestStopCmd_LeavesUnverifiedProcessUntouched(t *testing.T) {
 	cmd := writeLegacyPIDStore(t, configPath)
 
 	stdout, stderr := captureOutput(t, func() {
-		if err := stopCmd([]string{"-config", configPath, "-name", "legacy"}, ""); err != nil {
+		if err := stopCmd(context.Background(), []string{"-config", configPath, "-name", "legacy"}, ""); err != nil {
 			t.Errorf("stop: %v", err)
 		}
 	})
@@ -961,7 +1116,7 @@ func TestStopCmd_LeavesUnverifiedProcessUntouched(t *testing.T) {
 	}
 
 	stdout, _ = captureOutput(t, func() {
-		if err := stopCmd([]string{"-config", configPath, "-name", "legacy", "-force-unverified"}, ""); err != nil {
+		if err := stopCmd(context.Background(), []string{"-config", configPath, "-name", "legacy", "-force-unverified"}, ""); err != nil {
 			t.Errorf("stop with override: %v", err)
 		}
 	})
@@ -985,7 +1140,7 @@ func TestStopAllCmd_ReportsProcessesLeftUntouched(t *testing.T) {
 	cmd := writeLegacyPIDStore(t, configPath)
 
 	stdout, _ := captureOutput(t, func() {
-		if err := stopAllCmd([]string{"-config", configPath}, ""); err != nil {
+		if err := stopAllCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
 			t.Errorf("stop-all: %v", err)
 		}
 	})
@@ -998,5 +1153,339 @@ func TestStopAllCmd_ReportsProcessesLeftUntouched(t *testing.T) {
 	}
 	if !launcher.IsProcessRunning(cmd.Process.Pid) {
 		t.Error("stop-all signaled a process whose identity cannot be verified")
+	}
+}
+
+// TestRun_ConcurrentLaunchRefused verifies that two concurrent launches of the
+// same config refuse the second one, because the running-check and the launch
+// are protected by one inter-process lock (BUG-05, FR-2).
+func TestRun_ConcurrentLaunchRefused(t *testing.T) {
+	configPath := writeSleeperConfig(t)
+	defer stopTrackedProcesses(t, configPath)
+
+	var waitGroup sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	for range 2 {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			errCh <- run(context.Background(), configPath, false)
+		}()
+	}
+	waitGroup.Wait()
+	close(errCh)
+
+	successCount := 0
+	refusedCount := 0
+	for err := range errCh {
+		if err == nil {
+			successCount++
+		} else if errors.Is(err, errConfigAlreadyRunning) {
+			refusedCount++
+		}
+	}
+	if successCount != 1 {
+		t.Errorf("expected exactly one successful launch, got %d", successCount)
+	}
+	if refusedCount != 1 {
+		t.Errorf("expected exactly one refused launch, got %d", refusedCount)
+	}
+}
+
+// TestStopAllCmd_AllStopped verifies that when all tracked processes are
+// actually stopped, the success line "all commands stopped" is printed
+// (BUG-08).
+func TestStopAllCmd_AllStopped(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	defer stopTrackedProcesses(t, configPath)
+
+	if err := run(context.Background(), configPath, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("stop-all: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, "all commands stopped") {
+		t.Errorf("expected the success line for all-stopped, got %q", stdout)
+	}
+}
+
+// TestStopAllCmd_PartialStopped verifies that when some processes are stopped
+// and some are already gone, the partial report is accurate (BUG-08).
+func TestStopAllCmd_PartialStopped(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	defer stopTrackedProcesses(t, configPath)
+
+	if err := run(context.Background(), configPath, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	// Add an already-gone entry to the store, so stop-all sees one stopped
+	// and one gone.
+	pidFile := configPath + ".pids.json"
+	store := launcher.NewPIDStore(pidFile, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	store.Put("gone", deadPID(t))
+
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("stop-all: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, "were already stopped") {
+		t.Errorf("expected a partial stop report, got %q", stdout)
+	}
+}
+
+// TestStopAllOutput_LeftUntouchedWithStoppedAndGone verifies that when some
+// processes were stopped, some were already gone, and some were left untouched,
+// all three counts are reported together instead of only the LeftUntouched
+// count (T060, BUG-08).
+func TestStopAllOutput_LeftUntouchedWithStoppedAndGone(t *testing.T) {
+	report := launcher.StopAllReport{Stopped: 2, Gone: 1, LeftUntouched: 1}
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllOutput(logger.New(), report); err != nil {
+			t.Errorf("stopAllOutput: %v", err)
+		}
+	})
+	out := stdout
+	for _, want := range []string{"2 commands stopped", "1 were already stopped", "1 of 4 commands were not stopped"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected output to contain %q, got %q", want, out)
+		}
+	}
+}
+
+// TestStopAllOutput_LeftUntouchedWithStopped verifies that when some processes
+// were stopped and some were left untouched, both counts are reported (T060).
+func TestStopAllOutput_LeftUntouchedWithStopped(t *testing.T) {
+	report := launcher.StopAllReport{Stopped: 3, LeftUntouched: 2}
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllOutput(logger.New(), report); err != nil {
+			t.Errorf("stopAllOutput: %v", err)
+		}
+	})
+	out := stdout
+	for _, want := range []string{"3 commands stopped", "2 of 5 commands were not stopped"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected output to contain %q, got %q", want, out)
+		}
+	}
+}
+
+// TestStopAllOutput_LeftUntouchedWithGone verifies that when some processes
+// were already gone and some were left untouched, both counts are reported
+// (T060).
+func TestStopAllOutput_LeftUntouchedWithGone(t *testing.T) {
+	report := launcher.StopAllReport{Gone: 2, LeftUntouched: 1}
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllOutput(logger.New(), report); err != nil {
+			t.Errorf("stopAllOutput: %v", err)
+		}
+	})
+	out := stdout
+	for _, want := range []string{"2 were already stopped", "1 of 3 commands were not stopped"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected output to contain %q, got %q", want, out)
+		}
+	}
+}
+
+// TestStopAllOutput_LeftUntouchedOnly verifies that when only some processes
+// were left untouched, just that count is reported (T060).
+func TestStopAllOutput_LeftUntouchedOnly(t *testing.T) {
+	report := launcher.StopAllReport{LeftUntouched: 2}
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllOutput(logger.New(), report); err != nil {
+			t.Errorf("stopAllOutput: %v", err)
+		}
+	})
+	out := stdout
+	if !strings.Contains(out, "2 of 2 commands were not stopped") {
+		t.Errorf("expected output to contain LeftUntouched-only message, got %q", out)
+	}
+}
+
+// TestStopAllOutput_AllGone verifies the exact all-gone report when every
+// tracked process has already exited (BUG-08, T082).
+func TestStopAllOutput_AllGone(t *testing.T) {
+	const want = "nothing to stop, all tracked processes already exited"
+	report := launcher.StopAllReport{Gone: 2}
+	stdout, _ := captureOutput(t, func() {
+		if err := stopAllOutput(logger.New(), report); err != nil {
+			t.Errorf("stopAllOutput: %v", err)
+		}
+	})
+	if got := strings.TrimSpace(stdout); got != want {
+		t.Errorf("expected exact all-gone report %q, got %q", want, got)
+	}
+}
+
+// TestStopAllCmd_HelpDoesNotTouchPIDStore verifies that -h and -help on
+// stop-all print usage and return cleanly without running the command or
+// touching any PID store (BUG-11, T084).
+func TestStopAllCmd_HelpDoesNotTouchPIDStore(t *testing.T) {
+	for _, arg := range []string{"-h", "-help"} {
+		t.Run(arg, func(t *testing.T) {
+			parent := t.TempDir()
+			workDir := filepath.Join(parent, "work")
+			if err := os.Mkdir(workDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			t.Chdir(workDir)
+
+			stdout, stderr := captureOutput(t, func() {
+				if err := stopAllCmd(context.Background(), []string{arg}, ""); err != nil {
+					t.Errorf("stop-all %s: %v", arg, err)
+				}
+			})
+
+			if !strings.Contains(stderr, "Usage of stop-all:") {
+				t.Errorf("expected stop-all usage on stderr, got %q", stderr)
+			}
+			if strings.Contains(stderr, "no tracked processes") {
+				t.Errorf("stop-all %s ran the command and touched the PID store: %q", arg, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("expected no stdout for stop-all %s, got %q", arg, stdout)
+			}
+
+			// The old behavior derived a PID file from the current directory.
+			pidFile := workDir + ".pids.json"
+			if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+				t.Errorf("stop-all %s created PID store %s (stat err: %v)", arg, pidFile, err)
+			}
+		})
+	}
+}
+
+// TestAddCmd_HelpDoesNotTouchConfig verifies that -h and -help on add print
+// usage and return cleanly (exit 0) without touching the configuration file or
+// PID store (T093).
+func TestAddCmd_HelpDoesNotTouchConfig(t *testing.T) {
+	for _, arg := range []string{"-h", "-help"} {
+		t.Run(arg, func(t *testing.T) {
+			parent := t.TempDir()
+			workDir := filepath.Join(parent, "work")
+			if err := os.Mkdir(workDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			t.Chdir(workDir)
+
+			configPath := filepath.Join(parent, "config.yaml")
+			if err := os.WriteFile(configPath, []byte("commands: []\n"), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			before, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+
+			stdout, stderr := captureOutput(t, func() {
+				if err = addCmd(context.Background(), []string{"-config", configPath, arg}, ""); err != nil {
+					t.Errorf("add %s: %v", arg, err)
+				}
+			})
+
+			if !strings.Contains(stderr, "Usage of add:") {
+				t.Errorf("expected add usage on stderr, got %q", stderr)
+			}
+			if stdout != "" {
+				t.Errorf("expected no stdout for add %s, got %q", arg, stdout)
+			}
+
+			// The configuration file must be left exactly as it was.
+			after, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("expected the configuration file to stay unchanged, got %q", after)
+			}
+		})
+	}
+}
+
+// TestPrintTable_NonASCIINames verifies that table columns stay aligned for
+// non-ASCII names (padded by rune count, not byte count), and that ASCII
+// output is byte-for-byte unchanged (BUG-14).
+func TestPrintTable_NonASCIINames(t *testing.T) {
+	// "слово" is 5 runes but 10 bytes; columnWidths must use rune count.
+	widths := columnWidths([][]string{{"NAME", "PID"}, {"слово", "1"}})
+	if widths[0] != utf8.RuneCountInString("слово") {
+		t.Errorf("expected width %d runes, got %d", utf8.RuneCountInString("слово"), widths[0])
+	}
+
+	// printTable must pad non-ASCII cells so columns stay aligned:
+	// "слово" (10 bytes) + 2 spaces padding, then "1234" at byte index 12.
+	var out bytes.Buffer
+	printTable(&out, [][]string{{"NAME", "PID"}, {"слово", "1234"}})
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d", len(lines))
+	}
+	dataRow := lines[2]
+	pidIdx := strings.Index(dataRow, "1234")
+	wantPidIdx := len("слово") + 2 // 10 bytes + 2 spaces
+	if pidIdx != wantPidIdx {
+		t.Errorf("expected PID at byte index %d, got %d (padding may use byte count instead of rune count)", wantPidIdx, pidIdx)
+	}
+
+	// ASCII output is byte-for-byte unchanged.
+	var asciiBuf bytes.Buffer
+	printTable(&asciiBuf, [][]string{{"NAME", "PID"}, {"sleeper", "1234"}})
+	const wantASCII = "NAME     PID \n-------  ----\nsleeper  1234\n"
+	if asciiBuf.String() != wantASCII {
+		t.Errorf("ASCII output changed: got %q, want %q", asciiBuf.String(), wantASCII)
+	}
+}
+
+// TestStopAllCmd_CanceledContext aborts promptly when the context is canceled
+// before stop-all begins, returning an interruption error wrapping
+// context.Canceled (BUG-04, FR-4).
+func TestStopAllCmd_CanceledContext(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+
+	// Start a process and record it in the PID store with its start time so
+	// that its identity is verified and stop-all proceeds to wait for it.
+	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	pidFile := configPath + ".pids.json"
+	store := launcher.NewPIDStore(pidFile, logger.New())
+	store.Put("sleeper", cmd.Process.Pid)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	stopErr := stopAllCmd(ctx, []string{"-config", configPath}, "")
+	if stopErr == nil {
+		t.Fatal("expected an error for the canceled stop-all")
+	}
+	if !errors.Is(stopErr, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", stopErr)
 	}
 }

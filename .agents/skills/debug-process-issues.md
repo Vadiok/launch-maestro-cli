@@ -9,7 +9,7 @@ User reports detached processes not stopping, zombie processes, or signal handli
 3. Check process group: `ps -o pid,pgid,comm -p <pid>`
 4. Test signal manually: `kill -TERM <pid>`
 5. Review logs for signal handling errors
-6. Check platform-specific code: `sysproc_linux.go` vs `sysproc_other.go`
+6. Check platform-specific code: `sysproc_linux.go` (Linux), `sysproc_darwin.go` (Darwin), or `sysproc_windows.go` (Windows)
 
 ## Common Issues
 - Process not in PID file → check `launcher.go:launchCommand`

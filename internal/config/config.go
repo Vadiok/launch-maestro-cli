@@ -575,6 +575,9 @@ func (c *Config) Save(path string) error {
 // AddCommand appends a command to the configuration and validates the result.
 // It returns an error if the name or cmd is missing, if a command with the
 // same name already exists, or if the dependencies are invalid.
+//
+// On validation failure the configuration is left fully unchanged, including
+// Warnings, so a failed Add does not mutate the config's observable state.
 func (c *Config) AddCommand(cmd Command) error {
 	if cmd.Name == "" {
 		return errCommandNameRequired
@@ -586,10 +589,18 @@ func (c *Config) AddCommand(cmd Command) error {
 		return fmt.Errorf("%w: %q", errDuplicateCommandName, cmd.Name)
 	}
 
+	// Snapshot the observable state so that a failed validation can be
+	// rolled back completely, including Warnings.
+	snapshotCommands := make([]Command, len(c.Commands))
+	copy(snapshotCommands, c.Commands)
+	snapshotWarnings := make([]string, len(c.Warnings))
+	copy(snapshotWarnings, c.Warnings)
+
 	c.Commands = append(c.Commands, cmd)
 
 	if _, err := c.validate(); err != nil {
-		c.Commands = c.Commands[:len(c.Commands)-1]
+		c.Commands = snapshotCommands
+		c.Warnings = snapshotWarnings
 
 		return err
 	}

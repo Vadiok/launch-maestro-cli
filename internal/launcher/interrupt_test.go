@@ -133,17 +133,21 @@ commands:
 
 // TestLauncher_LaunchAll_InterruptionErrorListsEverySkippedCommand verifies
 // that the error of an interrupted run names every command that was not
-// started.
+// started and wraps the context error (e.g. context.DeadlineExceeded for an
+// expired deadline, context.Canceled for cancellation).
 func TestLauncher_LaunchAll_InterruptionErrorListsEverySkippedCommand(t *testing.T) {
 	launch := New(logger.New(), &config.Config{})
 	launch.skipped = []string{"beta", "alpha"}
 
-	err := launch.interruptionError(context.Background())
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	err := launch.interruptionError(ctx)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
 	}
 	message := err.Error()
 	if !strings.Contains(message, "2 commands were not started") {

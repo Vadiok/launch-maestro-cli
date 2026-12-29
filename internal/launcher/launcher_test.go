@@ -1,8 +1,10 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +20,7 @@ import (
 // launchTestFixture writes the given YAML configuration to a temporary file,
 // loads it and returns a launcher ready to run it together with a canceling
 // context. The caller must defer the cancel function.
-func launchTestFixture(t *testing.T, yamlContent string) (*Launcher, context.Context, context.CancelFunc) {
+func launchTestFixture(t *testing.T, yamlContent string, opts ...Option) (*Launcher, context.Context, context.CancelFunc) {
 	t.Helper()
 
 	tmpDir := t.TempDir()
@@ -34,7 +36,40 @@ func launchTestFixture(t *testing.T, yamlContent string) (*Launcher, context.Con
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
-	return New(logger.New(), cfg), ctx, cancel
+	return New(logger.New(), cfg, opts...), ctx, cancel
+}
+
+// TestEnvKeyPolicy_Windows verifies that on Windows environment keys are
+// compared case-insensitively and normalized to uppercase, so that a custom
+// PATH value overrides an inherited Path entry (BUG-09, T070).
+func TestEnvKeyPolicy_Windows(t *testing.T) {
+	comparer, normalizer := envKeyPolicy("windows")
+
+	if !comparer("Path", "PATH") {
+		t.Error("Windows comparer should match Path and PATH (case-insensitive)")
+	}
+	if !comparer("path", "Path") {
+		t.Error("Windows comparer should match path and Path (case-insensitive)")
+	}
+	if normalizer("path") != "PATH" {
+		t.Errorf("Windows normalizer should uppercase, got %q", normalizer("path"))
+	}
+}
+
+// TestEnvKeyPolicy_Unix verifies that on Unix environment keys are compared
+// case-sensitively and normalized as-is (BUG-09, T070).
+func TestEnvKeyPolicy_Unix(t *testing.T) {
+	comparer, normalizer := envKeyPolicy("linux")
+
+	if comparer("Path", "PATH") {
+		t.Error("Unix comparer should not match Path and PATH (case-sensitive)")
+	}
+	if comparer("path", "Path") {
+		t.Error("Unix comparer should not match path and Path (case-sensitive)")
+	}
+	if normalizer("path") != "path" {
+		t.Errorf("Unix normalizer should be identity, got %q", normalizer("path"))
+	}
 }
 
 func TestLauncher_LaunchAll_Simple(t *testing.T) {
@@ -418,11 +453,7 @@ commands:
     timeout: 0.2
     detach: false
 `
-	restore := commandTerminationGrace
-	commandTerminationGrace = 200 * time.Millisecond
-	defer func() { commandTerminationGrace = restore }()
-
-	launch, ctx, cancel := launchTestFixture(t, yamlContent)
+	launch, ctx, cancel := launchTestFixture(t, yamlContent, WithCommandTerminationGrace(200*time.Millisecond))
 	defer cancel()
 
 	err := launch.LaunchAll(ctx)
@@ -896,4 +927,280 @@ func contains(haystack []string, needle string) bool {
 	}
 
 	return false
+}
+
+// TestLauncher_TimeoutKillsChildThatIgnoresSIGTERM verifies that when a
+// command spawns a background child that traps SIGTERM, the watchdog escalates
+// to a group SIGKILL after the timeout and the child is killed too (BUG-03).
+func TestLauncher_TimeoutKillsChildThatIgnoresSIGTERM(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process group test requires Linux")
+	}
+
+	yamlContent := `
+commands:
+  - name: "stubborn"
+    cmd: "sh"
+    args: ["-c", "trap '' TERM; sleep 100 & wait"]
+    timeout: 0.2
+    detach: false
+`
+	launch, ctx, cancel := launchTestFixture(t, yamlContent, WithCommandTerminationGrace(100*time.Millisecond))
+	defer cancel()
+
+	err := launch.LaunchAll(ctx)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("expected timeout error, got %v", err)
+	}
+
+	// Give the watchdog goroutine a moment to escalate to group SIGKILL,
+	// then confirm the background sleep child did not survive (BUG-03).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !processCommandRunning(" sleep 100 ") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error("the background child survived the timeout: the group was not killed")
+}
+
+// TestLauncher_DoesNotLogArgsAtInfo verifies that argument values and secrets
+// are not logged at Info level; only the command name is logged at Info, while
+// the full command line is at Debug (BUG-06).
+func TestLauncher_DoesNotLogArgsAtInfo(t *testing.T) {
+	var buf bytes.Buffer
+	log := logger.New(logger.WithWriter(&buf), logger.WithFormat("text"))
+
+	yamlContent := `
+commands:
+  - name: "secret"
+    cmd: "sh"
+    args: ["-c", "exit 0", "--token", "super-secret-token"]
+    detach: true
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launch := New(log, cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	// The secret token must not appear in Info-level logs.
+	if strings.Contains(buf.String(), "super-secret-token") {
+		t.Error("expected the secret token to be absent from Info-level logs")
+	}
+}
+
+// TestLauncher_LogsFullCommandOnlyAtDebug verifies that the full command line
+// is logged at Debug level and remains absent at the default Info level
+// (BUG-06, FR-5, SC-5).
+func TestLauncher_LogsFullCommandOnlyAtDebug(t *testing.T) {
+	tests := []struct {
+		name        string
+		level       slog.Level
+		wantFullCmd bool
+	}{
+		{name: "info", level: slog.LevelInfo, wantFullCmd: false},
+		{name: "debug", level: slog.LevelDebug, wantFullCmd: true},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log := logger.New(
+				logger.WithWriter(&buf),
+				logger.WithFormat("text"),
+				logger.WithLevel(testCase.level),
+			)
+
+			yamlContent := `
+commands:
+  - name: "secret"
+    cmd: "sh"
+    args: ["-c", "exit 0", "--token", "super-secret-token"]
+    detach: true
+`
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				t.Fatalf("Load config: %v", err)
+			}
+
+			launch := New(log, cfg)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			if err := launch.LaunchAll(ctx); err != nil {
+				t.Fatalf("LaunchAll: %v", err)
+			}
+
+			output := buf.String()
+			hasFullCmd := strings.Contains(output, "full_cmd")
+			hasSecret := strings.Contains(output, "super-secret-token")
+
+			if hasFullCmd != testCase.wantFullCmd {
+				t.Errorf("full_cmd present = %v, want %v; logs: %q", hasFullCmd, testCase.wantFullCmd, output)
+			}
+			if hasSecret != testCase.wantFullCmd {
+				t.Errorf("secret present = %v, want %v; logs: %q", hasSecret, testCase.wantFullCmd, output)
+			}
+		})
+	}
+}
+
+// TestLauncher_EnvValuesNeverLogged verifies that values supplied through the
+// env field are never written to logs at any level (Constitution VII,
+// data-model.md Log entry.env).
+func TestLauncher_EnvValuesNeverLogged(t *testing.T) {
+	const secretEnvValue = "super-secret-env-value"
+
+	levels := []struct {
+		name  string
+		level slog.Level
+	}{
+		{name: "info", level: slog.LevelInfo},
+		{name: "debug", level: slog.LevelDebug},
+	}
+
+	for _, testCase := range levels {
+		t.Run(testCase.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log := logger.New(
+				logger.WithWriter(&buf),
+				logger.WithFormat("text"),
+				logger.WithLevel(testCase.level),
+			)
+
+			yamlContent := `
+commands:
+  - name: "envtest"
+    cmd: "sh"
+    args: ["-c", "exit 0"]
+    env:
+      SECRET_ENV: "` + secretEnvValue + `"
+    detach: true
+`
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				t.Fatalf("Load config: %v", err)
+			}
+
+			launch := New(log, cfg)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			if err := launch.LaunchAll(ctx); err != nil {
+				t.Fatalf("LaunchAll: %v", err)
+			}
+
+			if output := buf.String(); strings.Contains(output, secretEnvValue) {
+				t.Errorf("expected env value to be absent from %s-level logs, got %q", testCase.name, output)
+			}
+		})
+	}
+}
+
+// TestLauncher_InterruptionError_DeadlineExceeded verifies that when the
+// context exceeds its deadline and commands were skipped, the reported error
+// wraps context.DeadlineExceeded (not context.Canceled) (BUG-07, FR-6).
+func TestLauncher_InterruptionError_DeadlineExceeded(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "first"
+    cmd: "sleep"
+    args: ["100"]
+    detach: false
+  - name: "second"
+    cmd: "sleep"
+    args: ["100"]
+    depends_on: ["first"]
+    detach: false
+`
+	launch, _, _ := launchTestFixture(t, yamlContent)
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(20*time.Millisecond))
+	defer cancel()
+
+	err := launch.LaunchAll(ctx)
+	if err == nil {
+		t.Fatal("expected error from deadline-exceeded context")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
+	}
+}
+
+// TestBuildEnv_CustomEnvOverridesInherited verifies that a custom environment
+// variable overrides an inherited one with the same key (BUG-09).
+func TestBuildEnv_CustomEnvOverridesInherited(t *testing.T) {
+	t.Setenv("MY_VAR", "inherited")
+
+	launch := New(logger.New(), &config.Config{})
+	env := launch.buildEnv(map[string]string{"MY_VAR": "custom"})
+
+	found := false
+	for _, e := range env {
+		if strings.HasPrefix(e, "MY_VAR=") {
+			if e != "MY_VAR=custom" {
+				t.Errorf("expected MY_VAR=custom, got %q", e)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Error("expected MY_VAR in environment")
+	}
+}
+
+// TestBuildEnv_CaseSensitiveKeysBothKeptOnUnix verifies that on case-sensitive
+// systems, env keys that differ only in case are both kept (BUG-09).
+func TestBuildEnv_CaseSensitiveKeysBothKeptOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("environment keys are case-insensitive on Windows")
+	}
+
+	t.Setenv("Path", "/usr/bin")
+
+	launch := New(logger.New(), &config.Config{})
+	env := launch.buildEnv(map[string]string{"PATH": "/custom"})
+
+	pathCount := 0
+	for _, e := range env {
+		if strings.HasPrefix(e, "Path=") || strings.HasPrefix(e, "PATH=") {
+			pathCount++
+		}
+	}
+	if pathCount != 2 {
+		t.Errorf("expected both Path and PATH on case-sensitive system, got %d entries", pathCount)
+	}
 }

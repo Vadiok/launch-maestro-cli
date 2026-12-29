@@ -6,7 +6,10 @@ import (
 	"errors"
 	"os"
 	"syscall"
+	"time"
 )
+
+var errProcessGroupNotTerminatedGracefully = errors.New("process group did not terminate gracefully")
 
 func sysProcAttr(detached bool) *syscall.SysProcAttr {
 	if detached {
@@ -23,9 +26,35 @@ func killProcessGroup(pid int, sig syscall.Signal) error { return signalPid(-pid
 // back to the single process when the group no longer exists.
 func terminateProcess(pid int) error { return signalProcessGroup(pid, syscall.SIGTERM) }
 
-// forceKillProcess sends SIGKILL to the process group led by pid, falling
-// back to the single process when the group no longer exists.
-func forceKillProcess(pid int) error { return signalProcessGroup(pid, syscall.SIGKILL) }
+// killProcessGroupWithWatchdog terminates the process group with a more
+// robust approach that ensures all processes are killed.
+func killProcessGroupWithWatchdog(pid int, force bool) error {
+	// Send signal to the process group
+	sig := syscall.SIGTERM
+	if force {
+		sig = syscall.SIGKILL
+	}
+
+	err := signalProcessGroup(pid, sig)
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	// Give processes a moment to exit
+	time.Sleep(50 * time.Millisecond)
+
+	// Check if the process is still gone
+	if processGone(pid) {
+		return nil
+	}
+
+	// If still alive, try again with SIGKILL
+	if force {
+		return signalProcessGroup(pid, syscall.SIGKILL)
+	}
+
+	return errProcessGroupNotTerminatedGracefully
+}
 
 // signalProcessGroup sends sig to the process group led by pid. Processes
 // started by launch-maestro are group leaders, so the whole group is
@@ -61,4 +90,19 @@ func processGone(pid int) bool {
 	}
 
 	return isZombie(pid)
+}
+
+// processGroupAlive reports whether the process group led by pid still has
+// members, even when the leader itself has already exited.
+func processGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+
+	err := syscall.Kill(-pid, 0)
+	if err == nil {
+		return true
+	}
+
+	return errors.Is(err, syscall.EPERM)
 }

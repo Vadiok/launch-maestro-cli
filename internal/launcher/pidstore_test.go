@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
 )
 
@@ -739,4 +740,417 @@ func TestPIDStore_Put_WritesStartTime(t *testing.T) {
 	if entry.StartTime == 0 {
 		t.Errorf("expected the entry to carry the start time, got %+v", entry)
 	}
+}
+
+// TestPIDStore_LockAndUnlock verifies that Lock acquires the launch lock and
+// Unlock releases it, so a subsequent Lock can acquire it again.
+func TestPIDStore_LockAndUnlock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	if err := store.Lock(); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if err := store.Unlock(); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+
+	// After unlock, lock again should succeed.
+	if err := store.Lock(); err != nil {
+		t.Fatalf("second Lock: %v", err)
+	}
+	if err := store.Unlock(); err != nil {
+		t.Fatalf("second Unlock: %v", err)
+	}
+}
+
+// TestPIDStore_Lock_Idempotent verifies that calling Lock twice on the same
+// store is a no-op the second time and does not block.
+func TestPIDStore_Lock_Idempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	if err := store.Lock(); err != nil {
+		t.Fatalf("first Lock: %v", err)
+	}
+	// Calling Lock again while already held must not block or error.
+	if err := store.Lock(); err != nil {
+		t.Fatalf("second Lock (already held): %v", err)
+	}
+	if err := store.Unlock(); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+}
+
+// TestPIDStore_Lock_ExcludesConcurrentAcquirer verifies that holding the
+// launch lock blocks another acquirer of the same lock file, simulating a
+// concurrent process trying to launch the same configuration (BUG-05).
+func TestPIDStore_Lock_ExcludesConcurrentAcquirer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	if err := store.Lock(); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer store.Unlock()
+
+	// Another acquirer of the same lock file should block.
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := acquireFileLock(store.lockPath)
+		acquired <- err
+	}()
+
+	select {
+	case err := <-acquired:
+		t.Errorf("expected the concurrent acquirer to block, got: %v", err)
+	case <-time.After(2 * time.Second):
+		// The acquirer is correctly blocked while the lock is held.
+	}
+}
+
+// TestLauncher_ConcurrentLaunchRefused verifies that a second launcher
+// instance sharing the same PID store cannot acquire the launch lock while
+// the first holds it, simulating a concurrent process (BUG-05, FR-2).
+func TestLauncher_ConcurrentLaunchRefused(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	launch1 := New(logger.New(), cfg, WithPIDStore(pidFile))
+	launch2 := New(logger.New(), cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// First launcher acquires the lock and launches.
+	if err := launch1.PIDStore().Lock(); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer launch1.PIDStore().Unlock()
+
+	if err := launch1.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	// A second launcher with the same store should block on the lock
+	// (simulating a concurrent process). Use a timeout so the test does not
+	// hang if the lock is not exclusive.
+	lockResult := make(chan error, 1)
+	go func() {
+		lockResult <- launch2.PIDStore().Lock()
+	}()
+	select {
+	case err := <-lockResult:
+		if err == nil {
+			launch2.PIDStore().Unlock()
+			t.Error("expected the second launcher to be blocked by the launch lock")
+		}
+	case <-time.After(2 * time.Second):
+		// Lock correctly blocked: the second process cannot launch while
+		// the first holds the lock.
+	}
+}
+
+// TestLauncher_PIDNotOverwrittenByConcurrentLaunch verifies that when the
+// launch lock is held, a second launcher cannot overwrite the PID records
+// of the first (BUG-05, FR-2).
+func TestLauncher_PIDNotOverwrittenByConcurrentLaunch(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["100"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	launch1 := New(logger.New(), cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch1.PIDStore().Lock(); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer launch1.PIDStore().Unlock()
+
+	if err := launch1.LaunchAll(ctx); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	pids1 := launch1.GetPIDs()
+	pid1, ok := pids1["sleeper"]
+	if !ok {
+		t.Fatal("missing PID for sleeper")
+	}
+
+	// A second launcher should block on the lock (not overwrite PIDs).
+	launch2 := New(logger.New(), cfg, WithPIDStore(pidFile))
+	assertLaunchLockBlocks(t, launch2)
+
+	// The first launcher's PID must still be intact.
+	pids1Again := launch1.GetPIDs()
+	if pid, ok := pids1Again["sleeper"]; !ok || pid != pid1 {
+		t.Errorf("PID was overwritten by concurrent launch: expected %d, got %v", pid1, pid)
+	}
+
+	// Clean up the launched process.
+	if proc, err := os.FindProcess(pid1); err == nil {
+		_ = proc.Kill()
+	}
+}
+
+// assertLaunchLockBlocks verifies that a second launcher cannot acquire the
+// launch lock while the first launcher holds it. The lock must block (not
+// overwrite PIDs) for the duration of the grace window.
+func assertLaunchLockBlocks(t *testing.T, launch2 *Launcher) {
+	t.Helper()
+	lockResult := make(chan error, 1)
+	go func() {
+		lockResult <- launch2.PIDStore().Lock()
+	}()
+	select {
+	case err := <-lockResult:
+		if err == nil {
+			launch2.PIDStore().Unlock()
+			t.Error("expected the second launcher to be blocked by the launch lock")
+		}
+	case <-time.After(2 * time.Second):
+		// Lock correctly blocked.
+	}
+}
+
+// TestSignalGroupAfterVerify_ZeroStartTime verifies that a tracked entry
+// whose start time was never recorded is not signaled through its group even
+// when the current process start time is readable, unless unverified signals
+// are explicitly allowed (T089, FR-1).
+func TestSignalGroupAfterVerify_ZeroStartTime(t *testing.T) {
+	recheckReturnsStartTime := func(_ int) (uint64, bool) { return 12345, true }
+
+	tests := []struct {
+		name            string
+		allowUnverified bool
+		wantErr         error
+		wantSignaled    bool
+	}{
+		{
+			name:            "withheld by default",
+			allowUnverified: false,
+			wantErr:         errGroupIdentityUnverified,
+			wantSignaled:    false,
+		},
+		{
+			name:            "allowed explicitly",
+			allowUnverified: true,
+			wantErr:         nil,
+			wantSignaled:    true,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			signaled := false
+			sig := func(int) error {
+				signaled = true
+
+				return nil
+			}
+
+			err := signalGroupAfterVerify(
+				trackedProcess{PID: os.Getpid(), StartTime: 0},
+				testCase.allowUnverified,
+				recheckReturnsStartTime,
+				sig,
+			)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Errorf("error: got %v, want %v", err, testCase.wantErr)
+			}
+			if signaled != testCase.wantSignaled {
+				t.Errorf("signaled: got %v, want %v", signaled, testCase.wantSignaled)
+			}
+		})
+	}
+}
+
+// TestPIDStore_Stop_PIDReuseDuringGrace verifies that when a tracked process
+// exits and its PID is reused by an unrelated process during the stop grace
+// period, the group SIGKILL is withheld and no signal reaches the unrelated
+// process group (BUG-01).
+func TestPIDStore_Stop_PIDReuseDuringGrace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	// A shell that ignores SIGTERM, so it survives the termination signal and
+	// the group signal is what matters.
+	cmd := exec.CommandContext(context.Background(), "sh", "-c", "trap '' TERM; sleep 100")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sh: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	go func() { _ = cmd.Wait() }()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	// Shorten the grace period so the watchdog escalates quickly, and
+	// simulate PID reuse: the start time recheck reports a different start
+	// time, so the group SIGKILL during escalation is withheld.
+	store := NewPIDStore(
+		path,
+		logger.New(),
+		WithStopGracePeriod(20*time.Millisecond),
+		WithStartTimeRecheck(fixedStartTime),
+	)
+	if loadErr := store.Load(); loadErr != nil {
+		t.Fatalf("Load: %v", loadErr)
+	}
+	store.Put("sleeper", cmd.Process.Pid)
+
+	result, err := store.Stop(context.Background(), "sleeper", StopOptions{})
+	if err == nil {
+		t.Fatal("expected an error when the group identity cannot be re-confirmed")
+	}
+	if result != StopResultLeftUntouched {
+		t.Errorf("result: got %v, want StopResultLeftUntouched", result)
+	}
+	if processGone(cmd.Process.Pid) {
+		t.Error("the process was killed although its identity was reused during the grace period")
+	}
+}
+
+// TestPIDStore_StopAndPut_ConcurrentSameName verifies that stopping an old
+// entry interleaved with Put of a new entry under the same name leaves the
+// new entry in the store (BUG-02).
+func TestPIDStore_StopAndPut_ConcurrentSameName(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	oldCmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start old sleep: %v", err)
+	}
+	defer func() { _ = oldCmd.Process.Kill() }()
+
+	newCmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start new sleep: %v", err)
+	}
+	defer func() { _ = newCmd.Process.Kill() }()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if loadErr := store.Load(); loadErr != nil {
+		t.Fatalf("Load: %v", loadErr)
+	}
+	store.Put("sleeper", oldCmd.Process.Pid)
+
+	// Snapshot the old entry for the conditional delete, the same snapshot
+	// that Stop would take.
+	store.mu.Lock()
+	oldEntry := store.data["sleeper"]
+	store.mu.Unlock()
+
+	done := make(chan struct{}, 2)
+	var removeErr error
+	go func() {
+		_, removeErr = store.remove("sleeper", oldEntry)
+		done <- struct{}{}
+	}()
+	go func() {
+		store.Put("sleeper", newCmd.Process.Pid)
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+
+	if removeErr != nil {
+		t.Fatalf("conditional remove: %v", removeErr)
+	}
+
+	// Whichever operation ran first, the new entry must survive: the
+	// conditional remove never deletes a replaced entry.
+	pid, ok := store.Get("sleeper")
+	if !ok {
+		t.Fatal("expected the sleeper entry to survive the concurrent stop and put")
+	}
+	if pid != newCmd.Process.Pid {
+		t.Errorf("expected the new PID %d, got %d", newCmd.Process.Pid, pid)
+	}
+}
+
+// TestPIDStore_FileStoresOnlyIdentity verifies that the PID store file
+// persists only the process identity (PID and start time), never command
+// arguments or environment secret values (constitution Technical Constraints,
+// T052b/T071).
+func TestPIDStore_FileStoresOnlyIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	store.Put("secret-cmd", 12345)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("parse store: %v", err)
+	}
+
+	entry, ok := raw["secret-cmd"]
+	if !ok {
+		t.Fatal("expected entry for secret-cmd")
+	}
+
+	// The entry must contain pid and startTime only.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(entry, &fields); err != nil {
+		t.Fatalf("parse entry: %v", err)
+	}
+
+	for k := range fields {
+		if k != "pid" && k != "startTime" {
+			t.Errorf("unexpected field %q in PID store entry; only pid and startTime are allowed", k)
+		}
+	}
+
+	// The entry must not contain any argument or env secret values.
+	entryStr := string(entry)
+	if strings.Contains(entryStr, "super-secret") {
+		t.Error("PID store entry must not contain secret values")
+	}
+}
+
+// fixedStartTime always reports a fixed, non-matching start time, simulating
+// that the PID was reused by an unrelated process between the tracked start
+// time observation and the group signal escalation.
+func fixedStartTime(_ int) (uint64, bool) {
+	return 424242, true
 }

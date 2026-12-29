@@ -17,6 +17,7 @@ make build
 ## Project Structure
 
 ```
+api/                          # Public Go API wrapping config and launcher
 cmd/launch-maestro-cli/main.go    # CLI entry, flags, wiring
 internal/config/              # Config types, YAML, validation, topo sort
 internal/launcher/            # Process execution, deps, context, signals

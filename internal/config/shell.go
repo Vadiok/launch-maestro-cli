@@ -185,7 +185,7 @@ func PercentReferences(arg string, env map[string]string) []string {
 		if name != "" {
 			if _, ok := env[name]; ok {
 				refs = append(refs, "%"+name+"%")
-			} else if _, found := osLookupEnv(name); found {
+			} else if _, found := os.LookupEnv(name); found {
 				refs = append(refs, "%"+name+"%")
 			}
 		}
@@ -193,7 +193,3 @@ func PercentReferences(arg string, env map[string]string) []string {
 
 	return refs
 }
-
-// osLookupEnv is a seaming point for os.LookupEnv so that the percent
-// reference check can be tested without touching the process environment.
-var osLookupEnv = os.LookupEnv

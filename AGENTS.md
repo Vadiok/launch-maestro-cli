@@ -5,7 +5,7 @@
 **Launch Maestro** is a Go CLI tool for parallel command execution from YAML configuration. It launches processes in detached mode with support for dependencies, delays, timeouts, and environment variables.
 
 - **Module:** `github.com/vadiok/launch-maestro-cli`
-- **Go Version:** 1.27+
+- **Go Version:** 1.27.5 (as declared in `go.mod`)
 - **Main Binary:** `github.com/vadiok/launch-maestro-cli/cmd/launch-maestro-cli/main.go`
 
 ---
@@ -21,6 +21,8 @@
 The project follows a modular package structure:
 
 ```
+api/            # Public Go API wrapping config and launcher for external consumers
+
 internal/
 ├── config/     # Configuration loading, validation, topological sorting
 ├── launcher/   # Command execution, process management, dependency handling
@@ -31,6 +33,7 @@ cmd/
 ```
 
 **Package Responsibilities:**
+- `api` - Public Go API wrapping `config` and `launcher` for external consumers
 - `config` - Pure data structures, YAML parsing, validation, topological sort
 - `launcher` - Process execution, context handling, signal management
 - `logger` - Centralized logging with JSON output
@@ -80,8 +83,8 @@ log.Error("command failed", "name", cmd.Name, "error", err)
 
 ### Configuration
 - YAML config parsed via `gopkg.in/yaml.v3`
-- Duration fields use custom `Duration` type with `time.ParseDuration`
-- Environment variable expansion via `os.ExpandEnv`
+- Duration fields use a custom seconds parser (`config.ParseDurationSeconds`) with range validation; accepts numbers or strings with seconds (e.g. `1.5`, `"0.25"`), rejects NaN, Inf, and negative values
+- Environment variable expansion uses a custom expander (`${VAR:-default}`, `${VAR:?msg}`, `$$`), not `os.ExpandEnv`
 - Defaults: `detach=true`, `shell=false`
 
 ### Concurrency

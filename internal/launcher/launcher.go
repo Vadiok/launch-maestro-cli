@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,9 +18,9 @@ import (
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 )
 
-// commandTerminationGrace is how long a terminated command may take to exit
-// after it received the termination signal, before it is killed.
-var commandTerminationGrace = 5 * time.Second
+// defaultCommandTerminationGrace is how long a terminated command may take
+// to exit after it received the termination signal, before it is killed.
+const defaultCommandTerminationGrace = 5 * time.Second
 
 // Launcher launches the commands from a configuration.
 type Launcher struct {
@@ -28,6 +29,13 @@ type Launcher struct {
 	mu     sync.Mutex
 	pids   map[string]int
 	failed map[string]bool
+	// terminationGrace is how long a terminated command may take to exit
+	// after it received the termination signal, before it is killed.
+	terminationGrace time.Duration
+	// processStartTime reads the start time of a process. It is injected so
+	// that a process identity can be captured at launch and re-checked
+	// before every raw process-group signal.
+	processStartTime func(pid int) (uint64, bool)
 	// skipped holds the names of the commands that were not started because
 	// the run was interrupted. They are reported at the end of the run.
 	skipped  []string
@@ -36,6 +44,8 @@ type Launcher struct {
 	// is set, the launcher refuses to launch or stop, so that a corrupt
 	// store cannot orphan the processes it tracks.
 	pidStoreErr error
+	// launchMu prevents concurrent launches from interfering with each other.
+	launchMu sync.Mutex
 	// onStart is invoked when a command's process has been started.
 	onStart func(name string)
 	// onStop is invoked when a command's process has finished.
@@ -44,6 +54,22 @@ type Launcher struct {
 
 // Option configures a Launcher.
 type Option func(*Launcher)
+
+// WithCommandTerminationGrace sets how long a terminated command may take to
+// exit after it received the termination signal, before it is killed.
+func WithCommandTerminationGrace(grace time.Duration) Option {
+	return func(l *Launcher) {
+		l.terminationGrace = grace
+	}
+}
+
+// WithProcessStartTime sets the function used to read the start time of a
+// process. Tests use it to exercise the identity-verification paths.
+func WithProcessStartTime(processStartTime func(pid int) (uint64, bool)) Option {
+	return func(l *Launcher) {
+		l.processStartTime = processStartTime
+	}
+}
 
 // ErrPIDStoreLoad is returned when the PID store cannot be loaded. The store
 // file is left untouched in that case, so that the processes it tracks are
@@ -73,10 +99,12 @@ func WithPIDStore(path string) Option {
 // New creates a Launcher for the given logger and configuration.
 func New(log *slog.Logger, cfg *config.Config, opts ...Option) *Launcher {
 	launcher := &Launcher{
-		log:    log,
-		cfg:    cfg,
-		pids:   make(map[string]int),
-		failed: make(map[string]bool),
+		log:              log,
+		cfg:              cfg,
+		pids:             make(map[string]int),
+		failed:           make(map[string]bool),
+		terminationGrace: defaultCommandTerminationGrace,
+		processStartTime: processStartTime,
 	}
 	for _, opt := range opts {
 		opt(launcher)
@@ -105,6 +133,9 @@ func (l *Launcher) LaunchAll(ctx context.Context) error {
 	if l.pidStoreErr != nil {
 		return l.pidStoreErr
 	}
+
+	l.launchMu.Lock()
+	defer l.launchMu.Unlock()
 
 	ordered, err := l.cfg.TopologicalOrder()
 	if err != nil {
@@ -232,11 +263,11 @@ func (l *Launcher) interruptionError(ctx context.Context) error {
 	sort.Strings(skipped)
 
 	if len(skipped) == 1 {
-		return fmt.Errorf("run interrupted: 1 command was not started: %s: %w", skipped[0], context.Canceled)
+		return fmt.Errorf("run interrupted: 1 command was not started: %s: %w", skipped[0], ctx.Err())
 	}
 
 	return fmt.Errorf("run interrupted: %d commands were not started: %s: %w",
-		len(skipped), strings.Join(skipped, ", "), context.Canceled)
+		len(skipped), strings.Join(skipped, ", "), ctx.Err())
 }
 
 // waitForDependencies waits for all of the command's dependencies to finish
@@ -271,26 +302,20 @@ func (l *Launcher) collectLaunchErrors(errCh <-chan error) error {
 // launchCommand launches a single command, waiting for its delay and
 // enforcing its timeout unless the command is detached.
 func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error {
-	l.log.Info("preparing command", "name", cmd.Name, "cmd", cmd.Cmd, "args", cmd.Args)
+	l.log.Info("preparing command", "name", cmd.Name)
 
 	if err := l.awaitStart(ctx, cmd); err != nil {
 		return err
 	}
 
 	fullCmd := cmd.FullCommand()
-	l.log.Info("launching", "name", cmd.Name, "full_cmd", fullCmd, "cwd", cmd.CWD, "detach", cmd.Detach)
+	l.log.Debug("launching", "name", cmd.Name, "full_cmd", fullCmd, "cwd", cmd.CWD, "detach", cmd.Detach)
 
 	// The percent references of the arguments are expanded by cmd.exe, so
 	// they are reported before the command starts.
 	l.warnPercentReferences(cmd)
 
-	// cancelCommand stops the command when its timeout expires or the
-	// context is canceled. It is nil for detached commands, which outlive
-	// the launcher.
-	execCmd, cancelCommand := newCommand(ctx, cmd, fullCmd)
-	if cancelCommand != nil {
-		defer cancelCommand()
-	}
+	execCmd := newCommand(ctx, cmd, fullCmd)
 	execCmd.Dir = cmd.CWD
 	execCmd.Env = l.buildEnv(cmd.Env)
 
@@ -299,6 +324,10 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	}
 
 	pid := execCmd.Process.Pid
+	// Capture the start time at launch, so that every later group signal can
+	// be preceded by a fresh identity check (BUG-01, BUG-03, T080).
+	startTime, _ := l.processStartTime(pid)
+	entry := trackedProcess{PID: pid, StartTime: startTime}
 	l.recordProcess(cmd, pid)
 
 	if cmd.Detach != nil && *cmd.Detach {
@@ -310,7 +339,7 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 		return nil
 	}
 
-	err := l.waitForCommand(ctx, execCmd, cmd, pid, cancelCommand)
+	err := l.waitForCommand(ctx, execCmd, cmd, entry)
 	// The command has finished, so it must not be tracked as a running
 	// process anymore.
 	if l.pidStore != nil {
@@ -357,10 +386,10 @@ func (l *Launcher) recordProcess(cmd *config.Command, pid int) {
 	}
 }
 
-// newCommand creates the command that runs the given configuration. The
-// returned cancel function stops the command and is nil for detached
-// commands, which outlive the launcher.
-func newCommand(ctx context.Context, cmd *config.Command, fullCmd []string) (*exec.Cmd, context.CancelFunc) {
+// newCommand creates the command that runs the given configuration. Detached
+// commands outlive the launcher, while non-detached commands are terminated
+// with their process group on timeout or interruption.
+func newCommand(_ context.Context, cmd *config.Command, fullCmd []string) *exec.Cmd {
 	if cmd.Detach != nil && *cmd.Detach {
 		//nolint:gosec,noctx // Commands are provided by the user through the config file;
 		// launching them is the purpose of this tool. Detached processes must
@@ -371,32 +400,16 @@ func newCommand(ctx context.Context, cmd *config.Command, fullCmd []string) (*ex
 		// Stdin/Stdout/Stderr are nil, so exec connects them to /dev/null.
 		// A detached process must not keep the CLI's stdio open after exit.
 
-		return execCmd, nil
+		return execCmd
 	}
 
-	commandCtx, cancel := context.WithCancel(ctx)
-	//nolint:gosec // Commands are provided by the user through the config file;
+	//nolint:gosec,noctx // Commands are provided by the user through the config file;
 	// launching them is the purpose of this tool.
-	execCmd := exec.CommandContext(commandCtx, fullCmd[0], fullCmd[1:]...)
+	execCmd := exec.Command(fullCmd[0], fullCmd[1:]...)
 	execCmd.SysProcAttr = sysProcAttr(false)
 	applyShellCmdLine(execCmd, cmd)
-	// On cancellation the process group is terminated with SIGTERM and
-	// killed when it does not exit within the grace period.
-	execCmd.Cancel = func() error { return terminateCommand(execCmd) }
-	execCmd.WaitDelay = commandTerminationGrace
 
-	return execCmd, cancel
-}
-
-// terminateCommand terminates the process of the given command gracefully.
-// The whole process group is signaled, so the children of the command die
-// as well.
-func terminateCommand(execCmd *exec.Cmd) error {
-	if execCmd.Process == nil {
-		return os.ErrProcessDone
-	}
-
-	return terminateProcess(execCmd.Process.Pid)
+	return execCmd
 }
 
 // waitForDelay waits for the launch delay, returning early on context cancellation.
@@ -417,8 +430,10 @@ func (l *Launcher) waitForDelay(ctx context.Context, name string, delay time.Dur
 
 // waitForCommand waits for a non-detached command to finish, enforcing its
 // timeout and context cancellation. A command that does not stop within the
-// grace period after the termination signal is killed.
-func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *config.Command, pid int, cancelCommand context.CancelFunc) error {
+// grace period after the termination signal is killed, and the termination
+// (including the escalation and the children in the process group) completes
+// before this returns (BUG-03, T079).
+func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *config.Command, entry trackedProcess) error {
 	if l.onStop != nil {
 		defer l.onStop(cmd.Name)
 	}
@@ -435,37 +450,141 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 
 	select {
 	case <-ctx.Done():
-		l.log.Warn("context canceled, terminating process group", "name", cmd.Name, "pid", pid)
-		// Canceling the command context makes the runtime terminate the
-		// process group and kill the process when it does not exit within
-		// the grace period.
-		cancelCommand()
-		l.waitForTermination(cmd.Name, pid, done)
+		l.log.Warn("context canceled, terminating process group", "name", cmd.Name, "pid", entry.PID)
+		l.terminateProcessGroup(cmd.Name, entry, l.terminationGrace, done, "command terminated")
 
 		return ctx.Err()
 	case <-timeoutCh:
-		l.log.Warn("command timeout, terminating process group", "name", cmd.Name, "pid", pid, "timeout", cmd.Timeout.Duration)
-		cancelCommand()
-		l.waitForTermination(cmd.Name, pid, done)
+		l.log.Warn("command timeout, terminating process group", "name", cmd.Name, "pid", entry.PID, "timeout", cmd.Timeout.Duration)
+		l.terminateProcessGroup(cmd.Name, entry, l.terminationGrace, done, "command terminated")
 
 		return errCommandTimeout
 	case err := <-done:
 		if err != nil {
-			l.log.Error("command finished with error", "name", cmd.Name, "pid", pid, "error", err)
+			l.log.Error("command finished with error", "name", cmd.Name, "pid", entry.PID, "error", err)
 
 			return fmt.Errorf("exit code: %w", err)
 		}
-		l.log.Info("command completed successfully", "name", cmd.Name, "pid", pid)
+		l.log.Info("command completed successfully", "name", cmd.Name, "pid", entry.PID)
 
 		return nil
 	}
 }
 
-// waitForTermination waits for the terminated command to exit, so that no
-// process of the command is left running when the launcher returns.
-func (l *Launcher) waitForTermination(name string, pid int, done <-chan error) {
-	if err := <-done; err != nil {
-		l.log.Debug("command terminated", "name", name, "pid", pid, "error", err)
+// terminateProcessGroup sends SIGTERM to the process group after re-verifying
+// the process identity, waits for the leader and its children, and escalates
+// to a verified group SIGKILL when the grace period expires. The escalation
+// is awaited here instead of running in a background goroutine, so that no
+// child is left running when the launcher returns (BUG-03, T079, T080).
+func (l *Launcher) terminateProcessGroup(name string, entry trackedProcess, grace time.Duration, done <-chan error, logMsg string) {
+	signalErr := signalGroupAfterVerify(entry, false, l.processStartTime, terminateProcess)
+	if signalErr != nil {
+		logGroupSignalOutcome(l.log, entry, signalErr)
+	}
+
+	signalWithheld := errors.Is(signalErr, errGroupIdentityUnverified) || errors.Is(signalErr, errGroupIdentityReused)
+	if signalWithheld {
+		// The identity could not be re-confirmed, so no group signal was
+		// sent. Reap a leader that already exited without waiting for one
+		// that was intentionally left running.
+		select {
+		case err := <-done:
+			l.logTermination(logMsg, name, entry.PID, err)
+		default:
+		}
+
+		return
+	}
+
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	leaderDone := false
+	select {
+	case err := <-done:
+		leaderDone = true
+		l.logTermination(logMsg, name, entry.PID, err)
+	case <-timer.C:
+	}
+
+	if !leaderDone {
+		if l.escalateProcessGroup(name, entry, done, logMsg, true) {
+			waitForProcessGroupGone(entry.PID)
+		}
+
+		return
+	}
+
+	l.waitForRemainingGroup(name, entry, timer, done, logMsg)
+}
+
+// waitForRemainingGroup waits for the children of a leader that already
+// exited to leave the process group, escalating to group SIGKILL when the
+// grace period expires while they are still alive.
+func (l *Launcher) waitForRemainingGroup(name string, entry trackedProcess, timer *time.Timer, done <-chan error, logMsg string) {
+	if !processGroupAlive(entry.PID) {
+		return
+	}
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-timer.C:
+			if l.escalateProcessGroup(name, entry, done, logMsg, false) {
+				waitForProcessGroupGone(entry.PID)
+			}
+
+			return
+		case <-ticker.C:
+			if !processGroupAlive(entry.PID) {
+				return
+			}
+		}
+	}
+}
+
+// escalateProcessGroup re-verifies the process identity and sends SIGKILL to
+// the process group. When awaitDone is true, it waits for the leader's exit
+// that is still pending. It reports whether the escalation should wait for
+// the process group to disappear, which is false when the identity was
+// withheld or the signal failed.
+func (l *Launcher) escalateProcessGroup(name string, entry trackedProcess, done <-chan error, logMsg string, awaitDone bool) bool {
+	killErr := signalGroupAfterVerify(entry, false, l.processStartTime, func(pid int) error {
+		return killProcessGroupWithWatchdog(pid, true)
+	})
+	if killErr != nil {
+		logGroupSignalOutcome(l.log, entry, killErr)
+		if errors.Is(killErr, errGroupIdentityUnverified) || errors.Is(killErr, errGroupIdentityReused) {
+			return false
+		}
+		if !errors.Is(killErr, os.ErrProcessDone) {
+			return false
+		}
+	}
+
+	if awaitDone {
+		err := <-done
+		l.logTermination(logMsg, name, entry.PID, err)
+	}
+
+	return true
+}
+
+// waitForProcessGroupGone waits briefly for the kernel to finish tearing
+// down a process group after a SIGKILL.
+func waitForProcessGroupGone(pid int) {
+	deadline := time.Now().Add(2 * time.Second)
+	for processGroupAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// logTermination logs why a terminated command exited.
+func (l *Launcher) logTermination(msg, name string, pid int, err error) {
+	if err != nil {
+		l.log.Debug(msg, "name", name, "pid", pid, "error", err)
 	}
 }
 
@@ -562,27 +681,42 @@ func (l *Launcher) runHealthCheck(ctx context.Context, cmd *config.Command, prob
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout(ctx))
 	defer cancel()
 
-	//nolint:gosec // The health check command is provided by the user through the config file.
-	execCmd := exec.CommandContext(probeCtx, probe[0], probe[1:]...)
+	//nolint:gosec,noctx // The health check command is provided by the user through the config file.
+	execCmd := exec.Command(probe[0], probe[1:]...)
 	execCmd.Dir = cmd.CWD
 	execCmd.Env = l.buildEnv(cmd.Env)
 	execCmd.SysProcAttr = sysProcAttr(false)
-	// On timeout the probe is terminated with SIGTERM and killed when it does
-	// not exit within the grace period.
-	execCmd.Cancel = func() error { return terminateCommand(execCmd) }
-	execCmd.WaitDelay = healthCheckProbeGrace
 
 	if err := execCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start health check: %w", err)
 	}
 
-	// Wait is called exactly once: the command context cancels the probe and
-	// the runtime kills it when it does not exit within the grace period.
-	if err := execCmd.Wait(); err != nil {
-		return fmt.Errorf("health check exited with error: %w", err)
-	}
+	pid := execCmd.Process.Pid
+	// Capture the probe start time, so that the termination signals are
+	// preceded by a fresh identity check (BUG-03, T080).
+	startTime, _ := l.processStartTime(pid)
+	entry := trackedProcess{PID: pid, StartTime: startTime}
 
-	return nil
+	done := make(chan error, 1)
+	go func() {
+		done <- execCmd.Wait()
+	}()
+
+	select {
+	case <-probeCtx.Done():
+		// Terminate the whole probe process group and await the escalation,
+		// so children that ignore SIGTERM are killed before returning and
+		// raw-PID group signals are identity-verified (BUG-03, T079, T080).
+		l.terminateProcessGroup(cmd.Name, entry, healthCheckProbeGrace, done, "health check terminated")
+
+		return probeCtx.Err()
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("health check exited with error: %w", err)
+		}
+
+		return nil
+	}
 }
 
 // probeTimeout returns the timeout of a single health check probe: the time
@@ -613,11 +747,21 @@ func (l *Launcher) buildEnv(customEnv map[string]string) []string {
 		customKeys[k] = true
 	}
 
-	for _, e := range env {
-		key := strings.SplitN(e, "=", 2)[0]
-		// Skip inherited entry if a custom key exactly matches.
-		if !customKeys[key] {
-			result = append(result, e)
+	keyComparer, keyNormalizer := envKeyPolicy(runtime.GOOS)
+
+	for _, envVar := range env {
+		key := strings.SplitN(envVar, "=", 2)[0]
+		// Skip inherited entry if a custom key matches (case-insensitive on Windows).
+		var matchFound bool
+		for customKey := range customKeys {
+			if keyComparer(keyNormalizer(key), keyNormalizer(customKey)) {
+				matchFound = true
+
+				break
+			}
+		}
+		if !matchFound {
+			result = append(result, envVar)
 		}
 	}
 	for k, v := range customEnv {
@@ -625,6 +769,19 @@ func (l *Launcher) buildEnv(customEnv map[string]string) []string {
 	}
 
 	return result
+}
+
+// envKeyPolicy returns the key comparer and normalizer for the given GOOS.
+// On Windows environment keys are case-insensitive, so keys are compared with
+// strings.EqualFold and normalized with strings.ToUpper. On Unix keys remain
+// case-sensitive. Extracting this into a pure function lets unit tests drive
+// both policies with explicit arguments (BUG-09, T070).
+func envKeyPolicy(goos string) (func(a, b string) bool, func(s string) string) {
+	if goos == "windows" {
+		return strings.EqualFold, strings.ToUpper
+	}
+
+	return func(a, b string) bool { return a == b }, func(s string) string { return s }
 }
 
 // GetPIDs returns the PIDs of the started processes.
@@ -637,6 +794,11 @@ func (l *Launcher) GetPIDs() map[string]int {
 	}
 
 	return result
+}
+
+// PIDStore returns the underlying PID store, or nil if none was configured.
+func (l *Launcher) PIDStore() *PIDStore {
+	return l.pidStore
 }
 
 // RunningProcesses returns the names of the tracked processes that are still
@@ -707,21 +869,24 @@ func (l *Launcher) Stop(ctx context.Context, name string, opts StopOptions) (Sto
 // StopAll stops all detached processes tracked by the launcher. The commands
 // are stopped in reverse dependency order, so a command is stopped before the
 // commands it depends on. The commands of one dependency level are stopped in
-// parallel. The number of processes that were left untouched is returned.
-func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) (int, error) {
+// parallel. A StopAllReport reports how many processes were stopped, already
+// gone, or left untouched.
+func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) (StopAllReport, error) {
 	if l.pidStore == nil {
-		return 0, errPIDStoreNotConfigured
+		return StopAllReport{}, errPIDStoreNotConfigured
 	}
 	if l.pidStoreErr != nil {
-		return 0, l.pidStoreErr
+		return StopAllReport{}, l.pidStoreErr
 	}
 
-	leftUntouched := 0
+	var report StopAllReport
 	for _, group := range l.stopGroups() {
-		notStopped, err := l.pidStore.stopAll(ctx, group, opts)
-		leftUntouched += notStopped
+		groupReport, err := l.pidStore.stopAll(ctx, group, opts)
+		report.Stopped += groupReport.Stopped
+		report.Gone += groupReport.Gone
+		report.LeftUntouched += groupReport.LeftUntouched
 		if err != nil {
-			return leftUntouched, err
+			return report, err
 		}
 	}
 
@@ -729,7 +894,7 @@ func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) (int, error) {
 	l.pids = make(map[string]int)
 	l.mu.Unlock()
 
-	return leftUntouched, nil
+	return report, nil
 }
 
 // stopGroups returns the tracked processes, grouped by their dependency
