@@ -12,9 +12,15 @@
     ".opencode/commands/speckit.checklist.md": "fa04fcb431f21456e8d3710d1ce462b38f07cdbf17fc1ffda741c551c975a299",
     ".opencode/commands/speckit.specify.md": "f187308807970a6da6df55c4ac6a5be992c14059e607eda950ffde1bd17531dd",
     ".opencode/commands/speckit.tasks.md": "1bdd6bf7cdc130661cd63745411512744905a13a0f19c71ba7fcde020cf0bc33",
-    ".ignore": "cf0c5585f9fd645dbf9afdcaac4ced40ca35e8a4d6410d8a9d418ba717e7b3b6"
+    ".ignore": "cf0c5585f9fd645dbf9afdcaac4ced40ca35e8a4d6410d8a9d418ba717e7b3b6",
+    ".specify/events.py": "c5a15ee5817d8d2a498c05dfe88f3168cb98999772aadd234e8719dc268cd15c",
+    ".opencode/plugin/speckit-events.ts": "c700933a4ff0e20d7eb630f5c19716245996e499c6f840c0142aaf9c37893fdb",
+    "opencode.json": "f0ad36c3107d81f54f92b7e4d258ba879013bec1b5fcc55f226299d2fa25a784"
   },
   "ownership_modes": {
-    ".ignore": "partial"
+    ".ignore": "partial",
+    ".specify/events.py": "shared",
+    ".opencode/plugin/speckit-events.ts": "whole",
+    "opencode.json": "partial"
   }
 }

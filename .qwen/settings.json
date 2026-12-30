@@ -22,5 +22,33 @@
       "Skill(speckit.implement)"
     ]
   },
-  "$version": 4
+  "$version": 4,
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .specify/events.py speckit.companion.on-prompt user_prompt_submit 10 hookSpecificOutput UserPromptSubmit",
+            "timeout": 15000,
+            "__speckit_event__": true
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .specify/events.py speckit.companion.on-stop stop 10 suppress",
+            "timeout": 15000,
+            "__speckit_event__": true
+          }
+        ]
+      }
+    ]
+  }
 }
