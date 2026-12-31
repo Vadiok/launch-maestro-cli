@@ -42,7 +42,7 @@ Record of a launched process persisted in `<config>.pids.json` under the command
 
 ## Process group and stop outcome
 
-The set of processes belonging to a launched command (leader + descendants). Unix: child in its own group (`Setpgid`/`Setsid`), group liveness via `kill(-pgid, 0)`. Windows: `CREATE_NEW_PROCESS_GROUP`; group teardown via tree kill, liveness approximated by leader handle (documented platform residual).
+The set of processes belonging to a launched command (leader + descendants). Unix: child in its own group (`Setpgid`/`Setsid`), group liveness via `kill(-pgid, 0)`. Windows: `CREATE_NEW_PROCESS_GROUP`; group teardown via tree kill, liveness via the whole process tree (leader and descendants, checked with a toolhelp process snapshot).
 
 **StopResult semantics (`PIDStore.Stop`):**
 
@@ -67,7 +67,7 @@ The set of processes belonging to a launched command (leader + descendants). Uni
 |---|---|---|---|---|
 | Store update lock | `<store>.lock` (`path + ".lock"`) | `PIDStore.update` / remove paths under `fileMu`; short read-modify-write only | platform advisory exclusive lock (blocking/polled) | warn `cannot lock the pid store, concurrent invocations may lose entries` and write without lock |
 | Launch lock | `<store>.launch.lock` (`path + ".launch.lock"`) | `Launcher.LaunchAllWithOptions` across reload + state check + optional restart stop + launch; released via defer | context-aware non-blocking poll (Unix `flock LOCK_EX|LOCK_NB`, Windows `LockFileEx` fail-immediately) honoring `ctx.Done()` | warn loudly naming lock path + concurrency race; launch proceeds without lock (degraded) |
-| In-process launch mutex | `Launcher.launchMu` | one `Launcher` instance | `sync.Mutex` | n/a |
+| In-process launch gate | `Launcher.launchGate` | one `Launcher` instance | buffered channel of capacity 1 (context-aware semaphore) | n/a |
 | Stop-path serialization | none across processes | `PIDStore.Stop` uses store update lock only for conditional remove | short update lock | same as update lock |
 
 - No `launchLockHeld` instance flag; two `PIDStore` instances for the same path serialize through the launch lock file without self-deadlock; `update()` always acquires the short lock.
@@ -77,7 +77,7 @@ The set of processes belonging to a launched command (leader + descendants). Uni
 
 ## Launcher / Runner state
 
-**Launcher per-run state (reset at start of each guarded launch under `launchMu`):**
+**Launcher per-run state (reset at start of each guarded launch under the in-process launch gate):**
 
 | Field | Type | Reset behavior |
 |---|---|---|
@@ -85,7 +85,7 @@ The set of processes belonging to a launched command (leader + descendants). Uni
 | `failed` | `map[string]bool` | new empty map each run |
 | `pids` | `map[string]int` | new empty map each run; partial `StopAll` removes only stopped/gone names |
 | `pidStoreErr` | error | set by `WithPIDStore` load failure; cleared when guarded reload succeeds; corrupt store still refuses |
-| `launchMu` | `sync.Mutex` | held for the run |
+| `launchGate` | `chan struct{}` (cap 1) | held for the run; context-aware acquisition aborts when `ctx` is done |
 | `unverifiedWarned` | bool (mutex-protected) | one-time warning per Launcher when launch-time unverified termination fallback is used |
 | `processStartTime` | func(pid)(uint64,bool) | injected via `WithProcessStartTime` |
 | `pidStore` | `*PIDStore` | optional; guard/reload only when configured |
@@ -134,5 +134,5 @@ The set of processes belonging to a launched command (leader + descendants). Uni
 | Linux | `/proc/<pid>/stat` start time + pidfd handle | `kill(-pgid, 0)` exact; identity recheck | verified group `SIGTERM` | verified group `SIGKILL` after grace | `flock LOCK_EX|LOCK_NB` polling honoring ctx | exact group termination; no raw-PID fallback |
 | macOS | sysctl `P_starttime` | `kill(-pgid, 0)` exact; start-time recheck | verified group `SIGTERM` | verified group `SIGKILL` after grace | `flock` polling | same as Linux (no pidfd; start-time recheck) |
 | Other Unix | `processStartTime` unavailable (procid_other) | `kill(-pgid, 0)` | verified only for tracked entries; launch timeout/interrupt uses unverified fallback + one-time warning | group signal after grace | flock where available (`filelock_other` on unsupported OS returns unavailable) | reduced identity guarantee; stop of unverifiable entries requires override |
-| Windows | `GetProcessTimes` creation time; handle | leader handle liveness (`processGone` handles exit code 259 via exit time/`WaitForSingleObject`); `processGroupAlive = !processGone(leader)` | `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` when console attached + `taskkill /T` (no `/F`); no leader-only `TerminateProcess` | `taskkill /T /F` after grace; failure → error/left untouched (no leader-only fallback) | `LockFileEx` fail-immediately polling | detached (`DETACHED_PROCESS`) has no console: graceful best effort, forced tree after grace is guarantee; group liveness approximated by leader handle (documented residual) |
+| Windows | `GetProcessTimes` creation time; handle | whole-tree liveness (`processGone` handles exit code 259 via exit time/`WaitForSingleObject`); `processGroupAlive` = leader or any descendant alive, via a toolhelp process snapshot | `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` when console attached + `taskkill /T` (no `/F`); no leader-only `TerminateProcess` | `taskkill /T /F` after grace; failure → error/left untouched (no leader-only fallback) | `LockFileEx` fail-immediately polling; only `ERROR_LOCK_VIOLATION` is retried, any other failure degrades to unlocked mode | detached (`DETACHED_PROCESS`) has no console: graceful best effort, forced tree after grace is guarantee |
 | No advisory locking | n/a | n/a | n/a | n/a | `errFileLockUnavailable` | degraded mode: loud warning naming path; launch and store updates proceed with race caveat |

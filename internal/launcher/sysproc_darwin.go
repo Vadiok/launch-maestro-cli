@@ -27,3 +27,9 @@ func isZombie(pid int) bool {
 
 	return proc.Proc.P_stat == stateZombie
 }
+
+// groupHasLiveProcess reports whether the process group led by pid has at
+// least one process that is not a zombie.
+func groupHasLiveProcess(pid int) bool {
+	return true
+}

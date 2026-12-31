@@ -245,6 +245,75 @@ func TestApi_RemoveCommand_NotFound(t *testing.T) {
 	}
 }
 
+// TestApi_RemoveCommand_CyclicCascadeReturnsError verifies that a cyclic
+// hand-built configuration is refused by a cascade removal with a
+// defined error and without mutation (BUG-21).
+func TestApi_RemoveCommand_CyclicCascadeReturnsError(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Commands = []Command{
+		{Name: "a", Cmd: "echo", DependsOn: []string{"b"}},
+		{Name: "b", Cmd: "echo", DependsOn: []string{"a"}},
+	}
+
+	err := RemoveCommand(cfg, "a", true)
+	if err == nil {
+		t.Fatal("expected an error for a cyclic configuration")
+	}
+	if !strings.Contains(err.Error(), "dependency cycle detected") {
+		t.Errorf("expected the cycle error, got %v", err)
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected the commands to stay unchanged, got %d", len(cfg.Commands))
+	}
+}
+
+// TestApi_RemoveCommand_NonCascadeDependentsErrorUnchanged verifies
+// that removing a command with direct dependents without cascade returns
+// the existing error and leaves the configuration unchanged.
+func TestApi_RemoveCommand_NonCascadeDependentsErrorUnchanged(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Commands = []Command{
+		{Name: "a", Cmd: "echo"},
+		{Name: "b", Cmd: "echo", DependsOn: []string{"a"}},
+	}
+
+	err := RemoveCommand(cfg, "a", false)
+	if err == nil {
+		t.Fatal("expected an error for a command with dependents")
+	}
+	if !strings.Contains(err.Error(), "command cannot be removed") {
+		t.Errorf("expected the dependents error, got %v", err)
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected the commands to stay unchanged, got %d", len(cfg.Commands))
+	}
+}
+
+// TestApi_RemoveCommand_RefreshesWarnings verifies that a successful
+// removal recomputes the warnings: the removed command's warning is gone
+// and the unrelated warning remains.
+func TestApi_RemoveCommand_RefreshesWarnings(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Commands = []Command{
+		{Name: "a", Cmd: "echo", ShellPath: "/bin/bash"},
+		{Name: "b", Cmd: "echo", ShellPath: "/bin/bash"},
+	}
+
+	if err := RemoveCommand(cfg, "a", false); err != nil {
+		t.Fatalf("RemoveCommand: %v", err)
+	}
+
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %v", cfg.Warnings)
+	}
+	if !strings.Contains(cfg.Warnings[0], `"b"`) {
+		t.Errorf("expected the warning of command b, got %q", cfg.Warnings[0])
+	}
+	if strings.Contains(cfg.Warnings[0], `"a"`) {
+		t.Errorf("expected the removed command's warning to be gone, got %q", cfg.Warnings[0])
+	}
+}
+
 func TestApi_Runner_Run(t *testing.T) {
 	cfg := NewConfig()
 	err := AddCommand(cfg, Command{
@@ -698,6 +767,9 @@ func TestApi_Runner_StopUnverified(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pids.json")
 
 	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	// The process becomes its own process group leader, so that the
+	// group signal of a stop with the unverified override reaches it.
+	setProcessGroupLeader(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep: %v", err)
 	}
@@ -736,5 +808,313 @@ func TestApi_Runner_StopUnverified(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "cannot be verified, stopping it anyway") {
 		t.Errorf("expected a loud warning before the signal, got %q", logs.String())
+	}
+}
+
+// TestApiTypedRefusalReExports verifies that the typed launch refusal and
+// its sentinel are re-exported from the api package.
+func TestApiTypedRefusalReExports(t *testing.T) {
+	if !errors.Is(ErrCommandsAlreadyRunning, launcher.ErrCommandsAlreadyRunning) {
+		t.Error("ErrCommandsAlreadyRunning must alias the launcher sentinel")
+	}
+
+	refusal := &RunningCommandsError{Names: []string{"cmd"}}
+	if !errors.Is(refusal, ErrCommandsAlreadyRunning) {
+		t.Error("the refusal must wrap the ErrCommandsAlreadyRunning sentinel")
+	}
+
+	var target *RunningCommandsError
+	if !errors.As(refusal, &target) {
+		t.Fatalf("expected *RunningCommandsError, got %T", refusal)
+	}
+}
+
+// waitForRunnerPID waits for the first run of the runner to record the
+// PID of its command and returns it.
+func waitForRunnerPID(t *testing.T, runner *Runner) int {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if pids := runner.GetPIDs(); len(pids) > 0 {
+			return pids["sleeper"]
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatal("the first run did not record the PID of its command")
+
+	return 0
+}
+
+// requireConcurrentLaunchRefusal verifies that err is the typed launch
+// refusal of the shared guard.
+func requireConcurrentLaunchRefusal(t *testing.T, err error) {
+	t.Helper()
+
+	var target *RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *RunningCommandsError, got %T", err)
+	}
+	if !errors.Is(err, ErrCommandsAlreadyRunning) {
+		t.Errorf("expected the ErrCommandsAlreadyRunning sentinel, got %v", err)
+	}
+}
+
+// TestRunnerRun_ConcurrentSameStoreAtMostOneSucceeds verifies that two
+// concurrent Runner.Run calls on the same store path produce at most one
+// successful launch: the second is refused with the typed launch refusal,
+// and the PID store entries are not overwritten.
+func TestRunnerRun_ConcurrentSameStoreAtMostOneSucceeds(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "sleeper"
+    cmd: "sleep"
+    args: ["30"]
+    detach: true
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	runner := NewRunner(cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runner.Run(ctx)
+	}()
+
+	// Wait for the first run to record the PID of its command.
+	firstPID := waitForRunnerPID(t, runner)
+
+	// A second runner with the same store is refused by the shared guard.
+	second := NewRunner(cfg, WithPIDStore(pidFile))
+	secondErr := second.Run(ctx)
+	if secondErr == nil {
+		t.Fatal("expected the second run to be refused")
+	}
+	requireConcurrentLaunchRefusal(t, secondErr)
+
+	// The first launch's PID must not be overwritten.
+	pids := runner.GetPIDs()
+	if pid, ok := pids["sleeper"]; !ok || pid != firstPID {
+		t.Errorf("the PID of the first launch was overwritten: expected %d, got %v", firstPID, pid)
+	}
+
+	// Clean up the launched process.
+	if launcher.IsProcessRunning(firstPID) {
+		killTestProcessForTest(firstPID)
+	}
+}
+
+// TestNewRunner_ExpandsRawEnvOnceAndDoesNotMutateCaller verifies that
+// NewRunner expands a raw (LoadConfigRaw-like) configuration exactly
+// once on its copy, and that the caller's configuration is not
+// mutated (T033).
+func TestNewRunner_ExpandsRawEnvOnceAndDoesNotMutateCaller(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test uses the POSIX shell")
+	}
+
+	t.Setenv("LM_API_TEST_VAR", "expanded-value")
+
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "check",
+		Cmd:    "sh",
+		Args:   StringOrList{"-c", "test \"$GREETING\" = expanded-value"},
+		Env:    map[string]string{"GREETING": "${LM_API_TEST_VAR}"},
+		Detach: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg)
+
+	// The caller config is not mutated: the placeholder is still raw.
+	if got := cfg.Commands[0].Env["GREETING"]; got != "${LM_API_TEST_VAR}" {
+		t.Errorf("caller env: got %q, want the raw placeholder", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// The runner's copy was expanded once, so the command sees the
+	// expanded value and passes.
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestNewRunner_AppliesDefaults verifies that NewRunner applies the
+// defaults: detach defaults to true, so the run returns while the
+// command is still running (T033).
+func TestNewRunner_AppliesDefaults(t *testing.T) {
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name: "sleeper",
+		Cmd:  "sleep",
+		Args: StringOrList{"5"},
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Detach defaults to true, so the run must not wait for the
+	// five second command.
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	pids := runner.GetPIDs()
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 PID, got %v", pids)
+	}
+	if _, ok := pids["sleeper"]; !ok {
+		t.Errorf("missing PID for sleeper: %v", pids)
+	}
+}
+
+// TestNewRunner_ExpansionErrorReturnedFromRun verifies that a
+// configuration with a failing expansion produces a prepareErr that
+// Run returns before launching anything (T033).
+func TestNewRunner_ExpansionErrorReturnedFromRun(t *testing.T) {
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "bad",
+		Cmd:    "true",
+		Args:   StringOrList{"${LM_API_TEST_MISSING_VAR:?required variable}"},
+		Detach: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg)
+
+	// The caller config is not mutated.
+	if got := cfg.Commands[0].Args[0]; got != "${LM_API_TEST_MISSING_VAR:?required variable}" {
+		t.Errorf("caller arg: got %q, want the raw placeholder", got)
+	}
+
+	if err := runner.Run(context.Background()); err == nil {
+		t.Fatal("expected the preparation error")
+	}
+}
+
+// TestNewRunner_LoadConfigResultNotDoubleExpanded verifies that a
+// configuration from LoadConfig (already expanded and marked resolved)
+// is not expanded again by NewRunner, and that the caller's config is
+// not mutated (T033).
+func TestNewRunner_LoadConfigResultNotDoubleExpanded(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	yamlContent := `
+commands:
+  - name: "check"
+    cmd: "sh"
+    args: ["-c", "test \"$GREETING\" = expanded-value"]
+    env:
+      GREETING: "${LM_API_TEST_VAR}"
+`
+	t.Setenv("LM_API_TEST_VAR", "expanded-value")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.Commands[0].Env["GREETING"]; got != "expanded-value" {
+		t.Fatalf("LoadConfig env: got %q, want %q", got, "expanded-value")
+	}
+
+	runner := NewRunner(cfg)
+
+	// The caller config is not mutated.
+	if got := cfg.Commands[0].Env["GREETING"]; got != "expanded-value" {
+		t.Errorf("caller env: got %q, want %q", got, "expanded-value")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := runner.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestNewRunner_HealthCheckTimeoutDefault verifies that a programmatic
+// configuration whose HealthCheck leaves Timeout at zero receives the
+// default 10 s health check timeout from PrepareForRun, so a hanging
+// probe is bounded and Run returns the health check timeout error instead
+// of probing forever (BUG-16, T064, FR-022).
+func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "pids.json")
+
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "db",
+		Cmd:    "sh",
+		Args:   StringOrList{"-c", "exit 0"},
+		Detach: boolPtr(true),
+		HealthCheck: &HealthCheck{
+			Command: StringOrList{"sleep", "100"},
+			// Timeout stays at zero on purpose: PrepareForRun must
+			// apply the default 10 s health check timeout (BUG-16).
+			Timeout: TimeoutSeconds{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner := NewRunner(cfg, WithPIDStore(pidFile))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err = runner.Run(ctx)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected the health check timeout error")
+	}
+	if !strings.Contains(err.Error(), "health check timeout") {
+		t.Errorf("expected the health check timeout error, got %v", err)
+	}
+	// The default 10 s timeout must bound the hanging probe: without the
+	// default the probing loop would never end and only stop when the
+	// caller context expires (30 s here).
+	if elapsed < 9*time.Second || elapsed > 20*time.Second {
+		t.Errorf("the default 10 s health check timeout was not enforced, the run took %v", elapsed)
+	}
+
+	// Clean up the tracked detached process.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+	if stopErr := runner.StopAll(stopCtx); stopErr != nil {
+		t.Errorf("StopAll cleanup: %v", stopErr)
 	}
 }

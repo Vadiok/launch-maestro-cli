@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -528,6 +529,26 @@ commands:
 `,
 		},
 		{
+			"trailing separator with blank line",
+			`
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+
+`,
+		},
+		{
+			"two trailing separators",
+			`
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+---
+`,
+		},
+		{
 			"leading separator",
 			`---
 commands:
@@ -597,11 +618,7 @@ commands:
 		content string
 	}{
 		{"empty commands", firstDocument + "---\ncommands: []\n"},
-		{"empty document", firstDocument + "---\n\n"},
-		{"whitespace-only document", firstDocument + "---\n   \n\n"},
-		{"comments-only document", firstDocument + "---\n# only a comment\n"},
 		{"unrelated mapping", firstDocument + "---\nfoo: bar\n"},
-		{"two trailing separators", firstDocument + "---\n---\n"},
 		{"comment between the documents", firstDocument + "# comment\n---\ncommands: []\n"},
 	}
 
@@ -636,6 +653,155 @@ commands:
 				}
 			})
 		}
+	}
+}
+
+// loadConfigContent writes content to a temporary configuration file,
+// loads it, and returns the loaded configuration.
+func loadConfigContent(t *testing.T, content string) *Config {
+	t.Helper()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	return cfg
+}
+
+// TestLoad_DocumentSeparatorInsideBlockScalar verifies that a "---" line
+// inside a block scalar is content, not a document separator (BUG-23).
+func TestLoad_DocumentSeparatorInsideBlockScalar(t *testing.T) {
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    args:
+      - |
+        ---
+        text
+`
+	cfg := loadConfigContent(t, content)
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if len(cfg.Commands[0].Args) != 1 || cfg.Commands[0].Args[0] != "---\ntext\n" {
+		t.Errorf("expected the block scalar value to hold the --- line, got %v", cfg.Commands[0].Args)
+	}
+}
+
+// TestLoad_DocumentSeparatorInsideQuotedScalar verifies that a "---"
+// inside a double-quoted scalar (escaped newline) is content, not a
+// document separator (BUG-23).
+func TestLoad_DocumentSeparatorInsideQuotedScalar(t *testing.T) {
+	content := `
+commands:
+  - name: "first"
+    cmd: "echo\n---\nmore"
+`
+	cfg := loadConfigContent(t, content)
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if cfg.Commands[0].Cmd != "echo\n---\nmore" {
+		t.Errorf("cmd: got %q, want %q", cfg.Commands[0].Cmd, "echo\n---\nmore")
+	}
+}
+
+// TestLoad_DocumentRejectsGenuineSecondDocument verifies that a second
+// document with content is rejected with the config path.
+func TestLoad_DocumentRejectsGenuineSecondDocument(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+commands:
+  - name: "second"
+    cmd: "app2"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for a file with a second document")
+	}
+	if !errors.Is(err, errMultipleYAMLDocuments) {
+		t.Errorf("expected errMultipleYAMLDocuments, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Errorf("expected the error to name the problem, got %v", err)
+	}
+	if !strings.Contains(err.Error(), configPath) {
+		t.Errorf("expected the error to name the file %s, got %v", configPath, err)
+	}
+}
+
+// TestLoad_DocumentLeadingSeparatorOpensFirstDocument verifies that a
+// leading "---" opens the first document.
+func TestLoad_DocumentLeadingSeparatorOpensFirstDocument(t *testing.T) {
+	content := `---
+commands:
+  - name: "first"
+    cmd: "app1"
+`
+	cfg := loadConfigContent(t, content)
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+	if cfg.Commands[0].Name != "first" {
+		t.Errorf("name: got %q, want %q", cfg.Commands[0].Name, "first")
+	}
+}
+
+// TestLoad_DocumentTrailingSeparatorTolerated verifies that a trailing
+// "---" with no following content is tolerated.
+func TestLoad_DocumentTrailingSeparatorTolerated(t *testing.T) {
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+---
+`
+	cfg := loadConfigContent(t, content)
+	if len(cfg.Commands) != 1 {
+		t.Fatalf("expected 1 command, got %d", len(cfg.Commands))
+	}
+}
+
+// TestLoad_DocumentDurationViolationsTakePrecedence verifies that the
+// duration violations are reported before the document detection.
+func TestLoad_DocumentDurationViolationsTakePrecedence(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "first"
+    cmd: "app1"
+    delay: 1e10
+---
+commands: []
+`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected an error for an out-of-range duration")
+	}
+	if !errors.Is(err, ErrSecondsOutOfRange) {
+		t.Errorf("expected ErrSecondsOutOfRange, got %v", err)
+	}
+	if errors.Is(err, errMultipleYAMLDocuments) {
+		t.Errorf("the duration violation must take precedence, got %v", err)
 	}
 }
 
@@ -1617,6 +1783,235 @@ func TestConfig_RemoveCommand_Cascade_LeavesIndependent(t *testing.T) {
 	}
 }
 
+// TestConfig_RemoveCommand_CyclicCascadeReturnsError verifies that a
+// hand-built cyclic configuration (A depends on B and B depends on A) is
+// refused by a cascade removal with a defined error, without panic and
+// without mutation (BUG-21).
+func TestConfig_RemoveCommand_CyclicCascadeReturnsError(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "a", Cmd: "echo", DependsOn: StringOrList{"b"}},
+		{Name: "b", Cmd: "echo", DependsOn: StringOrList{"a"}},
+	}}
+
+	err := cfg.RemoveCommand("a", true)
+	if err == nil {
+		t.Fatal("expected an error for a cyclic configuration")
+	}
+	if !strings.Contains(err.Error(), `cannot remove "a": dependency cycle detected involving`) {
+		t.Errorf("expected the cycle error, got %v", err)
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected the commands to stay unchanged, got %d", len(cfg.Commands))
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("expected the warnings to stay unchanged, got %v", cfg.Warnings)
+	}
+}
+
+// TestConfig_RemoveCommand_SelfDependencyCycleReturnsError verifies
+// that removing a command that depends on itself is refused with a
+// cycle error.
+func TestConfig_RemoveCommand_SelfDependencyCycleReturnsError(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "a", Cmd: "echo", DependsOn: StringOrList{"a"}},
+	}}
+
+	err := cfg.RemoveCommand("a", true)
+	if err == nil {
+		t.Fatal("expected an error for a self dependency")
+	}
+	if !strings.Contains(err.Error(), "dependency cycle detected") {
+		t.Errorf("expected the cycle error, got %v", err)
+	}
+	if len(cfg.Commands) != 1 {
+		t.Errorf("expected the commands to stay unchanged, got %d", len(cfg.Commands))
+	}
+}
+
+// TestConfig_RemoveCommand_NonCascadeDependentsErrorUnchanged verifies
+// that removing a command with direct dependents without cascade returns
+// the existing error and leaves the configuration unchanged.
+func TestConfig_RemoveCommand_NonCascadeDependentsErrorUnchanged(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "a", Cmd: "echo"},
+		{Name: "b", Cmd: "echo", DependsOn: StringOrList{"a"}},
+	}}
+
+	err := cfg.RemoveCommand("a", false)
+	if err == nil {
+		t.Fatal("expected an error for a command with dependents")
+	}
+	if !errors.Is(err, errCommandCannotBeRemoved) {
+		t.Errorf("expected errCommandCannotBeRemoved, got %v", err)
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected the commands to stay unchanged, got %d", len(cfg.Commands))
+	}
+}
+
+// TestConfig_RemoveCommand_RefreshesWarnings verifies that a successful
+// removal recomputes the warnings: the removed command's warning is gone
+// and the unrelated warning remains.
+func TestConfig_RemoveCommand_RefreshesWarnings(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "a", Cmd: "echo", ShellPath: "/bin/bash"},
+		{Name: "b", Cmd: "echo", ShellPath: "/bin/bash"},
+	}}
+
+	if err := cfg.RemoveCommand("a", false); err != nil {
+		t.Fatalf("RemoveCommand: %v", err)
+	}
+
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %v", cfg.Warnings)
+	}
+	if !strings.Contains(cfg.Warnings[0], `"b"`) {
+		t.Errorf("expected the warning of command b, got %q", cfg.Warnings[0])
+	}
+	if strings.Contains(cfg.Warnings[0], `"a"`) {
+		t.Errorf("expected the removed command's warning to be gone, got %q", cfg.Warnings[0])
+	}
+}
+
+// TestConfig_RemoveCommand_ValidationErrorRollsBack verifies that when
+// recomputing the warnings after a removal fails, the commands and
+// warnings are rolled back.
+func TestConfig_RemoveCommand_ValidationErrorRollsBack(t *testing.T) {
+	cfg := &Config{Commands: []Command{
+		{Name: "a", Cmd: "echo"},
+		{Name: "b"},
+	}}
+
+	err := cfg.RemoveCommand("a", false)
+	if err == nil {
+		t.Fatal("expected an error because the remaining command is invalid")
+	}
+	if len(cfg.Commands) != 2 {
+		t.Errorf("expected the commands to be rolled back, got %d", len(cfg.Commands))
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("expected the warnings to stay unchanged, got %v", cfg.Warnings)
+	}
+}
+
+// TestConfig_RemoveCommand_PreservesEnvWarningsOfRemainingCommands verifies
+// that RemoveCommand retains the environment expansion warnings of the
+// remaining commands and drops the warnings of the removed command (T071,
+// FR-029, US5 AC6, SC-016).
+func TestConfig_RemoveCommand_PreservesEnvWarningsOfRemainingCommands(t *testing.T) {
+	const keeperVar = "LAUNCH_MAESTRO_T071_KEEPER_UNSET"
+	const removedVar = "LAUNCH_MAESTRO_T071_REMOVED_UNSET"
+
+	yamlContent := `
+commands:
+  - name: "keeper"
+    cmd: "echo"
+    args:
+      - "${` + keeperVar + `}"
+      - "${` + keeperVar + `+extra}"
+  - name: "removed"
+    cmd: "echo"
+    args: ["${` + removedVar + `}"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// The load produced a missing-variable warning and an
+	// unsupported-form warning for the keeper command, and a
+	// missing-variable warning for the removed one.
+	if len(cfg.Warnings) != 3 {
+		t.Fatalf("expected 3 warnings after Load, got %v", cfg.Warnings)
+	}
+
+	if err := cfg.RemoveCommand("removed", false); err != nil {
+		t.Fatalf("RemoveCommand: %v", err)
+	}
+
+	joined := strings.Join(cfg.Warnings, "\n")
+
+	// The environment warnings of the remaining command are retained,
+	// both the missing-variable and the unsupported-form warning.
+	if !strings.Contains(joined, fmt.Sprintf(missingEnvVarWarningFormat, "keeper", keeperVar)) {
+		t.Errorf("the missing-variable warning of the remaining command must be retained, got %v", cfg.Warnings)
+	}
+	if !strings.Contains(joined, fmt.Sprintf(unsupportedFormWarningFormat, "keeper", "${"+keeperVar+"+extra}")) {
+		t.Errorf("the unsupported-form warning of the remaining command must be retained, got %v", cfg.Warnings)
+	}
+
+	// The warnings of the removed command are dropped.
+	if strings.Contains(joined, "removed") || strings.Contains(joined, removedVar) {
+		t.Errorf("the warnings of the removed command must be dropped, got %v", cfg.Warnings)
+	}
+}
+
+// TestConfig_AddCommand_PreservesEnvWarnings verifies that AddCommand
+// retains the environment expansion warnings of the commands that were
+// already present (T071, FR-029, SC-016).
+func TestConfig_AddCommand_PreservesEnvWarnings(t *testing.T) {
+	const keeperVar = "LAUNCH_MAESTRO_T071_ADD_KEEPER_UNSET"
+
+	yamlContent := `
+commands:
+  - name: "keeper"
+    cmd: "echo"
+    args: ["${` + keeperVar + `}"]
+`
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("expected 1 warning after Load, got %v", cfg.Warnings)
+	}
+
+	if err := cfg.AddCommand(Command{Name: "added", Cmd: "echo"}); err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	joined := strings.Join(cfg.Warnings, "\n")
+	if !strings.Contains(joined, fmt.Sprintf(missingEnvVarWarningFormat, "keeper", keeperVar)) {
+		t.Errorf("the environment warning of the existing command must be retained, got %v", cfg.Warnings)
+	}
+}
+
+// TestEnvWarningFormatMarkerConsistency verifies that the markers used to
+// identify the environment expansion warnings match the warning formats, so
+// the retention in RemoveCommand and AddCommand cannot silently drift (T071).
+func TestEnvWarningFormatMarkerConsistency(t *testing.T) {
+	missing := fmt.Sprintf(missingEnvVarWarningFormat, "cmd", "VAR")
+	if !strings.HasPrefix(missing, `command "cmd"`+missingEnvVarWarningMarker) {
+		t.Errorf("the missing-variable marker does not match the format: %q", missing)
+	}
+
+	unsupported := fmt.Sprintf(unsupportedFormWarningFormat, "cmd", "${VAR+extra}")
+	if !strings.HasPrefix(unsupported, `command "cmd"`+unsupportedFormWarningMarker) {
+		t.Errorf("the unsupported-form marker does not match the format: %q", unsupported)
+	}
+
+	name, tail, ok := splitCommandWarning(missing)
+	if !ok || name != "cmd" || !strings.HasPrefix(tail, missingEnvVarWarningMarker) {
+		t.Errorf("splitCommandWarning(%q): got name=%q tail=%q ok=%v", missing, name, tail, ok)
+	}
+
+	if _, _, ok := splitCommandWarning("timeout ignored for detached command"); ok {
+		t.Error("splitCommandWarning must reject warnings without the command prefix")
+	}
+}
+
 func TestLoad_RejectsUnknownFields(t *testing.T) {
 	yamlContent := `
 commands:
@@ -1817,5 +2212,125 @@ commands:
 	}
 	if !strings.Contains(err.Error(), "health check command is required") {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// TestConfigPrepareForRun_ExpandsRawPlaceholders verifies that
+// PrepareForRun expands the raw placeholders once and marks the config
+// as resolved (T033).
+func TestConfigPrepareForRun_ExpandsRawPlaceholders(t *testing.T) {
+	t.Setenv("LM_TEST_CONFIG_VAR", "expanded")
+
+	cfg := &Config{Commands: []Command{{
+		Name: "show",
+		Cmd:  "echo",
+		Args: StringOrList{"$LM_TEST_CONFIG_VAR"},
+	}}}
+
+	if err := cfg.PrepareForRun(); err != nil {
+		t.Fatalf("PrepareForRun: %v", err)
+	}
+	if got := cfg.Commands[0].Args[0]; got != "expanded" {
+		t.Errorf("arg: got %q, want %q", got, "expanded")
+	}
+	if !cfg.envResolved {
+		t.Error("expected envResolved to be true after PrepareForRun")
+	}
+
+	// Idempotent: a second call does not expand again.
+	if err := cfg.PrepareForRun(); err != nil {
+		t.Fatalf("second PrepareForRun: %v", err)
+	}
+	if got := cfg.Commands[0].Args[0]; got != "expanded" {
+		t.Errorf("arg after the second PrepareForRun: got %q, want %q", got, "expanded")
+	}
+}
+
+// TestConfigPrepareForRun_AppliesDefaults verifies that
+// PrepareForRun applies the defaults: detach true, an empty env map for
+// every command and the default health check interval and timeout
+// (T033).
+func TestConfigPrepareForRun_AppliesDefaults(t *testing.T) {
+	cfg := &Config{Commands: []Command{{
+		Name:        "probe",
+		Cmd:         "true",
+		HealthCheck: &HealthCheck{Command: StringOrList{"true"}},
+	}}}
+
+	if err := cfg.PrepareForRun(); err != nil {
+		t.Fatalf("PrepareForRun: %v", err)
+	}
+
+	cmd := cfg.Commands[0]
+	if cmd.Detach == nil || *cmd.Detach != true {
+		t.Errorf("detach: got %v, want the default true", cmd.Detach)
+	}
+	if cmd.Env == nil || len(cmd.Env) != 0 {
+		t.Errorf("env: got %v, want an empty non-nil map", cmd.Env)
+	}
+	if cmd.HealthCheck.Interval.Duration != defaultHealthCheckInterval {
+		t.Errorf("health check interval: got %v, want %v", cmd.HealthCheck.Interval.Duration, defaultHealthCheckInterval)
+	}
+	if cmd.HealthCheck.Timeout.Duration != defaultHealthCheckTimeout {
+		t.Errorf("health check timeout: got %v, want %v", cmd.HealthCheck.Timeout.Duration, defaultHealthCheckTimeout)
+	}
+}
+
+// TestConfigPrepareForRun_ExpansionError verifies that a failing
+// expansion is returned and leaves envResolved false (T033).
+func TestConfigPrepareForRun_ExpansionError(t *testing.T) {
+	cfg := &Config{Commands: []Command{{
+		Name: "bad",
+		Cmd:  "true",
+		Args: StringOrList{"${LM_TEST_CONFIG_MISSING_VAR:?required variable}"},
+	}}}
+
+	err := cfg.PrepareForRun()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if cfg.envResolved {
+		t.Error("envResolved must remain false when the expansion fails")
+	}
+}
+
+// TestLoad_MarksEnvResolvedAndLoadRawLeavesItUnresolved verifies that Load
+// marks the config as envResolved and expands, while LoadRaw leaves the
+// placeholders unresolved (T033).
+func TestLoad_MarksEnvResolvedAndLoadRawLeavesItUnresolved(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "test"
+    cmd: "echo"
+    args: ["${LM_TEST_CONFIG_VAR}"]
+`
+	t.Setenv("LM_TEST_CONFIG_VAR", "value")
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.envResolved {
+		t.Error("Load must mark the config as envResolved")
+	}
+	if got := cfg.Commands[0].Args[0]; got != "value" {
+		t.Errorf("arg: got %q, want %q", got, "value")
+	}
+
+	rawCfg, err := LoadRaw(configPath)
+	if err != nil {
+		t.Fatalf("LoadRaw: %v", err)
+	}
+	if rawCfg.envResolved {
+		t.Error("LoadRaw must leave envResolved false")
+	}
+	if got := rawCfg.Commands[0].Args[0]; got != "${LM_TEST_CONFIG_VAR}" {
+		t.Errorf("arg: got %q, want the raw placeholder", got)
 	}
 }

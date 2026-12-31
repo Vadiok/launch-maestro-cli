@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -283,11 +282,12 @@ commands:
 	}
 }
 
-// TestLauncher_UnverifiableStartTimeDoesNotSignalGroup verifies that the
-// timeout and interruption paths withhold the group signal when the tracked
-// entry has no recorded start time, even though the current process start
-// time is readable (T089, FR-1, SC-1).
-func TestLauncher_UnverifiableStartTimeDoesNotSignalGroup(t *testing.T) {
+// TestLauncher_UnverifiableStartTimeTerminatesGroup verifies that the
+// timeout and interruption paths terminate the command's process group
+// even when the tracked entry has no recorded start time, because the
+// launch-time termination falls back to unverified termination
+// (T049, BUG-10).
+func TestLauncher_UnverifiableStartTimeTerminatesGroup(t *testing.T) {
 	tests := []struct {
 		name      string
 		pattern   string
@@ -359,14 +359,22 @@ commands:
 				}
 			}
 
-			if !processCommandRunning(testCase.pattern + " ") {
-				t.Fatal("the process with an unverifiable start time was signaled")
-			}
-
-			if pid, ok := launch.GetPIDs()["unverified"]; ok {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-			}
+			waitForCommandProcessGone(t, testCase.pattern+" ")
 		})
+	}
+}
+
+// waitForCommandProcessGone waits until no process whose command line
+// contains command remains, and fails the test when one remains.
+func waitForCommandProcessGone(t *testing.T, command string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for processCommandRunning(command) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if processCommandRunning(command) {
+		t.Fatalf("the process %q is still running", command)
 	}
 }
 

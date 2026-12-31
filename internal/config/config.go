@@ -23,6 +23,9 @@ type Config struct {
 	// Warnings collected during validation (non-fatal issues such as ignored
 	// settings). Not serialized to YAML.
 	Warnings []string `yaml:"-"`
+	// envResolved reports whether the environment variables of the
+	// commands have been expanded already.
+	envResolved bool
 }
 
 // Command represents a single command to launch.
@@ -196,7 +199,8 @@ const (
 // typos (e.g. "depend_on" instead of "depends_on") are reported as errors
 // instead of being silently ignored. A file with more than one document is
 // rejected as well, because everything but the first document would be
-// silently dropped.
+// silently dropped. Documents that contain no content (for example a
+// trailing "---" with no content) are tolerated.
 //
 // A duration that cannot be represented as a length of time is refused before
 // the document is decoded, so that every refused value of the file can be
@@ -206,13 +210,8 @@ func unmarshalConfig(data []byte) (*Config, error) {
 		return nil, &DurationRangeError{Violations: violations, AcceptedRange: acceptedDurationRange}
 	}
 
-	document, err := firstYAMLDocument(data)
-	if err != nil {
-		return nil, err
-	}
-
 	var cfg Config
-	decoder := yaml.NewDecoder(bytes.NewReader(document))
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -222,131 +221,53 @@ func unmarshalConfig(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
-	// A document after the first one is decoded into a node, so that an
-	// unknown field in it cannot hide the error that names the problem.
-	var extra yaml.Node
-	switch err := decoder.Decode(&extra); {
-	case err == nil:
-		return nil, errMultipleYAMLDocuments
-	case errors.Is(err, io.EOF):
-	default:
-		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	// Further documents are refused, unless they are empty (for
+	// example a trailing "---" with no content). They are decoded
+	// into nodes so that an unknown field in them cannot hide the
+	// document-count error.
+	if err := rejectNonEmptyDocuments(decoder); err != nil {
+		return nil, err
 	}
 
 	return &cfg, nil
 }
 
-// yamlSeparator is the document separator of the YAML specification.
-const yamlSeparator = "---"
+// rejectNonEmptyDocuments decodes the remaining documents of the YAML
+// stream and reports errMultipleYAMLDocuments if any of them holds
+// content. Documents that contain no content (for example a trailing
+// "---" with no content) are tolerated.
+func rejectNonEmptyDocuments(decoder *yaml.Decoder) error {
+	var extra yaml.Node
+	for {
+		if err := decoder.Decode(&extra); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 
-// firstYAMLDocument returns the bytes of the first YAML document of the file.
-// A file that holds more than one document is refused with
-// errMultipleYAMLDocuments.
-//
-// A document separator is a line that consists of "---" at column 0,
-// optionally followed by spaces or tabs; an indented "---" is content of a
-// block scalar and not a separator. A separator that opens the file starts
-// the first document: a comment before it is not content, so the separator
-// still opens the first document. The only tolerated separator is one that is
-// the last line of the file, because nothing follows it but its line
-// terminator. It is removed, because the parser reports it as an empty
-// second document.
-func firstYAMLDocument(data []byte) ([]byte, error) {
-	found := findYAMLSeparators(data)
+			return fmt.Errorf("failed to parse YAML: %w", err)
+		}
 
-	switch {
-	case found.count == 0:
-		return data, nil
-	case found.count > 1:
-		return nil, errMultipleYAMLDocuments
-	case found.lineEnd+1 >= len(data):
-		// The separator is the last line of the file: it is tolerated and
-		// removed before the file is decoded.
-		return data[:found.lineStart], nil
-	case found.opensFile:
-		// The separator opens the first document.
-		return data, nil
-	default:
-		return nil, errMultipleYAMLDocuments
+		if !isEmptyYAMLDocument(&extra) {
+			return errMultipleYAMLDocuments
+		}
 	}
 }
 
-// yamlSeparators holds the document separators found in the raw text of a
-// configuration file.
-type yamlSeparators struct {
-	// count is the number of separators found.
-	count int
-	// opensFile reports that the separator starts the first document,
-	// because no content precedes it.
-	opensFile bool
-	// lineStart is the offset of the first byte of the separator.
-	lineStart int
-	// lineEnd is the offset of the byte that ends the line of the separator.
-	lineEnd int
-}
-
-// findYAMLSeparators walks the lines of the file and reports the document
-// separators it finds. Only the last separator is described in detail,
-// because a file with more than one separator is refused anyway.
-func findYAMLSeparators(data []byte) yamlSeparators {
-	var found yamlSeparators
-
-	contentBefore := false
-
-	for offset := 0; offset < len(data); {
-		lineEnd := len(data)
-		nextOffset := len(data)
-		if index := bytes.IndexByte(data[offset:], '\n'); index >= 0 {
-			lineEnd = offset + index
-			nextOffset = lineEnd + 1
-		}
-
-		switch {
-		case isYAMLSeparator(data[offset:lineEnd]):
-			found.count++
-			found.opensFile = !contentBefore
-			found.lineStart = offset
-			found.lineEnd = lineEnd
-			contentBefore = false
-		case isYAMLComment(data[offset:lineEnd]):
-			// A comment is not content, so it does not open a document.
-		case len(bytes.TrimSpace(data[offset:lineEnd])) > 0:
-			contentBefore = true
-		}
-
-		offset = nextOffset
-	}
-
-	return found
-}
-
-// isYAMLSeparator reports whether the line is a YAML document separator.
-// Only a "---" at column 0 separates documents; an indented "---" is content
-// of a block scalar. A trailing carriage return belongs to the line terminator
-// and is ignored.
-func isYAMLSeparator(line []byte) bool {
-	trimmed := bytes.TrimSuffix(line, []byte("\r"))
-	if !bytes.HasPrefix(trimmed, []byte(yamlSeparator)) {
+// isEmptyYAMLDocument reports whether the decoded document node holds
+// no content: either an empty document or a single null scalar (for
+// example a trailing "---" with no content).
+func isEmptyYAMLDocument(node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.DocumentNode {
 		return false
 	}
-
-	for _, char := range trimmed[len(yamlSeparator):] {
-		if char != ' ' && char != '\t' {
-			return false
-		}
+	if len(node.Content) == 0 {
+		return true
+	}
+	if len(node.Content) == 1 && node.Content[0].Kind == yaml.ScalarNode && node.Content[0].Tag == "!!null" {
+		return true
 	}
 
-	return true
-}
-
-// isYAMLComment reports whether the line holds only a comment. A line whose
-// first non-space character is "#" is a comment. The content of a block
-// scalar can hold such a line, but a wrong answer only defers the decision
-// to the parser, which knows where the documents begin.
-func isYAMLComment(line []byte) bool {
-	trimmed := bytes.TrimLeft(line, " \t")
-
-	return len(trimmed) > 0 && trimmed[0] == '#'
+	return false
 }
 
 // collectDurationViolations walks the YAML node tree of the first document and
@@ -479,6 +400,7 @@ func Load(path string) (*Config, error) {
 	if err := cfg.resolveEnvVars(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
+	cfg.envResolved = true
 	cfg.setDefaults()
 
 	return cfg, nil
@@ -511,6 +433,27 @@ func LoadRaw(path string) (*Config, error) {
 	cfg.Warnings = warnings
 
 	return cfg, nil
+}
+
+// PrepareForRun prepares the configuration for a run: it expands the
+// environment variable references of the commands once, unless they were
+// already expanded (envResolved), and then applies the defaults.
+//
+// The expansion runs at most once: a configuration obtained from Load is
+// already expanded and marked resolved, so PrepareForRun does not expand
+// it again. The method is idempotent.
+func (c *Config) PrepareForRun() error {
+	if !c.envResolved {
+		if err := c.resolveEnvVars(); err != nil {
+			return err
+		}
+
+		c.envResolved = true
+	}
+
+	c.setDefaults()
+
+	return nil
 }
 
 // wrapConfigError adds the path of the configuration file to the error that
@@ -604,6 +547,10 @@ func (c *Config) AddCommand(cmd Command) error {
 
 		return err
 	}
+	// validate recomputes only the validation warnings: retain the
+	// environment expansion warnings of the commands that were already
+	// present (FR-029, SC-016).
+	c.Warnings = append(c.Warnings, retainedEnvWarnings(snapshotWarnings, snapshotCommands)...)
 
 	return nil
 }
@@ -612,33 +559,169 @@ func (c *Config) AddCommand(cmd Command) error {
 // with the given name exists, or if other commands depend on it and cascade
 // is not enabled. With cascade, the command and all commands that depend on
 // it (directly or transitively) are removed.
+//
+// The removal set is computed before any mutation, so a failed removal
+// (dependency cycle, validation error) leaves Commands and Warnings
+// unchanged.
 func (c *Config) RemoveCommand(name string, cascade bool) error {
-	dependents := c.dependentsOf(name)
-	if len(dependents) > 0 {
-		if !cascade {
+	if c.GetCommand(name) == nil {
+		return fmt.Errorf("%w: %q", errCommandNotFound, name)
+	}
+
+	if !cascade {
+		dependents := c.dependentsOf(name)
+		if len(dependents) > 0 {
 			return fmt.Errorf("%w: %q is required by %s", errCommandCannotBeRemoved, name, strings.Join(dependents, ", "))
 		}
-		// Remove dependents recursively. A dependent may already have been
-		// removed by an earlier cascade step (shared subtrees), skip those.
-		for _, dependent := range dependents {
-			if c.GetCommand(dependent) == nil {
-				continue
-			}
-			if err := c.RemoveCommand(dependent, true); err != nil {
-				return err
-			}
+	}
+
+	// Compute the full removal set first: a cycle or a validation error
+	// must not mutate the configuration.
+	closure, err := c.removalClosure(name)
+	if err != nil {
+		return err
+	}
+
+	// Snapshot the observable state so that a failed validation can be
+	// rolled back completely, including Warnings.
+	snapshotCommands := make([]Command, len(c.Commands))
+	copy(snapshotCommands, c.Commands)
+	snapshotWarnings := make([]string, len(c.Warnings))
+	copy(snapshotWarnings, c.Warnings)
+
+	commands := make([]Command, 0, len(c.Commands))
+	for _, cmd := range c.Commands {
+		if !closure[cmd.Name] {
+			commands = append(commands, cmd)
+		}
+	}
+	c.Commands = commands
+
+	// Refresh the warnings from the remaining commands. The environment
+	// expansion warnings cannot be recomputed: the references are already
+	// expanded, so they are retained from the snapshot for the commands
+	// that remain, and dropped for the removed ones (FR-029, SC-016).
+	if _, err := c.validate(); err != nil {
+		c.Commands = snapshotCommands
+		c.Warnings = snapshotWarnings
+
+		return err
+	}
+	c.Warnings = append(c.Warnings, retainedEnvWarnings(snapshotWarnings, c.Commands)...)
+
+	return nil
+}
+
+// retainedEnvWarnings returns the environment expansion warnings of the
+// snapshot that belong to the given commands: a warning is retained when it
+// is an environment expansion warning (a missing-variable or unsupported-form
+// warning, identified by their markers) and its command is still present.
+// Warnings of removed commands are dropped, and validation warnings are
+// recomputed by validate instead.
+func retainedEnvWarnings(warnings []string, retained []Command) []string {
+	names := make(map[string]bool, len(retained))
+	for _, cmd := range retained {
+		names[cmd.Name] = true
+	}
+
+	var result []string
+	for _, warning := range warnings {
+		name, tail, ok := splitCommandWarning(warning)
+		if !ok || !names[name] {
+			continue
+		}
+		if strings.HasPrefix(tail, missingEnvVarWarningMarker) || strings.HasPrefix(tail, unsupportedFormWarningMarker) {
+			result = append(result, warning)
 		}
 	}
 
-	for i, cmd := range c.Commands {
-		if cmd.Name == name {
-			c.Commands = append(c.Commands[:i], c.Commands[i+1:]...)
+	return result
+}
 
-			return nil
+// splitCommandWarning splits a warning of the form `command "name": rest`
+// into the command name and the text that follows the prefix. It reports
+// false when the warning does not have this form.
+func splitCommandWarning(warning string) (string, string, bool) {
+	const prefix = "command "
+	if !strings.HasPrefix(warning, prefix) {
+		return "", "", false
+	}
+
+	quoted := warning[len(prefix):]
+	if !strings.HasPrefix(quoted, `"`) {
+		return "", "", false
+	}
+	end := strings.Index(quoted[1:], `"`)
+	if end < 0 {
+		return "", "", false
+	}
+
+	return quoted[1 : end+1], quoted[end+2:], true
+}
+
+// removalClosure returns the set of command names that must be removed
+// together with the command with the given name: the command itself and
+// every command that transitively depends on a removed command.
+//
+// The traversal is iterative (an explicit stack of frames) with a
+// visiting (gray) and a visited (black) set: encountering a command
+// that is currently being visited is a dependency cycle.
+func (c *Config) removalClosure(name string) (map[string]bool, error) {
+	// Reverse edges: for each dependency, the commands that depend on it.
+	dependents := make(map[string][]string)
+	for _, cmd := range c.Commands {
+		for _, dep := range cmd.DependsOn {
+			dependents[dep] = append(dependents[dep], cmd.Name)
 		}
 	}
 
-	return fmt.Errorf("%w: %q", errCommandNotFound, name)
+	const (
+		unvisited = iota
+		visiting
+		visited
+	)
+	state := make(map[string]int)
+
+	closure := make(map[string]bool)
+	type frame struct {
+		node      string
+		neighbors []string
+		next      int
+	}
+
+	var stack []frame
+
+	push := func(node string) {
+		state[node] = visiting
+		closure[node] = true
+		stack = append(stack, frame{node: node, neighbors: dependents[node]})
+	}
+
+	push(name)
+
+	for len(stack) > 0 {
+		top := len(stack) - 1
+		topFrame := &stack[top]
+		if topFrame.next < len(topFrame.neighbors) {
+			next := topFrame.neighbors[topFrame.next]
+			topFrame.next++
+
+			switch state[next] {
+			case visiting:
+				return nil, fmt.Errorf("%w: cannot remove %q: dependency cycle detected involving %q", errDependencyCycle, name, next)
+			case unvisited:
+				push(next)
+			}
+
+			continue
+		}
+
+		// The node is fully explored.
+		state[topFrame.node] = visited
+		stack = stack[:top]
+	}
+
+	return closure, nil
 }
 
 // dependentsOf returns the names of commands that directly depend on the
@@ -826,7 +909,7 @@ func (c *Config) resolveEnvVars() error {
 		}
 
 		for _, name := range expander.missingNames() {
-			c.Warnings = append(c.Warnings, fmt.Sprintf("command %q: environment variable %q is not set", cmd.Name, name))
+			c.Warnings = append(c.Warnings, fmt.Sprintf(missingEnvVarWarningFormat, cmd.Name, name))
 		}
 
 		for _, form := range expander.unsupportedForms() {

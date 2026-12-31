@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -86,7 +85,7 @@ func TestPIDStore_Put_NullFile(t *testing.T) {
 		t.Fatalf("Load: %v", loadErr)
 	}
 
-	store.Put("sleeper", 4242)
+	store.Put("sleeper", trackedProcess{PID: 4242})
 
 	if pid, ok := store.Get("sleeper"); !ok || pid != 4242 {
 		t.Errorf("Get sleeper: got %d, %v, want 4242, true", pid, ok)
@@ -140,7 +139,7 @@ func TestPIDStore_Load_NullFileKeepsKnownEntries(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("kept", 4242)
+	store.Put("kept", trackedProcess{PID: 4242})
 	if _, ok := store.Get("kept"); !ok {
 		t.Fatal("expected the recorded process to be tracked before the unusable load")
 	}
@@ -174,7 +173,7 @@ func TestPIDStore_Load_NullEntryKeepsKnownEntries(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("kept", 4242)
+	store.Put("kept", trackedProcess{PID: 4242})
 
 	if err := store.Load(); err != nil {
 		t.Fatalf("Load of a not fully usable file: %v", err)
@@ -198,8 +197,8 @@ func TestPIDStore_Put_Get_Delete(t *testing.T) {
 		t.Fatalf("Load: %v", loadErr)
 	}
 
-	store.Put("first", 1)
-	store.Put("second", 2)
+	store.Put("first", trackedProcess{PID: 1})
+	store.Put("second", trackedProcess{PID: 2})
 
 	if pid, ok := store.Get("first"); !ok || pid != 1 {
 		t.Errorf("Get first: got %d, %v, want 1, true", pid, ok)
@@ -211,7 +210,7 @@ func TestPIDStore_Put_Get_Delete(t *testing.T) {
 		t.Errorf("expected 2 entries, got %d", len(store.All()))
 	}
 
-	store.Delete("first")
+	store.Delete("first", trackedProcess{PID: 1})
 	if _, ok := store.Get("first"); ok {
 		t.Error("expected first to be deleted")
 	}
@@ -327,13 +326,13 @@ func TestPIDStore_Stop_PIDReused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if result != StopResultLeftUntouched {
-		t.Errorf("result: got %v, want StopResultLeftUntouched", result)
+	if result != StopResultGone {
+		t.Errorf("result: got %v, want StopResultGone", result)
 	}
 
 	// The unrelated process must not be terminated.
-	if err := syscall.Kill(cmd.Process.Pid, syscall.Signal(0)); err != nil {
-		t.Errorf("the unrelated process was terminated: %v", err)
+	if !IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the unrelated process was terminated")
 	}
 	if _, ok := store.Get("reused"); ok {
 		t.Error("expected the stale entry to be removed")
@@ -356,8 +355,8 @@ func TestPIDStore_Running(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("alive", cmd.Process.Pid)
-	store.Put("dead", 123456789)
+	store.Put("alive", trackedProcess{PID: cmd.Process.Pid})
+	store.Put("dead", trackedProcess{PID: 123456789})
 
 	running := store.Running()
 	if pid, ok := running["alive"]; !ok || pid != cmd.Process.Pid {
@@ -392,7 +391,7 @@ func TestPIDStore_Stop_AlreadyGone(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("gone", 123456789)
+	store.Put("gone", trackedProcess{PID: 123456789})
 
 	result, err := store.Stop(context.Background(), "gone", StopOptions{})
 	if err != nil {
@@ -417,7 +416,7 @@ func TestPIDStore_ConcurrentSaves(t *testing.T) {
 	// The store is filled with entries, so that every save writes a file
 	// big enough for the writes of the goroutines to overlap.
 	for i := range 100 {
-		store.Put(fmt.Sprintf("filler-%d", i), i+1)
+		store.Put(fmt.Sprintf("filler-%d", i), trackedProcess{PID: i + 1})
 	}
 
 	var waitGroup sync.WaitGroup
@@ -425,7 +424,7 @@ func TestPIDStore_ConcurrentSaves(t *testing.T) {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			store.Put(fmt.Sprintf("cmd-%d", i), i+1)
+			store.Put(fmt.Sprintf("cmd-%d", i), trackedProcess{PID: i + 1})
 		}()
 	}
 	waitGroup.Wait()
@@ -475,7 +474,7 @@ func TestPIDStore_ConcurrentStores(t *testing.T) {
 				}
 				for j := range entriesPerStore {
 					name := fmt.Sprintf("rep-%d-store-%d-entry-%d", rep, storeIdx, j)
-					store.Put(name, 1000+storeIdx*entriesPerStore+j)
+					store.Put(name, trackedProcess{PID: 1000 + storeIdx*entriesPerStore + j})
 				}
 			}(storeIndex)
 		}
@@ -517,7 +516,7 @@ func TestPIDStore_CannotLockWarnsAndWrites(t *testing.T) {
 		t.Fatalf("Load: %v", loadErr)
 	}
 
-	store.Put("test-cmd", 42)
+	store.Put("test-cmd", trackedProcess{PID: 42})
 
 	// Reload and verify the entry is still there despite the lock failure.
 	reloaded := NewPIDStore(path, logger.New())
@@ -560,7 +559,11 @@ func TestPIDStore_Stop_RealProcess(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
-	store.Put("sleeper", cmd.Process.Pid)
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+	store.Put("sleeper", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -588,6 +591,9 @@ func TestPIDStore_Stop_RealProcess(t *testing.T) {
 // startSleepProcess starts a sleep process that outlives the test helper.
 func startSleepProcess() (*exec.Cmd, error) {
 	cmd := exec.CommandContext(context.Background(), "sleep", "10")
+	// The process becomes its own process group leader, so that
+	// group signals reach it.
+	cmd.SysProcAttr = sysProcAttr(false)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -603,10 +609,8 @@ var errProcessStillRunning = errors.New("process still running")
 func waitProcessGone(pid int) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, syscall.Signal(0)); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return nil
-			}
+		if !IsProcessRunning(pid) {
+			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -672,6 +676,9 @@ func TestPIDStore_Stop_AllowUnverified(t *testing.T) {
 		t.Fatalf("start sleep: %v", err)
 	}
 	defer func() { _ = cmd.Process.Kill() }()
+	// Reap the process so that it does not linger as a zombie.
+	reap := make(chan error, 1)
+	go func() { reap <- cmd.Wait() }()
 
 	path := filepath.Join(t.TempDir(), "pids.json")
 	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
@@ -706,10 +713,10 @@ func TestPIDStore_Stop_AllowUnverified(t *testing.T) {
 	}
 }
 
-// TestPIDStore_Put_WritesStartTime verifies that the entries written by Put
-// carry the start time of the process, so that a later stop can confirm the
-// identity of the process.
-func TestPIDStore_Put_WritesStartTime(t *testing.T) {
+// TestPIDStore_Put_StoresEntry verifies that Put stores the entry as
+// given: the caller captures the launch-time identity snapshot and Put
+// does not re-read the start time of the process.
+func TestPIDStore_Put_StoresEntry(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("process identity test requires Linux process inspection")
 	}
@@ -722,7 +729,18 @@ func TestPIDStore_Put_WritesStartTime(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
-	store.Put("tracked", cmd.Process.Pid)
+
+	// The entry carries no start time: Put must persist it unchanged,
+	// so that the entry stays unverifiable.
+	store.Put("legacy", trackedProcess{PID: cmd.Process.Pid})
+
+	// The entry carries the launch-time start time: Put must persist
+	// it unchanged, so that a later stop can confirm the identity.
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+	store.Put("tracked", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
 
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -733,12 +751,11 @@ func TestPIDStore_Put_WritesStartTime(t *testing.T) {
 	if err := json.Unmarshal(content, &entries); err != nil {
 		t.Fatalf("decode pid store: %v", err)
 	}
-	entry, ok := entries["tracked"]
-	if !ok {
-		t.Fatalf("expected the entry to be persisted, got %s", content)
+	if got := entries["legacy"]; got.StartTime != 0 || got.PID != cmd.Process.Pid {
+		t.Errorf("legacy entry was modified by Put: %+v", got)
 	}
-	if entry.StartTime == 0 {
-		t.Errorf("expected the entry to carry the start time, got %+v", entry)
+	if got := entries["tracked"]; got.StartTime != startTime || got.PID != cmd.Process.Pid {
+		t.Errorf("tracked entry was modified by Put: %+v", got)
 	}
 }
 
@@ -748,7 +765,7 @@ func TestPIDStore_LockAndUnlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
 
-	if err := store.Lock(); err != nil {
+	if err := store.Lock(context.Background()); err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
 	if err := store.Unlock(); err != nil {
@@ -756,7 +773,7 @@ func TestPIDStore_LockAndUnlock(t *testing.T) {
 	}
 
 	// After unlock, lock again should succeed.
-	if err := store.Lock(); err != nil {
+	if err := store.Lock(context.Background()); err != nil {
 		t.Fatalf("second Lock: %v", err)
 	}
 	if err := store.Unlock(); err != nil {
@@ -770,11 +787,11 @@ func TestPIDStore_Lock_Idempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
 
-	if err := store.Lock(); err != nil {
+	if err := store.Lock(context.Background()); err != nil {
 		t.Fatalf("first Lock: %v", err)
 	}
 	// Calling Lock again while already held must not block or error.
-	if err := store.Lock(); err != nil {
+	if err := store.Lock(context.Background()); err != nil {
 		t.Fatalf("second Lock (already held): %v", err)
 	}
 	if err := store.Unlock(); err != nil {
@@ -789,7 +806,7 @@ func TestPIDStore_Lock_ExcludesConcurrentAcquirer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
 
-	if err := store.Lock(); err != nil {
+	if err := store.Lock(context.Background()); err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
 	defer store.Unlock()
@@ -797,7 +814,7 @@ func TestPIDStore_Lock_ExcludesConcurrentAcquirer(t *testing.T) {
 	// Another acquirer of the same lock file should block.
 	acquired := make(chan error, 1)
 	go func() {
-		_, err := acquireFileLock(store.lockPath)
+		_, err := acquireFileLock(context.Background(), store.launchLockPath)
 		acquired <- err
 	}()
 
@@ -839,7 +856,7 @@ commands:
 	defer cancel()
 
 	// First launcher acquires the lock and launches.
-	if err := launch1.PIDStore().Lock(); err != nil {
+	if err := launch1.PIDStore().Lock(context.Background()); err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
 	defer launch1.PIDStore().Unlock()
@@ -848,12 +865,18 @@ commands:
 		t.Fatalf("LaunchAll: %v", err)
 	}
 
+	// The guarded launch released the launch lock, so hold it again for
+	// the check below.
+	if err := launch1.PIDStore().Lock(context.Background()); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+
 	// A second launcher with the same store should block on the lock
 	// (simulating a concurrent process). Use a timeout so the test does not
 	// hang if the lock is not exclusive.
 	lockResult := make(chan error, 1)
 	go func() {
-		lockResult <- launch2.PIDStore().Lock()
+		lockResult <- launch2.PIDStore().Lock(context.Background())
 	}()
 	select {
 	case err := <-lockResult:
@@ -895,7 +918,7 @@ commands:
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := launch1.PIDStore().Lock(); err != nil {
+	if err := launch1.PIDStore().Lock(context.Background()); err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
 	defer launch1.PIDStore().Unlock()
@@ -908,6 +931,12 @@ commands:
 	pid1, ok := pids1["sleeper"]
 	if !ok {
 		t.Fatal("missing PID for sleeper")
+	}
+
+	// The guarded launch released the launch lock, so hold it again for
+	// the check below.
+	if err := launch1.PIDStore().Lock(context.Background()); err != nil {
+		t.Fatalf("Lock: %v", err)
 	}
 
 	// A second launcher should block on the lock (not overwrite PIDs).
@@ -933,7 +962,7 @@ func assertLaunchLockBlocks(t *testing.T, launch2 *Launcher) {
 	t.Helper()
 	lockResult := make(chan error, 1)
 	go func() {
-		lockResult <- launch2.PIDStore().Lock()
+		lockResult <- launch2.PIDStore().Lock(context.Background())
 	}()
 	select {
 	case err := <-lockResult:
@@ -986,6 +1015,7 @@ func TestSignalGroupAfterVerify_ZeroStartTime(t *testing.T) {
 				trackedProcess{PID: os.Getpid(), StartTime: 0},
 				testCase.allowUnverified,
 				recheckReturnsStartTime,
+				processGroupAlive,
 				sig,
 			)
 			if !errors.Is(err, testCase.wantErr) {
@@ -1019,7 +1049,7 @@ func TestPIDStore_Stop_PIDReuseDuringGrace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	// Shorten the grace period so the watchdog escalates quickly, and
 	// simulate PID reuse: the start time recheck reports a different start
-	// time, so the group SIGKILL during escalation is withheld.
+	// time, so the group signal is withheld.
 	store := NewPIDStore(
 		path,
 		logger.New(),
@@ -1029,7 +1059,11 @@ func TestPIDStore_Stop_PIDReuseDuringGrace(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("sleeper", cmd.Process.Pid)
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+	store.Put("sleeper", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
 
 	result, err := store.Stop(context.Background(), "sleeper", StopOptions{})
 	if err == nil {
@@ -1040,6 +1074,107 @@ func TestPIDStore_Stop_PIDReuseDuringGrace(t *testing.T) {
 	}
 	if processGone(cmd.Process.Pid) {
 		t.Error("the process was killed although its identity was reused during the grace period")
+	}
+}
+
+// TestPIDStore_Stop_IdentityReusedAtEscalation verifies the BUG-04
+// acceptance path: the graceful group signal is delivered while the
+// identity still matches, and the injected start-time recheck flips to a
+// different start time afterwards, so the forced group signal is withheld
+// because the PID appears to belong to an unrelated process. The tracked
+// instance is treated as gone: Stop returns StopResultGone promptly, the
+// snapshot entry is removed, and no signal reaches the unrelated
+// PID/group (FR-005, BUG-04).
+func TestPIDStore_Stop_IdentityReusedAtEscalation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	// The ready file is touched after the trap is installed, so the
+	// graceful group signal meets a process that survives it: only the
+	// escalation window can end the test's process.
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd, startTime := startGroupCommand(t, "sh", "-c",
+		"trap '' TERM; touch \"$1\"; sleep 30", "sh", ready)
+	defer func() { _ = cmd.Process.Kill() }()
+	waitForReadyFile(t, ready)
+
+	// The injected recheck confirms the identity on its first call (the
+	// graceful signal is delivered) and flips to a different start time
+	// afterwards, simulating that the PID was taken over by an unrelated
+	// process before the forced group signal. The stop sequence calls the
+	// recheck synchronously, so the plain counter is race-free.
+	calls := 0
+	recheck := func(_ int) (uint64, bool) {
+		calls++
+		if calls == 1 {
+			return startTime, true
+		}
+
+		return startTime + 1, true
+	}
+
+	logs, logBuf := newCapturedLogger()
+	store := NewPIDStore(
+		filepath.Join(t.TempDir(), "pids.json"),
+		logs,
+		WithStopGracePeriod(50*time.Millisecond),
+		WithStartTimeRecheck(recheck),
+	)
+	store.Put("reused", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	start := time.Now()
+	result, err := store.Stop(context.Background(), "reused", StopOptions{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultGone {
+		t.Errorf("result: got %v, want StopResultGone", result)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Stop took %v, want the reused identity to be reported promptly", elapsed)
+	}
+
+	// The escalation window was reached and the forced signal was
+	// attempted: the grace period must have expired for the fix path to
+	// run.
+	if !strings.Contains(logBuf.String(), "escalating to a forced group signal") {
+		t.Errorf("the escalation window was not reached: %s", logBuf.String())
+	}
+
+	// The reused identity is reported once, and the stop path removes the
+	// entry once: no duplicate store removal and no misleading "replaced by
+	// another invocation" log may appear (T073).
+	assertPIDReuseStopLogs(t, logBuf.String())
+
+	// The snapshot entry is removed.
+	if _, ok := store.Get("reused"); ok {
+		t.Error("expected the entry to be removed after the reused identity was reported")
+	}
+
+	// No signal reached the process: the forced group signal was withheld
+	// because the PID appeared to belong to an unrelated process.
+	if processGone(cmd.Process.Pid) {
+		t.Error("the forced group signal reached the process although its identity was reported reused")
+	}
+
+	_ = cmd.Process.Kill()
+	waitForProcessGone(t, cmd.Process.Pid)
+}
+
+// assertPIDReuseStopLogs verifies the T073 log contract of the reused
+// identity path: the PID reuse is reported exactly once, and the stop path
+// removes the entry once, so no misleading "replaced by another invocation"
+// log may appear.
+func assertPIDReuseStopLogs(t *testing.T, logs string) {
+	t.Helper()
+
+	if !strings.Contains(logs, "process group terminated but PID was reused") {
+		t.Errorf("expected the PID reuse to be reported: %s", logs)
+	}
+	if strings.Contains(logs, "the tracked entry was replaced by another invocation") {
+		t.Errorf("the entry was removed twice, producing a misleading log: %s", logs)
 	}
 }
 
@@ -1068,7 +1203,7 @@ func TestPIDStore_StopAndPut_ConcurrentSameName(t *testing.T) {
 	if loadErr := store.Load(); loadErr != nil {
 		t.Fatalf("Load: %v", loadErr)
 	}
-	store.Put("sleeper", oldCmd.Process.Pid)
+	store.Put("sleeper", trackedProcess{PID: oldCmd.Process.Pid})
 
 	// Snapshot the old entry for the conditional delete, the same snapshot
 	// that Stop would take.
@@ -1083,7 +1218,7 @@ func TestPIDStore_StopAndPut_ConcurrentSameName(t *testing.T) {
 		done <- struct{}{}
 	}()
 	go func() {
-		store.Put("sleeper", newCmd.Process.Pid)
+		store.Put("sleeper", trackedProcess{PID: newCmd.Process.Pid})
 		done <- struct{}{}
 	}()
 	<-done
@@ -1112,7 +1247,7 @@ func TestPIDStore_FileStoresOnlyIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 	store := NewPIDStore(path, logger.New())
 
-	store.Put("secret-cmd", 12345)
+	store.Put("secret-cmd", trackedProcess{PID: 12345})
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1153,4 +1288,814 @@ func TestPIDStore_FileStoresOnlyIdentity(t *testing.T) {
 // time observation and the group signal escalation.
 func fixedStartTime(_ int) (uint64, bool) {
 	return 424242, true
+}
+
+// startGroupCommand starts the given command in its own process group and
+// returns the command together with the launch-time start time of its
+// leader.
+func startGroupCommand(t *testing.T, args ...string) (*exec.Cmd, uint64) {
+	t.Helper()
+
+	cmd := exec.CommandContext(context.Background(), args[0], args[1:]...)
+	cmd.SysProcAttr = sysProcAttr(false)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start %s: %v", args[0], err)
+	}
+
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatalf("cannot read the start time of pid %d", cmd.Process.Pid)
+	}
+
+	return cmd, startTime
+}
+
+// newTestPIDStore creates a PIDStore in a temp directory.
+func newTestPIDStore(t *testing.T) *PIDStore {
+	t.Helper()
+
+	return NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
+}
+
+// TestWaitForStopPhase_CanceledContext verifies that a canceled context
+// aborts the grace wait of the stop phase, reporting the context error.
+func TestWaitForStopPhase_CanceledContext(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newShortGracePIDStore(t)
+
+	cmd, startTime := startGroupCommand(t, "sleep", "10")
+	defer func() { _ = cmd.Process.Kill() }()
+
+	entry := trackedProcess{PID: cmd.Process.Pid, StartTime: startTime}
+	if stopComplete(entry, processGroupAlive) {
+		t.Fatal("the process is not complete yet")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	complete, reused, err := store.waitForStopPhase(ctx, entry)
+	if err == nil {
+		t.Fatal("expected an error for the canceled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the context canceled error, got %v", err)
+	}
+	if complete || reused {
+		t.Errorf("expected no completion, got complete=%v reused=%v", complete, reused)
+	}
+}
+
+// TestPIDStore_Stop_GroupSignalESRCHIsGone verifies that a graceful group
+// signal to a process that has no process group (the group does not exist)
+// is reported as the group being gone, without signaling the single
+// process with the same PID.
+func TestPIDStore_Stop_GroupSignalESRCHIsGone(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "10")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+
+	store := newTestPIDStore(t)
+	store.Put("lonely", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	result, err := store.Stop(context.Background(), "lonely", StopOptions{})
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultGone {
+		t.Errorf("result: got %v, want StopResultGone", result)
+	}
+	if !IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the process must not be signaled by the raw PID fallback")
+	}
+	if _, ok := store.Get("lonely"); ok {
+		t.Error("expected the entry to be removed")
+	}
+}
+
+// TestPIDStore_Delete_ConditionalPreservesReplacement verifies that
+// Delete with an outdated snapshot does not remove a replacement entry.
+func TestPIDStore_Delete_ConditionalPreservesReplacement(t *testing.T) {
+	store := newTestPIDStore(t)
+	store.Put("cmd", trackedProcess{PID: 111111})
+	store.Put("cmd", trackedProcess{PID: 222222})
+
+	store.Delete("cmd", trackedProcess{PID: 111111})
+
+	if pid, ok := store.Get("cmd"); !ok || pid != 222222 {
+		t.Errorf("Delete with the old snapshot removed the replacement entry: got %d, %v", pid, ok)
+	}
+
+	store.Delete("cmd", trackedProcess{PID: 222222})
+	if _, ok := store.Get("cmd"); ok {
+		t.Error("expected the replacement entry to be removed by its own snapshot")
+	}
+}
+
+// TestPIDStore_Stop_GracefulSignalReturnsBeforeExit verifies that stop
+// sends one graceful group signal and returns as soon as the tracked
+// process group is confirmed gone, without waiting for the grace
+// period.
+func TestPIDStore_Stop_GracefulSignalReturnsBeforeExit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	cmd, startTime := startGroupCommand(t, "sleep", "30")
+	defer func() { _ = cmd.Process.Kill() }()
+
+	store := newTestPIDStore(t)
+	store.Put("sleeper", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	start := time.Now()
+	result, err := store.Stop(context.Background(), "sleeper", StopOptions{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultStopped {
+		t.Errorf("result: got %v, want StopResultStopped", result)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("stop took %v, want the graceful exit to be observed quickly", elapsed)
+	}
+
+	waitForProcessGone(t, cmd.Process.Pid)
+	if _, ok := store.Get("sleeper"); ok {
+		t.Error("expected the entry to be removed after the process stopped")
+	}
+}
+
+// TestPIDStore_Stop_GraceThenEscalation verifies that stop waits the
+// full stop grace period for a process group that ignores SIGTERM,
+// and only then escalates to a forced group signal (SIGKILL).
+func TestPIDStore_Stop_GraceThenEscalation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newShortGracePIDStore(t)
+
+	// The ready file is touched after the trap is installed, so the group
+	// signal is guaranteed to meet the ignored disposition: the test can
+	// neither pass nor fail on a trap-setup race.
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd, startTime := startGroupCommand(t, "sh", "-c",
+		"trap '' TERM; touch \"$1\"; while :; do :; done", "sh", ready)
+	defer func() { _ = cmd.Process.Kill() }()
+	waitForReadyFile(t, ready)
+
+	store.Put("stubborn", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	start := time.Now()
+	result, err := store.Stop(context.Background(), "stubborn", StopOptions{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultStopped {
+		t.Errorf("result: got %v, want StopResultStopped", result)
+	}
+	if elapsed < testStopGrace {
+		t.Errorf("stop returned after %v, want at least the grace period %v", elapsed, testStopGrace)
+	}
+
+	// The whole process group is gone, not only the leader.
+	waitForGroupGone(t, cmd.Process.Pid)
+	if _, ok := store.Get("stubborn"); ok {
+		t.Error("expected the entry to be removed after the process stopped")
+	}
+}
+
+// TestPIDStore_Stop_CancelDuringGrace verifies that a context
+// cancellation during the grace wait leaves the process untouched:
+// the result is LeftUntouched, the error wraps the context error,
+// and the entry stays in the store.
+func TestPIDStore_Stop_CancelDuringGrace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newShortGracePIDStore(t)
+
+	// The ready file is touched after the trap is installed, so the group
+	// signal is guaranteed to meet the ignored disposition: the test can
+	// neither pass nor fail on a trap-setup race.
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd, startTime := startGroupCommand(t, "sh", "-c",
+		"trap '' TERM; touch \"$1\"; while :; do :; done", "sh", ready)
+	defer func() { _ = cmd.Process.Kill() }()
+	waitForReadyFile(t, ready)
+
+	store.Put("stubborn", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	result, err := store.Stop(ctx, "stubborn", StopOptions{})
+	if err == nil {
+		t.Fatal("expected an error for the canceled stop")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the context deadline error, got %v", err)
+	}
+	if result != StopResultLeftUntouched {
+		t.Errorf("result: got %v, want StopResultLeftUntouched", result)
+	}
+	if _, ok := store.Get("stubborn"); !ok {
+		t.Error("expected the entry to stay in the store")
+	}
+	if !IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the process should still be running after the canceled stop")
+	}
+}
+
+// TestPIDStore_Stop_LeaderExitsWithSurvivingDescendant verifies that
+// stop does not report success while the tracked process group still
+// has live members, even when the leader has already exited.
+func TestPIDStore_Stop_LeaderExitsWithSurvivingDescendant(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newShortGracePIDStore(t)
+
+	// The ready file is touched by the surviving descendant after its
+	// trap is installed, so the group signal is guaranteed to meet the
+	// ignored disposition: the test can neither pass nor fail on a
+	// trap-setup race.
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd, startTime := startGroupCommand(t, "sh", "-c",
+		"(trap '' TERM; touch \"$1\"; while :; do :; done) & exit 0", "sh", ready)
+	defer func() { _ = cmd.Process.Kill() }()
+	waitForReadyFile(t, ready)
+
+	store.Put("orphan", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	start := time.Now()
+	result, err := store.Stop(context.Background(), "orphan", StopOptions{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultStopped {
+		t.Errorf("result: got %v, want StopResultStopped", result)
+	}
+	if elapsed < testStopGrace {
+		t.Errorf("stop returned after %v, want at least the grace period %v", elapsed, testStopGrace)
+	}
+
+	// The whole process group is gone, not only the surviving descendant.
+	waitForGroupGone(t, cmd.Process.Pid)
+}
+
+// startLiveSleepProcess starts a detached sleep process that outlives the
+// test, and returns its PID.
+func startLiveSleepProcess(t *testing.T) int {
+	t.Helper()
+
+	cmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	return cmd.Process.Pid
+}
+
+// deadProcessPID returns the PID of a process that has already exited.
+func deadProcessPID(t *testing.T) int {
+	t.Helper()
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "0.01")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run sleep: %v", err)
+	}
+
+	return cmd.Process.Pid
+}
+
+// newLivenessStateStore creates a store holding entries for the liveness
+// state scenarios: tracked (a live process with a matching start time),
+// unverifiable (a live process without a start time), gone (a dead pid)
+// and reused (a live pid with a wrong start time).
+func newLivenessStateStore(t *testing.T) *PIDStore {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load store: %v", err)
+	}
+
+	trackedCmd, trackedStartTime := startGroupCommand(t, "sleep", "10")
+	defer func() { _ = trackedCmd.Process.Kill() }()
+
+	unverifiablePID := startLiveSleepProcess(t)
+	reusedPID := startLiveSleepProcess(t)
+	gonePID := deadProcessPID(t)
+
+	store.Put("tracked", trackedProcess{PID: trackedCmd.Process.Pid, StartTime: trackedStartTime})
+	store.Put("unverifiable", trackedProcess{PID: unverifiablePID})
+	store.Put("gone", trackedProcess{PID: gonePID})
+	store.Put("reused", trackedProcess{PID: reusedPID, StartTime: 1})
+
+	return store
+}
+
+// TestPIDStore_State_CoversAllLivenessStates verifies State and States
+// for the tracked-running, unverifiable-live, gone, reused and
+// not-tracked cases.
+func TestPIDStore_State_CoversAllLivenessStates(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newLivenessStateStore(t)
+
+	wantStates := map[string]LivenessState{
+		"tracked":      LivenessTracked,
+		"unverifiable": LivenessUnverifiable,
+		"gone":         LivenessGone,
+		"reused":       LivenessReused,
+	}
+
+	for name, want := range wantStates {
+		if got := store.State(name); got != want {
+			t.Errorf("State(%s): got %v, want %v", name, got, want)
+		}
+	}
+
+	if got := store.State("missing"); got != LivenessNotTracked {
+		t.Errorf("State(missing): got %v, want %v", got, LivenessNotTracked)
+	}
+
+	states := store.States()
+	if len(states) != len(wantStates) {
+		t.Errorf("States(): got %d entries, want %d", len(states), len(wantStates))
+	}
+	for name, want := range wantStates {
+		if got := states[name]; got != want {
+			t.Errorf("States()[%s]: got %v, want %v", name, got, want)
+		}
+	}
+}
+
+// TestPIDStore_RunningAndIsRunning_SafeSemantics verifies that Running and
+// IsRunning report a possibly-live unverifiable process as running.
+func TestPIDStore_RunningAndIsRunning_SafeSemantics(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	store := newLivenessStateStore(t)
+
+	running := store.Running()
+	for _, name := range []string{"tracked", "unverifiable"} {
+		if _, ok := running[name]; !ok {
+			t.Errorf("Running() must report %s as running", name)
+		}
+	}
+	for _, name := range []string{"gone", "reused"} {
+		if _, ok := running[name]; ok {
+			t.Errorf("Running() must not report %s as running", name)
+		}
+	}
+
+	want := map[string]bool{
+		"tracked":      true,
+		"unverifiable": true,
+		"gone":         false,
+		"reused":       false,
+		"missing":      false,
+	}
+	for name, expected := range want {
+		if got := store.IsRunning(name); got != expected {
+			t.Errorf("IsRunning(%s): got %v, want %v", name, got, expected)
+		}
+	}
+}
+
+// TestPIDStore_LegacyEntryWithoutStartTimeIsUnverifiableAndProtected
+// verifies that a legacy entry with startTime == 0 is classified
+// unverifiable when the PID is alive, reported as running by the safe
+// predicates, and kept by PruneNotRunning.
+func TestPIDStore_LegacyEntryWithoutStartTimeIsUnverifiableAndProtected(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	pid := startLiveSleepProcess(t)
+
+	content := fmt.Sprintf(`{"legacy":%d}`, pid)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write store: %v", err)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load store: %v", err)
+	}
+
+	if got := store.State("legacy"); got != LivenessUnverifiable {
+		t.Errorf("State(legacy): got %v, want %v", got, LivenessUnverifiable)
+	}
+	if !store.IsRunning("legacy") {
+		t.Error("IsRunning(legacy) must be true for a live legacy entry")
+	}
+	if _, ok := store.Running()["legacy"]; !ok {
+		t.Error("Running() must include the live legacy entry")
+	}
+
+	store.PruneNotRunning("legacy")
+
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be kept by PruneNotRunning")
+	}
+}
+
+// TestPIDStore_LockModel_PathSeparation verifies that the short store-update
+// lock (<store>.lock) and the launch lock (<store>.launch.lock) are
+// dedicated files, per the data-model lock model.
+func TestPIDStore_LockModel_PathSeparation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	if store.lockPath != path+".lock" {
+		t.Errorf("lockPath = %q, want %q", store.lockPath, path+".lock")
+	}
+	if store.launchLockPath != path+".launch.lock" {
+		t.Errorf("launchLockPath = %q, want %q", store.launchLockPath, path+".launch.lock")
+	}
+}
+
+// TestPIDStore_UpdateSucceedsWhileLaunchLockHeld verifies that update()
+// (which uses the short store-update lock) succeeds while the launch
+// lock is held, so the two locks do not deadlock each other.
+func TestPIDStore_UpdateSucceedsWhileLaunchLockHeld(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	if err := store.Lock(context.Background()); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer func() { _ = store.Unlock() }()
+
+	// The update path takes only the short lock, so it must not block.
+	store.Put("cmd", trackedProcess{PID: 1})
+
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := reloaded.Get("cmd"); !ok {
+		t.Error("the entry must be persisted despite the held launch lock")
+	}
+}
+
+// TestPIDStore_TwoStoresSerializeOnLaunchLock verifies that two store
+// instances for one path serialize through the launch lock without
+// self-deadlock.
+func TestPIDStore_TwoStoresSerializeOnLaunchLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store1 := NewPIDStore(path, logger.New())
+	store2 := NewPIDStore(path, logger.New())
+
+	if err := store1.Lock(context.Background()); err != nil {
+		t.Fatalf("store1 Lock: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- store2.Lock(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("the second store acquired the launch lock while held: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := store1.Unlock(); err != nil {
+		t.Fatalf("store1 Unlock: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("store2 Lock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("store2 Lock did not acquire the launch lock after store1 released it")
+	}
+
+	if err := store2.Unlock(); err != nil {
+		t.Fatalf("store2 Unlock: %v", err)
+	}
+}
+
+// TestPIDStore_Lock_CanceledPendingAcquisitionAborts verifies that a
+// canceled pending acquisition aborts within <= 1s.
+func TestPIDStore_Lock_CanceledPendingAcquisitionAborts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, logger.New())
+
+	// The injected lockFile blocks until the context is canceled.
+	store.lockFile = func(ctx context.Context, _ string) (*os.File, error) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	err := store.Lock(ctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected an error from the canceled Lock")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Errorf("the canceled acquisition took %v, want <= 1s", elapsed)
+	}
+}
+
+// TestPIDStore_Lock_AbortsWhilePendingOnContendedRealLock verifies that a
+// cancellable acquisition aborts promptly when the launch lock is held
+// elsewhere and the context is canceled.
+func TestPIDStore_Lock_AbortsWhilePendingOnContendedRealLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store1 := NewPIDStore(path, logger.New())
+	store2 := NewPIDStore(path, logger.New())
+
+	if err := store1.Lock(context.Background()); err != nil {
+		t.Fatalf("store1 Lock: %v", err)
+	}
+	defer func() { _ = store1.Unlock() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- store2.Lock(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("expected a context.Canceled error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the pending Lock did not abort after cancel")
+	}
+}
+
+// TestPIDStore_Lock_DegradedModeWarnsAndProceeds verifies that an
+// injected lockFile returning errFileLockUnavailable makes Lock log a
+// warning naming the lock path and proceed without the lock, and that
+// update() degrades with its own warning and still writes.
+func TestPIDStore_Lock_DegradedModeWarnsAndProceeds(t *testing.T) {
+	var buf bytes.Buffer
+	log := logger.New(logger.WithWriter(&buf))
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, log)
+
+	store.lockFile = func(_ context.Context, lockPath string) (*os.File, error) {
+		return nil, fmt.Errorf("%w: %s: simulated unavailable advisory locking", errFileLockUnavailable, lockPath)
+	}
+
+	if err := store.Lock(context.Background()); err != nil {
+		t.Fatalf("Lock must proceed in degraded mode, got %v", err)
+	}
+	if !strings.Contains(buf.String(), store.launchLockPath) {
+		t.Errorf("the degraded warning must name the lock path, got %q", buf.String())
+	}
+
+	// The store update also degrades and still writes the entry.
+	store.Put("cmd", trackedProcess{PID: 1})
+	if !strings.Contains(buf.String(), "cannot lock the pid store") {
+		t.Errorf("the update must warn about the pid store lock, got %q", buf.String())
+	}
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := reloaded.Get("cmd"); !ok {
+		t.Error("the entry must be persisted despite the degraded locking")
+	}
+}
+
+// TestPIDStore_Stop_WithGracePeriod verifies that stop with a short grace
+// period correctly handles a process with a child that ignores SIGTERM:
+// the graceful group signal cannot stop the group, the grace period is
+// observed, the escalation to the forced group signal terminates the whole
+// group, and the entry is removed, resulting in StopResultStopped
+// (BUG-01, FR-001, FR-002).
+//
+// The script touches the ready file only after the trap is installed, so
+// Stop never signals the shell before it ignores SIGTERM: a SIGTERM that
+// beats trap setup would kill the leader and let the test pass vacuously.
+func TestPIDStore_Stop_WithGracePeriod(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	const testGrace = 500 * time.Millisecond
+
+	tmpDir := t.TempDir()
+	ready := filepath.Join(tmpDir, "ready")
+
+	// The shell ignores SIGTERM and the child it execs inherits the
+	// ignored disposition, so only the forced signal can stop the group.
+	cmd := exec.CommandContext(context.Background(), "sh", "-c",
+		"trap '' TERM; touch \"$1\"; sleep 30", "sh", ready)
+	cmd.SysProcAttr = sysProcAttr(false)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sh: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// Wait until the trap is installed, so the group signal is guaranteed
+	// to meet the ignored disposition.
+	waitForReadyFile(t, ready)
+
+	path := filepath.Join(tmpDir, "pids.json")
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+	store := NewPIDStore(path, logger.New(),
+		WithStopGracePeriod(testGrace),
+	)
+	store.Put("ignoring_termer", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	result, err := store.Stop(ctx, "ignoring_termer", StopOptions{})
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultStopped {
+		t.Errorf("result: got %v, want StopResultStopped", result)
+	}
+
+	// The whole process group is gone, not only the leader.
+	waitForGroupGone(t, cmd.Process.Pid)
+
+	// The entry should have been removed.
+	if _, ok := store.Get("ignoring_termer"); ok {
+		t.Error("expected the entry to be removed after stop")
+	}
+}
+
+// TestPIDStore_Stop_GracePeriodRespected verifies that when the leader of a
+// process group traps SIGTERM and exits gracefully about 300 ms later,
+// within the grace period, Stop waits for the whole group to disappear,
+// reports StopResultStopped, and never escalates to the forced group
+// signal (BUG-01, FR-001, FR-002).
+func TestPIDStore_Stop_GracePeriodRespected(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	// The grace period must exceed the graceful leader exit, so the
+	// escalation window is never reached: Stop returning within the
+	// grace period proves that no SIGKILL was sent.
+	const testGrace = time.Second
+
+	tmpDir := t.TempDir()
+	ready := filepath.Join(tmpDir, "ready")
+
+	logs, logBuf := newCapturedLogger()
+
+	// The leader traps SIGTERM and exits gracefully about 300 ms later;
+	// the background sleep dies from the graceful group signal.
+	cmd := exec.CommandContext(context.Background(), "sh", "-c",
+		"trap 'sleep 0.3; exit 0' TERM; touch \"$1\"; sleep 30 & wait", "sh", ready)
+	cmd.SysProcAttr = sysProcAttr(false)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sh: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// Wait until the trap is installed, so the group signal is guaranteed
+	// to meet the handler instead of the default disposition.
+	waitForReadyFile(t, ready)
+
+	path := filepath.Join(tmpDir, "pids.json")
+	startTime, ok := processStartTime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("cannot read the start time of the process")
+	}
+	store := NewPIDStore(path, logs,
+		WithStopGracePeriod(testGrace),
+	)
+	store.Put("leader_exit_soon", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	result, err := store.Stop(ctx, "leader_exit_soon", StopOptions{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultStopped {
+		t.Errorf("result: got %v, want StopResultStopped", result)
+	}
+
+	// The graceful group signal was delivered, and the escalation to the
+	// forced group signal (SIGKILL) never happened: the escalation is
+	// logged right before the forced signal, and it can only run after
+	// the grace period expired.
+	if !strings.Contains(logBuf.String(), "stop signal delivered") {
+		t.Errorf("the graceful group signal was not logged: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "escalating to a forced group signal") {
+		t.Error("the forced group signal was sent although the leader exited within the grace period")
+	}
+	if elapsed >= testGrace {
+		t.Errorf("Stop took %v, it must return within the %v grace period", elapsed, testGrace)
+	}
+
+	// The whole process group is gone and the entry is removed.
+	waitForGroupGone(t, cmd.Process.Pid)
+	if _, ok := store.Get("leader_exit_soon"); ok {
+		t.Error("expected the entry to be removed after stop")
+	}
+}
+
+// TestPIDStore_Stop_ForcedWindowSurvival verifies that when the tracked
+// process group survives even the SIGKILL escalation window, the stop path
+// reports an honest StopResultLeftUntouched with an error wrapping
+// errStopGraceExpired, and the entry is kept in the store (BUG-03, FR-003).
+func TestPIDStore_Stop_ForcedWindowSurvival(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	logger, _ := newCapturedLogger()
+	store := NewPIDStore(
+		filepath.Join(t.TempDir(), "pidstore.json"),
+		logger,
+		WithStopGracePeriod(100*time.Millisecond),
+		WithGroupAlive(func(int) bool { return true }),
+	)
+
+	// The ready file is touched after the trap is installed, so the group
+	// signal is guaranteed to meet the ignored disposition and the
+	// forced window is exercised against a prepared process.
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd, startTime := startGroupCommand(t, "sh", "-c",
+		"trap '' TERM; touch \"$1\"; while :; do :; done", "sh", ready)
+	defer func() { _ = cmd.Process.Kill() }()
+	waitForReadyFile(t, ready)
+
+	store.Put("survivor", trackedProcess{PID: cmd.Process.Pid, StartTime: startTime})
+
+	result, err := store.Stop(context.Background(), "survivor", StopOptions{})
+	if err == nil {
+		t.Fatal("expected an error when the group survives the forced window")
+	}
+	if !errors.Is(err, errStopGraceExpired) {
+		t.Errorf("error: got %v, want errStopGraceExpired", err)
+	}
+	if result != StopResultLeftUntouched {
+		t.Errorf("result: got %v, want StopResultLeftUntouched", result)
+	}
+
+	// The entry should be kept in the store.
+	if _, ok := store.Get("survivor"); !ok {
+		t.Error("expected the entry to be kept after the stop failure")
+	}
+
+	// Clean up the actual process.
+	_ = cmd.Process.Kill()
+	waitForProcessGone(t, cmd.Process.Pid)
 }

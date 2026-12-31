@@ -23,18 +23,6 @@ func (h processHandle) confirmed(_ uint64) bool {
 	return false
 }
 
-// signalTermination reports that the pinned process cannot be signaled on
-// this platform.
-func (h processHandle) signalTermination() bool {
-	return false
-}
-
-// forceTermination reports that the pinned process cannot be killed on this
-// platform.
-func (h processHandle) forceTermination() bool {
-	return false
-}
-
 // close releases the pinned instance. There is none on this platform.
 func (h processHandle) close() {}
 

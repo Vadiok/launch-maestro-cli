@@ -51,26 +51,6 @@ func (h processHandle) confirmed(startTime uint64) bool {
 	return current == startTime
 }
 
-// signalTermination sends the termination signal to the pinned process and
-// reports whether it was delivered.
-func (h processHandle) signalTermination() bool {
-	if !h.ok {
-		return false
-	}
-
-	return unix.PidfdSendSignal(h.pidfd, unix.SIGTERM, nil, 0) == nil
-}
-
-// forceTermination kills the pinned process and reports whether the signal
-// was delivered.
-func (h processHandle) forceTermination() bool {
-	if !h.ok {
-		return false
-	}
-
-	return unix.PidfdSendSignal(h.pidfd, unix.SIGKILL, nil, 0) == nil
-}
-
 // close releases the pinned instance.
 func (h processHandle) close() {
 	if h.ok {

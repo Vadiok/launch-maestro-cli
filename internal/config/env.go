@@ -23,6 +23,23 @@ var (
 // text of the form are the arguments of the format.
 const unsupportedFormWarningFormat = "command %q: unsupported environment reference form %q is not supported"
 
+// missingEnvVarWarningFormat is the format of the warning that reports an
+// environment variable reference that is not set. The name of the command
+// and the name of the variable are the arguments of the format.
+const missingEnvVarWarningFormat = "command %q: environment variable %q is not set"
+
+// The markers below are the literal text that follows the quoted command
+// name in each environment expansion warning format. They identify which of
+// the configuration warnings were produced by the environment expansion, so
+// that mutations such as RemoveCommand can retain them for the commands
+// that remain (FR-029, SC-016).
+const (
+	// missingEnvVarWarningMarker marks a missing-variable warning.
+	missingEnvVarWarningMarker = ": environment variable "
+	// unsupportedFormWarningMarker marks an unsupported-form warning.
+	unsupportedFormWarningMarker = ": unsupported environment reference form "
+)
+
 // envReferenceForm is the kind of an environment reference.
 type envReferenceForm int
 

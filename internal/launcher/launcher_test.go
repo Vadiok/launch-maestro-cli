@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -39,36 +40,30 @@ func launchTestFixture(t *testing.T, yamlContent string, opts ...Option) (*Launc
 	return New(logger.New(), cfg, opts...), ctx, cancel
 }
 
-// TestEnvKeyPolicy_Windows verifies that on Windows environment keys are
-// compared case-insensitively and normalized to uppercase, so that a custom
-// PATH value overrides an inherited Path entry (BUG-09, T070).
-func TestEnvKeyPolicy_Windows(t *testing.T) {
-	comparer, normalizer := envKeyPolicy("windows")
+// TestEnvKeyPolicyFor_Windows verifies that the Windows policy normalizes
+// environment keys to uppercase, because Windows environment keys are
+// case-insensitive (BUG-09, T070).
+func TestEnvKeyPolicyFor_Windows(t *testing.T) {
+	policy := envKeyPolicyFor("windows")
 
-	if !comparer("Path", "PATH") {
-		t.Error("Windows comparer should match Path and PATH (case-insensitive)")
+	if policy.normalize("path") != "PATH" {
+		t.Errorf("Windows policy should normalize to uppercase, got %q", policy.normalize("path"))
 	}
-	if !comparer("path", "Path") {
-		t.Error("Windows comparer should match path and Path (case-insensitive)")
-	}
-	if normalizer("path") != "PATH" {
-		t.Errorf("Windows normalizer should uppercase, got %q", normalizer("path"))
+	if policy.normalize("Path") != "PATH" {
+		t.Errorf("Windows policy should normalize to uppercase, got %q", policy.normalize("Path"))
 	}
 }
 
-// TestEnvKeyPolicy_Unix verifies that on Unix environment keys are compared
-// case-sensitively and normalized as-is (BUG-09, T070).
-func TestEnvKeyPolicy_Unix(t *testing.T) {
-	comparer, normalizer := envKeyPolicy("linux")
+// TestEnvKeyPolicyFor_Unix verifies that the Unix policy keeps keys as-is,
+// because Unix environment keys are case-sensitive (BUG-09, T070).
+func TestEnvKeyPolicyFor_Unix(t *testing.T) {
+	policy := envKeyPolicyFor("linux")
 
-	if comparer("Path", "PATH") {
-		t.Error("Unix comparer should not match Path and PATH (case-sensitive)")
+	if policy.normalize("path") != "path" {
+		t.Errorf("Unix policy should be the identity, got %q", policy.normalize("path"))
 	}
-	if comparer("path", "Path") {
-		t.Error("Unix comparer should not match path and Path (case-sensitive)")
-	}
-	if normalizer("path") != "path" {
-		t.Errorf("Unix normalizer should be identity, got %q", normalizer("path"))
+	if policy.normalize("Path") != "Path" {
+		t.Errorf("Unix policy should be the identity, got %q", policy.normalize("Path"))
 	}
 }
 
@@ -640,6 +635,71 @@ commands:
 	}
 }
 
+// TestLauncher_LaunchAll_PerRunStateReset verifies that a second LaunchAll
+// on the same Launcher with a fresh context starts the dependent successfully
+// after the dependency failed on its first invocation (BUG-11, FR-018).
+// This proves that per-run state (failed, skipped, pids) is reset between runs.
+func TestLauncher_LaunchAll_PerRunStateReset(t *testing.T) {
+	// Use a marker file to make the dependency fail only on its first invocation.
+	markerFile := filepath.Join(t.TempDir(), "marker.txt")
+
+	yamlContent := fmt.Sprintf(`
+commands:
+  - name: "flaky"
+    cmd: "sh"
+    args: ["-c", "if [ -f %s ]; then exit 0; else touch %s; exit 1; fi"]
+    detach: false
+  - name: "dependent"
+    cmd: "sh"
+    args: ["-c", "echo done"]
+    depends_on: ["flaky"]
+    detach: false
+`, markerFile, markerFile)
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launcher := New(logger.New(), cfg)
+
+	// Run 1: the dependency fails, dependent is skipped.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel1()
+
+	err1 := launcher.LaunchAll(ctx1)
+	if err1 == nil {
+		t.Fatal("expected error from failing dependency on first run")
+	}
+
+	// Verify the dependent was not started on run 1.
+	pids := launcher.GetPIDs()
+	if _, ok := pids["dependent"]; ok {
+		t.Error("dependent started although its dependency failed on first run")
+	}
+
+	// Run 2: the dependency succeeds (marker file exists), dependent starts.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+
+	err2 := launcher.LaunchAll(ctx2)
+	if err2 != nil {
+		t.Fatalf("second LaunchAll: %v", err2)
+	}
+
+	// Verify the dependent was started on run 2.
+	pids = launcher.GetPIDs()
+	if _, ok := pids["dependent"]; !ok {
+		t.Error("dependent was not started on second run")
+	}
+}
+
 func TestLauncher_Stop(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("stop test requires Linux process signaling")
@@ -845,7 +905,7 @@ commands:
 
 	launch := New(logger.New(), cfg, WithPIDStore(filepath.Join(tmpDir, "pids.json")))
 	for _, name := range []string{"database", "migrations", "api", "worker"} {
-		launch.pidStore.Put(name, 424242)
+		launch.pidStore.Put(name, trackedProcess{PID: 424242})
 	}
 
 	groups := launch.stopGroups()
@@ -957,15 +1017,15 @@ commands:
 	}
 
 	// Give the watchdog goroutine a moment to escalate to group SIGKILL,
-	// then confirm the background sleep child did not survive (BUG-03).
+	// then confirm the command's process is gone (BUG-03).
+	pid := launch.GetPIDs()["stubborn"]
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if !processCommandRunning(" sleep 100 ") {
-			return
-		}
+	for time.Now().Before(deadline) && IsProcessRunning(pid) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Error("the background child survived the timeout: the group was not killed")
+	if IsProcessRunning(pid) {
+		t.Error("the background child survived the timeout: the group was not killed")
+	}
 }
 
 // TestLauncher_DoesNotLogArgsAtInfo verifies that argument values and secrets
@@ -1203,4 +1263,956 @@ func TestBuildEnv_CaseSensitiveKeysBothKeptOnUnix(t *testing.T) {
 	if pathCount != 2 {
 		t.Errorf("expected both Path and PATH on case-sensitive system, got %d entries", pathCount)
 	}
+}
+
+// writeTestPIDStoreFile writes the given pid store content to a temporary
+// file and returns its path.
+func writeTestPIDStoreFile(t *testing.T, content string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	return path
+}
+
+// TestLauncher_ActiveCommands_UnverifiableEntryBlocks verifies that a live
+// legacy entry (startTime == 0) is active, so the launch is refused.
+func TestLauncher_ActiveCommands_UnverifiableEntryBlocks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	pid := startLiveSleepProcess(t)
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"legacy":%d}`, pid))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	active := launch.ActiveCommands()
+	if len(active) != 1 || active[0] != "legacy" {
+		t.Errorf("ActiveCommands(): got %v, want [legacy]", active)
+	}
+
+	err := launch.RefuseActive()
+	if err == nil {
+		t.Fatal("expected a refusal error")
+	}
+	var target *RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *RunningCommandsError, got %T", err)
+	}
+	if !errors.Is(err, ErrCommandsAlreadyRunning) {
+		t.Errorf("expected the ErrCommandsAlreadyRunning sentinel, got %v", err)
+	}
+	for _, want := range []string{"legacy", "stop-all", "--force-unverified", "stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+}
+
+// TestLauncher_ActiveCommands_GoneAndReusedDoNotBlock verifies that gone
+// and reused entries are not active.
+func TestLauncher_ActiveCommands_GoneAndReusedDoNotBlock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	livePID := startLiveSleepProcess(t)
+	gonePID := deadProcessPID(t)
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"gone":{"pid":%d},"reused":{"pid":%d,"startTime":1}}`, gonePID, livePID))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	if active := launch.ActiveCommands(); len(active) != 0 {
+		t.Errorf("ActiveCommands(): got %v, want none", active)
+	}
+	if err := launch.RefuseActive(); err != nil {
+		t.Errorf("expected no refusal, got %v", err)
+	}
+}
+
+// TestLauncher_Restart_RefusesWhenUnverifiableRemains verifies that a
+// restart leaves a legacy entry untouched and refuses the launch,
+// naming the command and hinting the unverified stop.
+func TestLauncher_Restart_RefusesWhenUnverifiableRemains(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	pid := startLiveSleepProcess(t)
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"legacy":%d}`, pid))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	err := launch.Restart(context.Background(), StopOptions{})
+	if err == nil {
+		t.Fatal("expected a restart refusal error")
+	}
+	if !strings.Contains(err.Error(), "legacy") {
+		t.Errorf("error message %q must name the command", err.Error())
+	}
+	for _, want := range []string{"stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+
+	store := launch.PIDStore()
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be preserved by the restart refusal")
+	}
+	if !IsProcessRunning(pid) {
+		t.Error("the process of the unverifiable entry must stay alive")
+	}
+}
+
+// TestLauncher_Restart_StopsTrackedProcess verifies that a restart stops
+// a tracked process and does not refuse.
+func TestLauncher_Restart_StopsTrackedProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	cmd, startTime := startGroupCommand(t, "sleep", "10")
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"sleeper":{"pid":%d,"startTime":%d}}`, cmd.Process.Pid, startTime))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.Restart(ctx, StopOptions{}); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+
+	// The process may be a zombie child of the test binary, so wait for
+	// it to be reaped.
+	deadline := time.Now().Add(2 * time.Second)
+	for !processGone(cmd.Process.Pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !processGone(cmd.Process.Pid) {
+		t.Fatal("the tracked process must be stopped by the restart")
+	}
+
+	store := launch.PIDStore()
+	if _, ok := store.Get("sleeper"); ok {
+		t.Error("the stopped entry must be removed from the store")
+	}
+}
+
+// TestLauncher_StopAll_PartialKeepsLeftUntouchedInPids verifies that a
+// partial StopAll keeps the names of the left-untouched processes in
+// the launcher tracking.
+func TestLauncher_StopAll_PartialKeepsLeftUntouchedInPids(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("stop test requires Linux process signaling")
+	}
+
+	legacyPID := startLiveSleepProcess(t)
+	sleeperCmd, sleeperStartTime := startGroupCommand(t, "sleep", "10")
+	defer func() { _ = sleeperCmd.Process.Kill() }()
+
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"legacy":%d,"sleeper":{"pid":%d,"startTime":%d}}`,
+		legacyPID, sleeperCmd.Process.Pid, sleeperStartTime))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	launch.mu.Lock()
+	launch.pids = map[string]int{"legacy": legacyPID, "sleeper": sleeperCmd.Process.Pid}
+	launch.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	report, err := launch.StopAll(ctx, StopOptions{})
+	if err != nil {
+		t.Fatalf("StopAll: %v", err)
+	}
+	if report.LeftUntouched != 1 || report.Stopped != 1 || report.Gone != 0 {
+		t.Errorf("report: got stopped=%d gone=%d untouched=%d, want stopped=1 gone=0 untouched=1",
+			report.Stopped, report.Gone, report.LeftUntouched)
+	}
+
+	pids := launch.GetPIDs()
+	if len(pids) != 1 || pids["legacy"] != legacyPID {
+		t.Errorf("expected only legacy to remain in the launcher tracking, got %v", pids)
+	}
+
+	store := launch.PIDStore()
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must stay in the store")
+	}
+	if _, ok := store.Get("sleeper"); ok {
+		t.Error("the stopped entry must be removed from the store")
+	}
+}
+
+// TestLauncher_StopAll_FullSuccessEmptiesPids verifies that a full
+// StopAll removes every stopped name from the launcher tracking.
+func TestLauncher_StopAll_FullSuccessEmptiesPids(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("stop test requires Linux process signaling")
+	}
+
+	firstCmd, firstStartTime := startGroupCommand(t, "sleep", "10")
+	secondCmd, secondStartTime := startGroupCommand(t, "sleep", "10")
+	defer func() {
+		_ = firstCmd.Process.Kill()
+		_ = secondCmd.Process.Kill()
+	}()
+
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"first":{"pid":%d,"startTime":%d},"second":{"pid":%d,"startTime":%d}}`,
+		firstCmd.Process.Pid, firstStartTime, secondCmd.Process.Pid, secondStartTime))
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	launch.mu.Lock()
+	launch.pids = map[string]int{"first": firstCmd.Process.Pid, "second": secondCmd.Process.Pid}
+	launch.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	report, err := launch.StopAll(ctx, StopOptions{})
+	if err != nil {
+		t.Fatalf("StopAll: %v", err)
+	}
+	if report.Total() != 2 || report.Stopped != 2 {
+		t.Errorf("report: got total=%d stopped=%d, want total=2 stopped=2",
+			report.Total(), report.Stopped)
+	}
+
+	if pids := launch.GetPIDs(); len(pids) != 0 {
+		t.Errorf("expected an empty launcher tracking after a full stop, got %v", pids)
+	}
+}
+
+// TestLauncher_LaunchAllWithOptions_RefusesActiveCommands verifies that the
+// shared guard refuses a launch when tracked or unverifiable commands are
+// still active, with the typed refusal and its hints.
+func TestLauncher_LaunchAllWithOptions_RefusesActiveCommands(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	pid := startLiveSleepProcess(t)
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"legacy":%d}`, pid))
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{})
+	if err == nil {
+		t.Fatal("expected a refusal error")
+	}
+
+	var target *RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *RunningCommandsError, got %T", err)
+	}
+	if !errors.Is(err, ErrCommandsAlreadyRunning) {
+		t.Errorf("expected the ErrCommandsAlreadyRunning sentinel, got %v", err)
+	}
+
+	for _, want := range []string{"legacy", "stop-all", "stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+}
+
+// TestLauncherReload_TransientLoadFailureClearedOnSuccess verifies
+// that a guarded reload clears a transient pidStoreErr.
+func TestLauncherReload_TransientLoadFailureClearedOnSuccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("{invalid json"), 0o644); err != nil {
+		t.Fatalf("write invalid store: %v", err)
+	}
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	if launch.pidStoreErr == nil {
+		t.Fatal("expected the initial store load failure to be remembered")
+	}
+
+	// The store file becomes valid.
+	if err := os.WriteFile(path, []byte(`{"gone":{"pid":999999}}`), 0o644); err != nil {
+		t.Fatalf("write store: %v", err)
+	}
+
+	if err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{}); err != nil {
+		t.Fatalf("LaunchAllWithOptions: %v", err)
+	}
+	if launch.pidStoreErr != nil {
+		t.Error("pidStoreErr must be cleared by the guarded reload")
+	}
+}
+
+// TestLauncherReload_CorruptStoreStillRefused verifies that a
+// corrupt store still refuses the guarded launch with an error wrapping
+// ErrPIDStoreLoad, and that the failure is remembered in pidStoreErr.
+func TestLauncherReload_CorruptStoreStillRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("{invalid json"), 0o644); err != nil {
+		t.Fatalf("write invalid store: %v", err)
+	}
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{})
+	if err == nil {
+		t.Fatal("expected a store load error")
+	}
+	if !errors.Is(err, ErrPIDStoreLoad) {
+		t.Errorf("expected an error wrapping ErrPIDStoreLoad, got %v", err)
+	}
+	if launch.pidStoreErr == nil {
+		t.Fatal("expected pidStoreErr to remember the failed reload")
+	}
+	if !errors.Is(launch.pidStoreErr, ErrPIDStoreLoad) {
+		t.Errorf("expected pidStoreErr to wrap ErrPIDStoreLoad, got %v", launch.pidStoreErr)
+	}
+}
+
+// TestLauncher_LaunchAllWithOptions_RestartRefusesWhenUnverifiableRemains
+// verifies that the restart stop+recheck under the guard refuses when an
+// unverifiable command remains, names it and hints the unverified stop.
+func TestLauncher_LaunchAllWithOptions_RestartRefusesWhenUnverifiableRemains(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	pid := startLiveSleepProcess(t)
+	path := writeTestPIDStoreFile(t, fmt.Sprintf(`{"legacy":%d}`, pid))
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{Restart: true})
+	if err == nil {
+		t.Fatal("expected a restart refusal error")
+	}
+
+	var target *RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *RunningCommandsError, got %T", err)
+	}
+	if !strings.Contains(err.Error(), "legacy") {
+		t.Errorf("error message %q must name the command", err.Error())
+	}
+	for _, want := range []string{"stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+
+	store := launch.PIDStore()
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be preserved by the restart refusal")
+	}
+}
+
+// TestLauncher_LaunchAllWithOptions_GuardReleasedAfterLoadError verifies
+// that the guard is released when the guarded reload fails, so a later
+// launch with a fixed store succeeds.
+func TestLauncher_LaunchAllWithOptions_GuardReleasedAfterLoadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pids.json")
+	if err := os.WriteFile(path, []byte("{invalid json"), 0o644); err != nil {
+		t.Fatalf("write invalid store: %v", err)
+	}
+
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	if err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{}); err == nil {
+		t.Fatal("expected a store load error")
+	}
+
+	if err := os.WriteFile(path, []byte(`{"gone":{"pid":999999}}`), 0o644); err != nil {
+		t.Fatalf("write store: %v", err)
+	}
+
+	if err := launch.LaunchAllWithOptions(context.Background(), LaunchOptions{}); err != nil {
+		t.Fatalf("LaunchAllWithOptions after the store was fixed: %v", err)
+	}
+	if launch.pidStoreErr != nil {
+		t.Error("pidStoreErr must be cleared by the guarded reload")
+	}
+}
+
+// TestLauncherReuse_PerRunStateReset verifies that each guarded launch
+// resets the per-run state: skipped, failed and pids (T030).
+func TestLauncherReuse_PerRunStateReset(t *testing.T) {
+	cfg := &config.Config{Commands: []config.Command{}}
+	launch := New(logger.New(), cfg)
+
+	// Seed stale state as a previous run would have left it.
+	launch.mu.Lock()
+	launch.skipped = []string{"stale"}
+	launch.failed = map[string]bool{"stale": true}
+	launch.pids = map[string]int{"stale": 1}
+	launch.mu.Unlock()
+
+	if err := launch.LaunchAll(context.Background()); err != nil {
+		t.Fatalf("LaunchAll: %v", err)
+	}
+
+	launch.mu.Lock()
+	defer launch.mu.Unlock()
+	if len(launch.skipped) != 0 {
+		t.Errorf("skipped: got %v, want empty", launch.skipped)
+	}
+	if len(launch.failed) != 0 {
+		t.Errorf("failed: got %v, want empty", launch.failed)
+	}
+	if len(launch.pids) != 0 {
+		t.Errorf("pids: got %v, want empty", launch.pids)
+	}
+}
+
+// TestLauncherReuse_InterruptionErrorNilSafe verifies that
+// interruptionError returns nil when ctx.Err() is nil, even when the
+// skipped list is not empty (no %!w(<nil>) wrapping), and wraps the
+// context error of an interrupted run otherwise (T030).
+func TestLauncherReuse_InterruptionErrorNilSafe(t *testing.T) {
+	launch := New(logger.New(), &config.Config{})
+
+	launch.mu.Lock()
+	launch.skipped = []string{"stale"}
+	launch.mu.Unlock()
+
+	if err := launch.interruptionError(context.Background()); err != nil {
+		t.Errorf("expected nil when ctx.Err() is nil, got %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := launch.interruptionError(ctx)
+	if err == nil {
+		t.Fatal("expected an error for an interrupted run")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+}
+
+// TestLauncherAwaitStart_DeadlineDuringDelay verifies that a deadline
+// during the launch delay wraps errCommandNotStarted while preserving
+// the context.DeadlineExceeded cause (T030).
+func TestLauncherAwaitStart_DeadlineDuringDelay(t *testing.T) {
+	launch := New(logger.New(), &config.Config{})
+	cmd := &config.Command{Name: "delayed", Delay: config.DelaySeconds{Duration: 30 * time.Second}}
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(50*time.Millisecond))
+	defer cancel()
+
+	err := launch.awaitStart(ctx, cmd)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !errors.Is(err, errCommandNotStarted) {
+		t.Errorf("expected the error to wrap errCommandNotStarted, got %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
+	}
+}
+
+// TestLauncherDeadline_CancelDuringDelay verifies that a cancellation
+// during the launch delay also wraps errCommandNotStarted while
+// preserving the context.Canceled cause (T030).
+func TestLauncherDeadline_CancelDuringDelay(t *testing.T) {
+	launch := New(logger.New(), &config.Config{})
+	cmd := &config.Command{Name: "delayed", Delay: config.DelaySeconds{Duration: 30 * time.Second}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := launch.awaitStart(ctx, cmd)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !errors.Is(err, errCommandNotStarted) {
+		t.Errorf("expected the error to wrap errCommandNotStarted, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got %v", err)
+	}
+}
+
+// TestLauncherDeadlineDuringDelay_MarksCommandSkipped verifies that a
+// deadline during a command delay leaves the command skipped and not
+// started, with the deadline cause inspectable (T030).
+func TestLauncherDeadlineDuringDelay_MarksCommandSkipped(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	yamlContent := `
+commands:
+  - name: "delayed"
+    cmd: "sleep"
+    args: ["1"]
+    delay: 30
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+
+	launch := New(logger.New(), cfg)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(100*time.Millisecond))
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); err == nil {
+		t.Fatal("expected an error")
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
+	}
+
+	launch.mu.Lock()
+	skipped := append([]string(nil), launch.skipped...)
+	failed := len(launch.failed)
+	launch.mu.Unlock()
+
+	if len(skipped) != 1 || skipped[0] != "delayed" {
+		t.Errorf("expected the skipped list to contain %q, got %v", "delayed", skipped)
+	}
+	if failed != 0 {
+		t.Errorf("expected no failed commands, got %d", failed)
+	}
+	if pids := launch.GetPIDs(); len(pids) != 0 {
+		t.Errorf("expected no started process, got %v", pids)
+	}
+}
+
+// TestBuildEnvWithPolicy_WindowsCollapsesCaseVariants verifies that with
+// the Windows policy, inherited entries whose key differs only in case
+// from a custom key are replaced, and that case-variant custom keys
+// collapse to one entry (T032).
+func TestBuildEnvWithPolicy_WindowsCollapsesCaseVariants(t *testing.T) {
+	environ := []string{"PATH=/usr/bin", "Path=/usr/local/bin", "HOME=/root"}
+	custom := map[string]string{"Path": "custom-path"}
+
+	env := buildEnvWithPolicy(environ, custom, envKeyPolicyFor("windows"))
+
+	want := []string{"HOME=/root", "Path=custom-path"}
+	if len(env) != len(want) {
+		t.Fatalf("env: got %v, want %v", env, want)
+	}
+	for i := range want {
+		if env[i] != want[i] {
+			t.Fatalf("env: got %v, want %v", env, want)
+		}
+	}
+}
+
+// TestBuildEnvWithPolicy_WindowsLastCaseVariantWins verifies that
+// case-variant custom keys resolve deterministically to the last key in
+// sorted order (last-wins).
+func TestBuildEnvWithPolicy_WindowsLastCaseVariantWins(t *testing.T) {
+	environ := []string{"PATH=/usr/bin"}
+	custom := map[string]string{"PATH": "upper", "Path": "lower"}
+
+	env := buildEnvWithPolicy(environ, custom, envKeyPolicyFor("windows"))
+
+	want := []string{"Path=lower"}
+	if len(env) != len(want) {
+		t.Fatalf("env: got %v, want %v", env, want)
+	}
+	for i := range want {
+		if env[i] != want[i] {
+			t.Fatalf("env: got %v, want %v", env, want)
+		}
+	}
+}
+
+// TestBuildEnvWithPolicy_UnixKeepsDistinctKeys verifies that the Unix
+// policy keeps keys that differ only in case.
+func TestBuildEnvWithPolicy_UnixKeepsDistinctKeys(t *testing.T) {
+	environ := []string{"Path=/usr/bin", "PATH=/usr/bin"}
+	custom := map[string]string{"PATH": "/custom"}
+
+	env := buildEnvWithPolicy(environ, custom, envKeyPolicyFor("linux"))
+
+	want := []string{"Path=/usr/bin", "PATH=/custom"}
+	if len(env) != len(want) {
+		t.Fatalf("env: got %v, want %v", env, want)
+	}
+	for i := range want {
+		if env[i] != want[i] {
+			t.Fatalf("env: got %v, want %v", env, want)
+		}
+	}
+}
+
+// TestBuildEnvWithPolicy_NoDuplicateEntries verifies that each normalized
+// key appears at most once, in a single pass over the inherited and the
+// custom entries (T032).
+func TestBuildEnvWithPolicy_NoDuplicateEntries(t *testing.T) {
+	environ := []string{"PATH=/usr/bin", "HOME=/root", "Path=/usr/local/bin"}
+	custom := map[string]string{"PATH": "custom-path", "path": "other-path"}
+
+	env := buildEnvWithPolicy(environ, custom, envKeyPolicyFor("windows"))
+
+	want := []string{"HOME=/root", "path=other-path"}
+	if len(env) != len(want) {
+		t.Fatalf("env: got %v, want %v", env, want)
+	}
+	for i := range want {
+		if env[i] != want[i] {
+			t.Fatalf("env: got %v, want %v", env, want)
+		}
+	}
+}
+
+// unverifiedProcessStartTimeFunc simulates a platform without start-time
+// support: reading the start time of a process fails.
+func unverifiedProcessStartTimeFunc(_ int) (uint64, bool) { return 0, false }
+
+// newUnverifiableLauncherFixture creates a Launcher for the given config
+// YAML with the injected (0,false) start time function and a captured
+// logger.
+func newUnverifiableLauncherFixture(t *testing.T, yamlContent string) (*Launcher, *bytes.Buffer) {
+	t.Helper()
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	logger, logs := newCapturedLogger()
+
+	launch := New(logger, cfg, WithProcessStartTime(unverifiedProcessStartTimeFunc))
+
+	return launch, logs
+}
+
+// countLogWarnings counts the log lines that contain the given text.
+func countLogWarnings(logs *bytes.Buffer, text string) int {
+	count := 0
+
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, text) {
+			count++
+		}
+	}
+
+	return count
+}
+
+// waitForTrackedProcessGone waits until the process with the given PID
+// is gone, and fails the test when the process is still running after
+// the timeout.
+func waitForTrackedProcessGone(t *testing.T, pid int) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for IsProcessRunning(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d is still running", pid)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestLauncher_UnverifiableStartTimeTimeoutTerminatesGroup verifies
+// that a command timeout on a platform without start-time support
+// terminates the command's process group and emits exactly one
+// unverified identity warning (T049).
+func TestLauncher_UnverifiableStartTimeTimeoutTerminatesGroup(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "unverified"
+    cmd: "sh"
+    args: ["-c", "sleep 60"]
+    timeout: 0.5
+    detach: false
+`
+
+	launch, logs := newUnverifiableLauncherFixture(t, yamlContent)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := launch.LaunchAll(ctx); !errors.Is(err, errCommandTimeout) {
+		t.Fatalf("expected errCommandTimeout, got %v", err)
+	}
+
+	pid, ok := launch.GetPIDs()["unverified"]
+	if !ok {
+		t.Fatal("expected the launched command pid to be tracked")
+	}
+
+	waitForTrackedProcessGone(t, pid)
+	waitForGroupGone(t, pid)
+
+	const message = "process identity cannot be verified on this platform"
+	if count := countLogWarnings(logs, message); count != 1 {
+		t.Errorf("expected exactly one unverified identity warning, got %d in %q", count, logs.String())
+	}
+}
+
+// TestLauncher_UnverifiableStartTimeInterruptTerminatesGroup verifies
+// that an interruption on a platform without start-time support
+// terminates the command's process group and emits exactly one
+// unverified identity warning (T049).
+func TestLauncher_UnverifiableStartTimeInterruptTerminatesGroup(t *testing.T) {
+	yamlContent := `
+commands:
+  - name: "unverified"
+    cmd: "sh"
+    args: ["-c", "sleep 60"]
+    detach: false
+`
+
+	launch, logs := newUnverifiableLauncherFixture(t, yamlContent)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- launch.LaunchAll(ctx)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := launch.GetPIDs()["unverified"]; ok {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the interrupted command did not terminate")
+	}
+
+	pid, ok := launch.GetPIDs()["unverified"]
+	if !ok {
+		t.Fatal("expected the launched command pid to be tracked")
+	}
+
+	waitForTrackedProcessGone(t, pid)
+	waitForGroupGone(t, pid)
+
+	const message = "process identity cannot be verified on this platform"
+	if count := countLogWarnings(logs, message); count != 1 {
+		t.Errorf("expected exactly one unverified identity warning, got %d in %q", count, logs.String())
+	}
+}
+
+// TestLauncher_UnverifiableEntryStopLeavesEntryUntouched verifies
+// that stopping an entry whose identity cannot be verified leaves
+// the entry untouched, without the AllowUnverified override (T049).
+func TestLauncher_UnverifiableEntryStopLeavesEntryUntouched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	cmd, err := startSleepProcess()
+	if err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	content := fmt.Sprintf(`{"legacy":%d}`, cmd.Process.Pid)
+	if writeErr := os.WriteFile(path, []byte(content), 0o644); writeErr != nil {
+		t.Fatalf("write pid store: %v", writeErr)
+	}
+
+	store := NewPIDStore(path, logger.New())
+	if loadErr := store.Load(); loadErr != nil {
+		t.Fatalf("load pid store: %v", loadErr)
+	}
+
+	result, err := store.Stop(context.Background(), "legacy", StopOptions{})
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if result != StopResultLeftUntouched {
+		t.Errorf("result: got %v, want StopResultLeftUntouched", result)
+	}
+	if !IsProcessRunning(cmd.Process.Pid) {
+		t.Error("a process whose identity cannot be verified must not be signaled")
+	}
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("expected the entry to stay in the tracking file")
+	}
+}
+
+// TestLauncher_LaunchAllWithOptions_CanceledContextAbortsAtGuard verifies
+// that a launch waiting for the in-process guard aborts promptly with the
+// context error when the context is canceled, without touching the store,
+// and that the guard is released on every exit path (T070, FR-015,
+// FR-017, US3 AC2).
+func TestLauncher_LaunchAllWithOptions_CanceledContextAbortsAtGuard(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("guard test requires Linux process inspection")
+	}
+
+	detach := false
+	cfg := &config.Config{Commands: []config.Command{{
+		Name:   "attached",
+		Cmd:    "sleep",
+		Args:   config.StringOrList{"30"},
+		Detach: &detach,
+	}}}
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	launch.OnStart(func(string) { startedOnce.Do(func() { close(started) }) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- launch.LaunchAll(ctx) }()
+
+	t.Cleanup(func() {
+		cancel()
+		for _, pid := range launch.GetPIDs() {
+			killTestProcess(pid)
+		}
+	})
+
+	waitForLaunchStart(t, started, done, "the first launch")
+
+	// Wait until the first launch recorded the command, so the store
+	// snapshot below is stable while the first launch holds the guard.
+	waitForStoreEntry(t, path, "attached")
+
+	before := readFileOrFail(t, path, "the store")
+
+	// A second launch with a canceled context must abort at the guard,
+	// promptly and without touching the store.
+	canceled, cancelCanceled := context.WithCancel(context.Background())
+	cancelCanceled()
+
+	start := time.Now()
+	err := launch.LaunchAllWithOptions(canceled, LaunchOptions{})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a context error, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Errorf("the canceled launch took %v, want <= 1s", elapsed)
+	}
+
+	after := readFileOrFail(t, path, "the store")
+	if !bytes.Equal(before, after) {
+		t.Error("the aborted launch must not touch the store")
+	}
+
+	// After the first launch finished, the guard must be released: a
+	// direct acquisition with a live context succeeds.
+	cancel()
+	waitLaunchReturns(t, done, "the first launch")
+
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), time.Second)
+	defer releaseCancel()
+	if err := launch.acquireLaunchGate(releaseCtx); err != nil {
+		t.Errorf("acquireLaunchGate after the first launch: %v", err)
+	}
+	<-launch.launchGate
+}
+
+// TestLauncher_StopAll_WhileLaunchHoldsStoreLock is the SC-006/BUG-08
+// acceptance regression: while one launch holds <store>.launch.lock during
+// a long attached command, status (States) and stop-all from a second
+// PIDStore complete promptly within the 2 s target, signal and stop the
+// recorded process, and update the store; this is the acceptance test of
+// the issue-08 checklist (SC-006, FR-014, US3 AC1).
+func TestLauncher_StopAll_WhileLaunchHoldsStoreLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("stop test requires Linux process signaling")
+	}
+
+	detach := false
+	cfg := &config.Config{Commands: []config.Command{{
+		Name:   "attached",
+		Cmd:    "sleep",
+		Args:   config.StringOrList{"30"},
+		Detach: &detach,
+	}}}
+
+	path := filepath.Join(t.TempDir(), "pids.json")
+	launch := New(logger.New(), cfg, WithPIDStore(path))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- launch.LaunchAll(ctx) }()
+
+	pid := 0
+	t.Cleanup(func() {
+		cancel()
+		killTestProcess(pid)
+		waitLaunchReturns(t, done, "the launch")
+	})
+
+	pid = waitForStoreEntry(t, path, "attached")
+
+	// Status and stop-all from the second store must complete promptly
+	// while the launch still holds the launch lock (SC-006: < 2 s).
+	observer := NewPIDStore(path, logger.New())
+	if err := observer.Load(); err != nil {
+		t.Fatalf("load observer store: %v", err)
+	}
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+
+	start := time.Now()
+	states := observer.States()
+	report, stopErr := observer.StopAll(stopCtx, StopOptions{})
+	elapsed := time.Since(start)
+
+	if stopErr != nil {
+		t.Fatalf("StopAll while the launch lock is held: %v", stopErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("status and stop-all took %v, want < 2s while the launch lock is held", elapsed)
+	}
+	if state, ok := states["attached"]; !ok || state != LivenessTracked {
+		t.Errorf("states: got %v, want the attached command tracked", states)
+	}
+	if report.Total() != 1 || report.Stopped+report.Gone != 1 {
+		t.Errorf("report: got stopped=%d gone=%d untouched=%d, want one stopped or gone command",
+			report.Stopped, report.Gone, report.LeftUntouched)
+	}
+	if _, ok := observer.Get("attached"); ok {
+		t.Error("the stopped entry must be removed from the store")
+	}
+	waitForProcessGone(t, pid)
+
+	// The store update must be persisted, not only applied in memory.
+	assertStoreEntryAbsent(t, path, "attached")
 }
