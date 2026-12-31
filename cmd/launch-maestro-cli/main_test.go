@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,6 +28,30 @@ import (
 // rejection message states it.
 const acceptedDurationRangeText = "accepted range: 0.000000001s to 9223372036.854775s"
 
+// requireActiveCommandsRefusal verifies that err is the typed refusal for
+// active commands: a *RunningCommandsError that wraps
+// launcher.ErrCommandsAlreadyRunning, names the given command and contains
+// each of the given hints.
+func requireActiveCommandsRefusal(t *testing.T, err error, name string, hints ...string) {
+	t.Helper()
+
+	var target *launcher.RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *launcher.RunningCommandsError, got %T", err)
+	}
+	if !errors.Is(err, launcher.ErrCommandsAlreadyRunning) {
+		t.Errorf("expected launcher.ErrCommandsAlreadyRunning, got %v", err)
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("expected the error to name %q, got %v", name, err.Error())
+	}
+	for _, hint := range hints {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("expected the error to contain %q, got %v", hint, err.Error())
+		}
+	}
+}
+
 // TestRun_RefusesSecondLaunch verifies that a configuration whose processes
 // are still running is not launched a second time, because that would
 // overwrite the PID store and orphan the running processes.
@@ -43,12 +68,7 @@ func TestRun_RefusesSecondLaunch(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the second run to be refused")
 	}
-	if !errors.Is(err, errConfigAlreadyRunning) {
-		t.Errorf("expected errConfigAlreadyRunning, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "sleeper") {
-		t.Errorf("expected the error to name the running command, got %v", err)
-	}
+	requireActiveCommandsRefusal(t, err, "sleeper", "stop-all", "stop sleeper")
 	if !launcher.IsProcessRunning(firstPID) {
 		t.Error("the refused run terminated the running process")
 	}
@@ -84,12 +104,30 @@ func TestRunCommand_RejectsRestartWithSubcommand(t *testing.T) {
 	if !strings.Contains(err.Error(), "-restart can only be used with the main command") {
 		t.Errorf("expected the error to name the -restart restriction, got %q", err.Error())
 	}
+	if !isUsageError(err) {
+		t.Errorf("the -restart with subcommand error should be a usage error, got %v", err)
+	}
 }
 
-// TestIsUsageError_FlagParseError verifies that a flag.Parse error from a
-// subcommand FlagSet is classified as a usage error (exit code 2), replacing
-// the old "flag:" message-prefix check (BUG-11, T069).
-func TestIsUsageError_FlagParseError(t *testing.T) {
+// TestRunCommand_UnknownSubcommandIsUsage verifies that an unknown
+// subcommand is classified as a usage error (exit code 2).
+func TestRunCommand_UnknownSubcommandIsUsage(t *testing.T) {
+	err := runCommand(context.Background(), []string{"bogus"}, "", false)
+	if err == nil {
+		t.Fatal("expected an error for an unknown subcommand")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errUnknownCommand) {
+		t.Errorf("expected errUnknownCommand, got %v", err)
+	}
+}
+
+// TestIsUsageError_RawFlagParseErrorIsNotUsage verifies that a raw flag
+// parse error is not itself a usage error: parse errors are wrapped with
+// newUsageError at their call sites (BUG-19).
+func TestIsUsageError_RawFlagParseErrorIsNotUsage(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.String("name", "", "a name")
 
@@ -98,67 +136,37 @@ func TestIsUsageError_FlagParseError(t *testing.T) {
 		t.Fatal("expected flag.Parse to return an error for an unknown flag")
 	}
 
-	if !isUsageError(err) {
-		t.Errorf("flag parse error should be a usage error, got %v", err)
+	if isUsageError(err) {
+		t.Errorf("a raw flag parse error should not be classified as a usage error, got %v", err)
 	}
 }
 
-// TestIsUsageError_FlagParseErrors verifies that every FlagSet parse error,
-// including invalid flag values, is classified as a usage error (exit code 2)
-// instead of relying on a message prefix heuristic (BUG-11, T083).
-func TestIsUsageError_FlagParseErrors(t *testing.T) {
+// TestIsUsageError_FlagParseWrappedIsUsage verifies that wrapping a flag
+// parse error with newUsageError classifies it as a usage error.
+func TestIsUsageError_FlagParseWrappedIsUsage(t *testing.T) {
 	tests := []struct {
-		name  string
-		args  []string
-		setup func(*flag.FlagSet)
+		name string
+		args []string
 	}{
-		{
-			name: "unknown flag",
-			args: []string{"-unknown-flag"},
-			setup: func(fs *flag.FlagSet) {
-				fs.String("name", "", "a name")
-			},
-		},
-		{
-			name: "missing argument",
-			args: []string{"-name"},
-			setup: func(fs *flag.FlagSet) {
-				fs.String("name", "", "a name")
-			},
-		},
-		{
-			name: "invalid boolean value",
-			args: []string{"-detach=maybe"},
-			setup: func(fs *flag.FlagSet) {
-				fs.Bool("detach", true, "detach")
-			},
-		},
-		{
-			name: "invalid value",
-			args: []string{"-count=abc"},
-			setup: func(fs *flag.FlagSet) {
-				fs.Int("count", 0, "a count")
-			},
-		},
-		{
-			name:  "bad flag syntax",
-			args:  []string{"---bad"},
-			setup: func(*flag.FlagSet) {},
-		},
+		{"unknown flag", []string{"-unknown-flag"}},
+		{"missing argument", []string{"-name"}},
+		{"invalid boolean value", []string{"-detach=maybe"}},
+		{"bad flag syntax", []string{"---bad"}},
 	}
 
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			fs := flag.NewFlagSet("test", flag.ContinueOnError)
-			fs.SetOutput(io.Discard)
-			testCase.setup(fs)
+			fs.String("name", "", "a name")
+			fs.Bool("detach", true, "a bool")
 
 			err := fs.Parse(testCase.args)
 			if err == nil {
 				t.Fatal("expected flag.Parse to return an error")
 			}
-			if !isUsageError(err) {
-				t.Errorf("flag parse error %q should be a usage error", err)
+
+			if !isUsageError(newUsageError(err)) {
+				t.Errorf("flag parse error should be a usage error after wrapping, got %v", err)
 			}
 		})
 	}
@@ -168,33 +176,146 @@ func TestIsUsageError_FlagParseErrors(t *testing.T) {
 // "flag" but is not produced by the flag package.
 var errFlagPrefixNonUsage = errors.New("flagrant violation")
 
+// errInvalidValuePrefixNonUsage is an operational error whose message
+// starts with "invalid value " but is not a flag parse error.
+var errInvalidValuePrefixNonUsage = errors.New("invalid value must be a number")
+
 // TestIsUsageError_NonUsageError verifies that an operational error is not
 // classified as a usage error (exit code 1).
 func TestIsUsageError_NonUsageError(t *testing.T) {
-	if isUsageError(errConfigAlreadyRunning) {
+	if isUsageError(launcher.ErrPIDStoreLoad) {
 		t.Error("operational error should not be a usage error")
 	}
 	if isUsageError(errFlagPrefixNonUsage) {
 		t.Error("an error starting with flag but unrelated to flag parsing should not be a usage error")
+	}
+	if isUsageError(errInvalidValuePrefixNonUsage) {
+		t.Error("an operational error starting with \"invalid value \" should not be a usage error")
 	}
 	if isUsageError(nil) {
 		t.Error("nil should not be a usage error")
 	}
 }
 
-// TestIsUsageError_RestartWithSubcommand verifies that errRestartWithSubcommand
-// is classified as a usage error (exit code 2).
-func TestIsUsageError_RestartWithSubcommand(t *testing.T) {
-	if !isUsageError(errRestartWithSubcommand) {
-		t.Error("errRestartWithSubcommand should be a usage error")
+// TestIsUsageError_WrappedSentinels verifies that wrapping the usage
+// sentinel errors with newUsageError classifies them as usage errors while
+// preserving the sentinels.
+func TestIsUsageError_WrappedSentinels(t *testing.T) {
+	tests := []struct {
+		err  error
+		want error
+	}{
+		{newUsageError(errRestartWithSubcommand), errRestartWithSubcommand},
+		{newUsageError(errUnknownCommand), errUnknownCommand},
+		{newUsageError(errNameFlagRequired), errNameFlagRequired},
+		{newUsageError(errCmdFlagRequired), errCmdFlagRequired},
+		{newUsageError(errInvalidEnvVar), errInvalidEnvVar},
+	}
+
+	for _, testCase := range tests {
+		if !isUsageError(testCase.err) {
+			t.Errorf("wrapped sentinel %v should be a usage error", testCase.err)
+		}
+		if !errors.Is(testCase.err, testCase.want) {
+			t.Errorf("wrapped sentinel should preserve %v, got %v", testCase.want, testCase.err)
+		}
 	}
 }
 
-// TestIsUsageError_UnknownCommand verifies that errUnknownCommand is
+// TestAddCmd_MissingNameIsUsage verifies that a missing required flag is
 // classified as a usage error (exit code 2).
-func TestIsUsageError_UnknownCommand(t *testing.T) {
-	if !isUsageError(errUnknownCommand) {
-		t.Error("errUnknownCommand should be a usage error")
+func TestAddCmd_MissingNameIsUsage(t *testing.T) {
+	configPath := writeEmptyConfig(t)
+
+	err := addCmd(context.Background(), []string{"-config", configPath}, "")
+	if err == nil {
+		t.Fatal("expected an error for a missing required flag")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errNameFlagRequired) {
+		t.Errorf("expected errNameFlagRequired, got %v", err)
+	}
+}
+
+// TestAddCmd_MissingCmdIsUsage verifies that a missing required cmd flag is
+// classified as a usage error (exit code 2).
+func TestAddCmd_MissingCmdIsUsage(t *testing.T) {
+	configPath := writeEmptyConfig(t)
+
+	err := addCmd(context.Background(), []string{"-config", configPath, "-name", "x"}, "")
+	if err == nil {
+		t.Fatal("expected an error for a missing required cmd flag")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errCmdFlagRequired) {
+		t.Errorf("expected errCmdFlagRequired, got %v", err)
+	}
+}
+
+// TestAddCmd_MalformedEnvKeyIsUsage verifies that a malformed env key is
+// classified as a usage error (exit code 2) and wraps errInvalidEnvVar.
+func TestAddCmd_MalformedEnvKeyIsUsage(t *testing.T) {
+	configPath := writeEmptyConfig(t)
+
+	err := addCmd(context.Background(), []string{"-config", configPath, "-name", "x", "-cmd", "echo", "--env", "A B=1"}, "")
+	if err == nil {
+		t.Fatal("expected an error for a malformed env key")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errInvalidEnvVar) {
+		t.Errorf("expected errInvalidEnvVar, got %v", err)
+	}
+}
+
+// TestAddCmd_FlagParseErrorIsUsage verifies that a flag parse error of the
+// add subcommand is classified as a usage error (exit code 2).
+func TestAddCmd_FlagParseErrorIsUsage(t *testing.T) {
+	err := addCmd(context.Background(), []string{"-unknown-flag"}, "")
+	if err == nil {
+		t.Fatal("expected an error for an unknown flag")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	var usage *usageError
+	if !errors.As(err, &usage) {
+		t.Errorf("expected *usageError, got %T", err)
+	}
+}
+
+// TestRemoveCmd_MissingNameIsUsage verifies that a missing required name
+// flag on remove is classified as a usage error (exit code 2).
+func TestRemoveCmd_MissingNameIsUsage(t *testing.T) {
+	err := removeCmd(context.Background(), []string{"-config", writeEmptyConfig(t)}, "")
+	if err == nil {
+		t.Fatal("expected an error for a missing required name flag")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errNameFlagRequired) {
+		t.Errorf("expected errNameFlagRequired, got %v", err)
+	}
+}
+
+// TestStopCmd_MissingNameIsUsage verifies that a missing required name
+// flag on stop is classified as a usage error (exit code 2).
+func TestStopCmd_MissingNameIsUsage(t *testing.T) {
+	err := stopCmd(context.Background(), []string{"-config", writeEmptyConfig(t)}, "")
+	if err == nil {
+		t.Fatal("expected an error for a missing required name flag")
+	}
+	if !isUsageError(err) {
+		t.Errorf("expected a usage error, got %v", err)
+	}
+	if !errors.Is(err, errNameFlagRequired) {
+		t.Errorf("expected errNameFlagRequired, got %v", err)
 	}
 }
 
@@ -690,6 +811,74 @@ func TestListCmd_ListsCommands(t *testing.T) {
 	}
 }
 
+// TestListCmd_ShowsFileAsWritten verifies that list loads the
+// configuration with LoadRaw: ${VAR} placeholders are shown as written and
+// resolved secret values are never printed (BUG-18, T039).
+func TestListCmd_ShowsFileAsWritten(t *testing.T) {
+	t.Setenv("LM_TEST_SECRET", "s3cr3t")
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "show"
+    cmd: "echo ${LM_TEST_SECRET}"
+    args: ["${LM_TEST_SECRET}"]
+`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := listCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("list: %v", err)
+		}
+	})
+
+	for _, want := range []string{"NAME", "CMD", "ARGS", "DELAY", "TIMEOUT", "DEPENDS_ON", "DETACH", "SHELL", "HEALTH_CHECK"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("expected the table header to contain %q, got %q", want, stdout)
+		}
+	}
+	for _, want := range []string{"echo ${LM_TEST_SECRET}", "${LM_TEST_SECRET}"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("expected the table to contain %q, got %q", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "s3cr3t") {
+		t.Errorf("expected the resolved secret not to be printed, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "true") {
+		t.Errorf("expected the DETACH default to render true, got %q", stdout)
+	}
+}
+
+// TestValidateCmd_ExpandsEnv verifies that validate still uses Load, so
+// an unset variable reference is expanded to a warning (BUG-18, T039).
+func TestValidateCmd_ExpandsEnv(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+commands:
+  - name: "show"
+    cmd: "echo ${LM_TEST_UNSET_VAR}"
+`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := validateCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("validate: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, "configuration is valid") {
+		t.Errorf("expected the valid configuration to be reported, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "LM_TEST_UNSET_VAR") {
+		t.Errorf("expected the expansion warning to name the variable, got %q", stdout)
+	}
+}
+
 // TestStatusCmd_ReportsTrackedProcesses verifies that the status command
 // reports the tracked processes.
 func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
@@ -719,12 +908,18 @@ func TestStatusCmd_ReportsTrackedProcesses(t *testing.T) {
 	}
 }
 
-// TestStatusCmd_PrunesStoppedProcesses verifies that the status command drops
-// the entries of the processes that are no longer running.
+// TestStatusCmd_PrunesStoppedProcesses verifies that the status command
+// drops the entries of the processes that are gone or whose identifier
+// was reused, and does not report them.
 func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
 	configPath := writeSleeperConfig(t)
 	pidFile := configPath + ".pids.json"
-	content := `{"gone":{"pid":` + strconv.Itoa(deadPID(t)) + `}}`
+	livePID := startStatusLiveProcess(t)
+	content := fmt.Sprintf(`{"gone":{"pid":%d},"reused":{"pid":%d,"startTime":1}}`, deadPID(t), livePID)
 	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}
@@ -734,8 +929,11 @@ func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
 			t.Errorf("status: %v", err)
 		}
 	})
-	if !strings.Contains(stdout, "gone") || !strings.Contains(stdout, "stopped") {
-		t.Errorf("expected the stopped process to be reported, got %q", stdout)
+	if strings.Contains(stdout, "gone") || strings.Contains(stdout, "reused") {
+		t.Errorf("gone and reused entries must not be reported, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "no running processes") {
+		t.Errorf("expected the empty status report, got %q", stdout)
 	}
 
 	store := launcher.NewPIDStore(pidFile, logger.New())
@@ -743,7 +941,10 @@ func TestStatusCmd_PrunesStoppedProcesses(t *testing.T) {
 		t.Fatalf("load pid store: %v", err)
 	}
 	if _, ok := store.Get("gone"); ok {
-		t.Error("expected the entry of the stopped process to be pruned")
+		t.Error("expected the entry of the gone process to be pruned")
+	}
+	if _, ok := store.Get("reused"); ok {
+		t.Error("expected the entry of the reused process to be pruned")
 	}
 }
 
@@ -800,7 +1001,7 @@ func TestVersionCmd_PrintsVersion(t *testing.T) {
 }
 
 // TestParseStringList verifies how the comma-separated lists of the command
-// line are split.
+// line are split: items are trimmed and empty items are dropped.
 func TestParseStringList(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -809,9 +1010,12 @@ func TestParseStringList(t *testing.T) {
 	}{
 		{"empty", "", nil},
 		{"single", "one", []string{"one"}},
+		{"single with spaces", " one ", []string{"one"}},
 		{"several", "one,two", []string{"one", "two"}},
 		{"spaces", " one , two ", []string{"one", "two"}},
 		{"empty entries", "one,,two,", []string{"one", "two"}},
+		{"only commas", ",", nil},
+		{"whitespace only", "   ", nil},
 	}
 
 	for _, testCase := range tests {
@@ -829,8 +1033,9 @@ func TestParseStringList(t *testing.T) {
 	}
 }
 
-// TestParseEnv verifies how the environment variables of the command line are
-// parsed.
+// TestParseEnv verifies how the environment variables of the command line
+// are parsed: items are trimmed, values are trimmed, malformed items are
+// rejected with a usage error wrapping errInvalidEnvVar.
 func TestParseEnv(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -842,8 +1047,15 @@ func TestParseEnv(t *testing.T) {
 		{"single", "A=1", map[string]string{"A": "1"}, false},
 		{"several", "A=1,B=2", map[string]string{"A": "1", "B": "2"}, false},
 		{"value with equals", "A=1=2", map[string]string{"A": "1=2"}, false},
+		{"spaces around items", " A =1 , B= 2 ", map[string]string{"A": "1", "B": "2"}, false},
+		{"value trimming", "A= 1 ", map[string]string{"A": "1"}, false},
+		{"trailing comma", "A=1,", map[string]string{"A": "1"}, false},
+		{"duplicate keys last wins", "A=1,A=2", map[string]string{"A": "2"}, false},
 		{"missing equals", "A", nil, true},
+		{"missing equals with spaces", "A B", nil, true},
 		{"missing key", "=1", nil, true},
+		{"empty key after trim", " =1", nil, true},
+		{"whitespace in key", "A B=1", nil, true},
 	}
 
 	for _, testCase := range tests {
@@ -852,6 +1064,12 @@ func TestParseEnv(t *testing.T) {
 			if testCase.wantErr {
 				if err == nil {
 					t.Fatal("expected an error")
+				}
+				if !isUsageError(err) {
+					t.Errorf("parseEnv(%q): expected a usage error, got %v", testCase.input, err)
+				}
+				if !errors.Is(err, errInvalidEnvVar) {
+					t.Errorf("parseEnv(%q): expected errInvalidEnvVar, got %v", testCase.input, err)
 				}
 
 				return
@@ -929,6 +1147,34 @@ func TestColumnWidths(t *testing.T) {
 }
 
 // deadPID returns the PID of a process that has already exited.
+// procStartTimeOfTest reads the start time of the process with pid from
+// /proc/<pid>/stat (field 22), for tests that need a launch-time identity
+// snapshot outside the launcher package. It returns 0 when the start time
+// cannot be read.
+func procStartTimeOfTest(pid int) uint64 {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+
+	closeParen := strings.LastIndex(string(data), ")")
+	if closeParen < 0 {
+		return 0
+	}
+
+	fields := strings.Fields(string(data[closeParen+1:]))
+	if len(fields) < 20 {
+		return 0
+	}
+
+	startTime, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0
+	}
+
+	return startTime
+}
+
 func deadPID(t *testing.T) int {
 	t.Helper()
 
@@ -1075,6 +1321,9 @@ func writeLegacyPIDStore(t *testing.T, configPath string) *exec.Cmd {
 	t.Helper()
 
 	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	// The process becomes its own process group leader, so that the
+	// group signal of a stop with the unverified override reaches it.
+	setProcessGroupLeader(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep: %v", err)
 	}
@@ -1181,7 +1430,7 @@ func TestRun_ConcurrentLaunchRefused(t *testing.T) {
 	for err := range errCh {
 		if err == nil {
 			successCount++
-		} else if errors.Is(err, errConfigAlreadyRunning) {
+		} else if errors.Is(err, launcher.ErrCommandsAlreadyRunning) {
 			refusedCount++
 		}
 	}
@@ -1233,14 +1482,26 @@ func TestStopAllCmd_PartialStopped(t *testing.T) {
 		t.Fatalf("run: %v", err)
 	}
 
-	// Add an already-gone entry to the store, so stop-all sees one stopped
-	// and one gone.
+	// Add an already-gone entry to the store, so stop-all sees one
+	// stopped and one gone.
 	pidFile := configPath + ".pids.json"
-	store := launcher.NewPIDStore(pidFile, logger.New())
-	if err := store.Load(); err != nil {
-		t.Fatalf("load pid store: %v", err)
+	content, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pid store: %v", err)
 	}
-	store.Put("gone", deadPID(t))
+	var entries map[string]json.RawMessage
+	unmarshalErr := json.Unmarshal(content, &entries)
+	if unmarshalErr != nil {
+		t.Fatalf("decode pid store: %v", unmarshalErr)
+	}
+	entries["gone"] = json.RawMessage(fmt.Sprintf(`{"pid":%d}`, deadPID(t)))
+	updated, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatalf("encode pid store: %v", err)
+	}
+	if err := os.WriteFile(pidFile, updated, 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
 
 	stdout, _ := captureOutput(t, func() {
 		if err := stopAllCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
@@ -1468,15 +1729,25 @@ func TestStopAllCmd_CanceledContext(t *testing.T) {
 
 	// Start a process and record it in the PID store with its start time so
 	// that its identity is verified and stop-all proceeds to wait for it.
-	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	cmd := exec.CommandContext(context.Background(), "sh", "-c", "trap '' TERM; while :; do :; done")
+	// The process becomes its own process group leader, so that the
+	// stop of the tracked entry reaches it and the canceled context
+	// aborts the wait for the process to exit.
+	setProcessGroupLeader(cmd)
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start sleep: %v", err)
+		t.Fatalf("start sh: %v", err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	// Let the shell install its SIGTERM trap before the stop is
+	// attempted, so that the group signal is ignored and the stop
+	// waits for the process to exit until the context is canceled.
+	time.Sleep(50 * time.Millisecond)
 
 	pidFile := configPath + ".pids.json"
-	store := launcher.NewPIDStore(pidFile, logger.New())
-	store.Put("sleeper", cmd.Process.Pid)
+	content := fmt.Sprintf(`{"sleeper":{"pid":%d,"startTime":%d}}`, cmd.Process.Pid, procStartTimeOfTest(cmd.Process.Pid))
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1487,5 +1758,240 @@ func TestStopAllCmd_CanceledContext(t *testing.T) {
 	}
 	if !errors.Is(stopErr, context.Canceled) {
 		t.Errorf("expected the error to wrap context.Canceled, got %v", stopErr)
+	}
+}
+
+// startStatusLiveProcess starts a detached sleep process and returns its
+// PID.
+func startStatusLiveProcess(t *testing.T) int {
+	t.Helper()
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "100")
+	setProcessGroupLeader(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	return cmd.Process.Pid
+}
+
+// TestStatusCmd_UnverifiableRenderedAndRetained verifies that status
+// renders a live legacy entry as unverifiable and keeps the entry.
+func TestStatusCmd_UnverifiableRenderedAndRetained(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	stdout, _ := captureOutput(t, func() {
+		if err := statusCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("status: %v", err)
+		}
+	})
+
+	if !strings.Contains(stdout, "legacy") {
+		t.Errorf("expected the unverifiable command to be reported, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "unverifiable") {
+		t.Errorf("expected the unverifiable status, got %q", stdout)
+	}
+	if strings.Contains(stdout, "stopped") {
+		t.Errorf("unverifiable must be rendered distinctly from stopped, got %q", stdout)
+	}
+
+	store := launcher.NewPIDStore(configPath+".pids.json", logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be kept by status")
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the process of the unverifiable entry must stay alive")
+	}
+}
+
+// TestStatusCmd_PrunesGoneAndReused verifies that status prunes the
+// entries of gone and reused processes and does not report them.
+func TestStatusCmd_PrunesGoneAndReused(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+	livePID := startStatusLiveProcess(t)
+	gonePID := deadPID(t)
+	content := fmt.Sprintf(`{"gone":{"pid":%d},"reused":{"pid":%d,"startTime":1}}`, gonePID, livePID)
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	stdout, _ := captureOutput(t, func() {
+		if err := statusCmd(context.Background(), []string{"-config", configPath}, ""); err != nil {
+			t.Errorf("status: %v", err)
+		}
+	})
+
+	if strings.Contains(stdout, "gone") || strings.Contains(stdout, "reused") {
+		t.Errorf("gone and reused entries must not be reported, got %q", stdout)
+	}
+
+	store := launcher.NewPIDStore(pidFile, logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	if _, ok := store.Get("gone"); ok {
+		t.Error("the gone entry must be pruned")
+	}
+	if _, ok := store.Get("reused"); ok {
+		t.Error("the reused entry must be pruned")
+	}
+}
+
+// TestRun_RefusesWhenUnverifiableLiveEntryExists verifies that a plain
+// run is refused when a legacy entry with a live PID exists.
+func TestRun_RefusesWhenUnverifiableLiveEntryExists(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	err := run(context.Background(), configPath, false)
+	if err == nil {
+		t.Fatal("expected the run to be refused")
+	}
+	for _, want := range []string{"legacy", "stop-all", "--force-unverified", "stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the process of the unverifiable entry must stay alive")
+	}
+
+	store := launcher.NewPIDStore(configPath+".pids.json", logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be preserved")
+	}
+}
+
+// TestRun_RestartRefusesWhenUnverifiableRemains verifies that -restart
+// stops nothing verifiable and refuses the launch naming the legacy
+// command, preserving the entry.
+func TestRun_RestartRefusesWhenUnverifiableRemains(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	err := run(context.Background(), configPath, true)
+	if err == nil {
+		t.Fatal("expected the run with -restart to be refused")
+	}
+	if !strings.Contains(err.Error(), "legacy") {
+		t.Errorf("error message %q must name the command", err.Error())
+	}
+	for _, want := range []string{"stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error message %q must contain %q", err.Error(), want)
+		}
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the process of the unverifiable entry must stay alive")
+	}
+
+	store := launcher.NewPIDStore(configPath+".pids.json", logger.New())
+	if err := store.Load(); err != nil {
+		t.Fatalf("load pid store: %v", err)
+	}
+	if _, ok := store.Get("legacy"); !ok {
+		t.Error("the unverifiable entry must be preserved by the restart refusal")
+	}
+}
+
+// TestRun_GoneAndReusedEntriesDoNotBlock verifies that verified
+// gone/reused entries do not block a launch.
+func TestRun_GoneAndReusedEntriesDoNotBlock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	pidFile := configPath + ".pids.json"
+	livePID := startStatusLiveProcess(t)
+	gonePID := deadPID(t)
+	content := fmt.Sprintf(`{"gone":{"pid":%d},"reused":{"pid":%d,"startTime":1}}`, gonePID, livePID)
+	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write pid store: %v", err)
+	}
+
+	if err := run(context.Background(), configPath, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	defer stopTrackedProcesses(t, configPath)
+}
+
+// TestRun_RefusalForUnverifiableWithHints verifies that run() delegates
+// the running-command check to the launcher guard and reports the typed
+// refusal with its hints.
+func TestRun_RefusalForUnverifiableWithHints(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	err := run(context.Background(), configPath, false)
+	if err == nil {
+		t.Fatal("expected the run to be refused")
+	}
+	requireActiveCommandsRefusal(t, err, "legacy", "stop-all", "stop legacy --force-unverified")
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the refused run terminated the process of the unverifiable entry")
+	}
+}
+
+// TestRun_RestartRefusalForUnverifiableWithHint verifies that a restart
+// that cannot stop an unverifiable command reports the restart refusal
+// with the unverified stop hint.
+func TestRun_RestartRefusalForUnverifiableWithHint(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process identity test requires Linux process inspection")
+	}
+
+	configPath := writeSleeperConfig(t)
+	cmd := writeLegacyPIDStore(t, configPath)
+
+	err := run(context.Background(), configPath, true)
+	if err == nil {
+		t.Fatal("expected the restart to be refused")
+	}
+
+	var target *launcher.RunningCommandsError
+	if !errors.As(err, &target) {
+		t.Fatalf("expected *launcher.RunningCommandsError, got %T", err)
+	}
+	if !strings.Contains(err.Error(), "legacy") {
+		t.Errorf("the error must name the command, got %v", err)
+	}
+	for _, hint := range []string{"stop legacy --force-unverified"} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("the error must contain %q, got %v", hint, err)
+		}
+	}
+	if !launcher.IsProcessRunning(cmd.Process.Pid) {
+		t.Error("the unverifiable process must stay alive after the restart refusal")
 	}
 }

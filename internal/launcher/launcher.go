@@ -36,6 +36,11 @@ type Launcher struct {
 	// that a process identity can be captured at launch and re-checked
 	// before every raw process-group signal.
 	processStartTime func(pid int) (uint64, bool)
+	// unverifiedWarned records whether the one-time warning for the
+	// launch-time unverified termination fallback has been emitted.
+	unverifiedWarned bool
+	// unverifiedWarnMu protects unverifiedWarned.
+	unverifiedWarnMu sync.Mutex
 	// skipped holds the names of the commands that were not started because
 	// the run was interrupted. They are reported at the end of the run.
 	skipped  []string
@@ -44,8 +49,11 @@ type Launcher struct {
 	// is set, the launcher refuses to launch or stop, so that a corrupt
 	// store cannot orphan the processes it tracks.
 	pidStoreErr error
-	// launchMu prevents concurrent launches from interfering with each other.
-	launchMu sync.Mutex
+	// launchGate serializes launches within one Launcher instance: a
+	// buffered channel of capacity 1 acts as a context-aware semaphore,
+	// so a waiter can be interrupted when its context is canceled
+	// instead of blocking indefinitely (FR-015).
+	launchGate chan struct{}
 	// onStart is invoked when a command's process has been started.
 	onStart func(name string)
 	// onStop is invoked when a command's process has finished.
@@ -76,6 +84,45 @@ func WithProcessStartTime(processStartTime func(pid int) (uint64, bool)) Option 
 // not orphaned.
 var ErrPIDStoreLoad = errors.New("failed to load pid store")
 
+// ErrCommandsAlreadyRunning is the sentinel of the launch guard refusal:
+// the commands with the given names are already running, so launching
+// them again would orphan their processes.
+var ErrCommandsAlreadyRunning = errors.New("commands are already running")
+
+// RunningCommandsError reports that a launch was refused because the
+// commands with the given names are still active.
+type RunningCommandsError struct {
+	// Names holds the names of the commands that are still active.
+	Names []string
+	// Hints holds the operator hints that follow the command names in
+	// the message. A launch refusal contains "stop-all" followed by
+	// one hint per command: "stop <name>" for a tracked command and
+	// "stop <name> --force-unverified" for an unverifiable command.
+	// A restart refusal contains only the per-command hints.
+	Hints []string
+}
+
+// Error returns the message of the refusal.
+func (e *RunningCommandsError) Error() string {
+	names := append([]string(nil), e.Names...)
+	sort.Strings(names)
+	var message strings.Builder
+	message.WriteString("commands are already running: ")
+	message.WriteString(strings.Join(names, ", "))
+	if len(e.Hints) > 0 {
+		message.WriteString("; ")
+		message.WriteString(strings.Join(e.Hints, "; "))
+	}
+
+	return message.String()
+}
+
+// Unwrap returns the sentinel error, so that callers can match the
+// refusal with errors.Is.
+func (e *RunningCommandsError) Unwrap() error {
+	return ErrCommandsAlreadyRunning
+}
+
 // errCommandNotStarted is returned when a command was not started because
 // the run was interrupted. The command is reported as skipped instead of
 // failed, because it never ran.
@@ -105,6 +152,7 @@ func New(log *slog.Logger, cfg *config.Config, opts ...Option) *Launcher {
 		failed:           make(map[string]bool),
 		terminationGrace: defaultCommandTerminationGrace,
 		processStartTime: processStartTime,
+		launchGate:       make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(launcher)
@@ -127,16 +175,144 @@ func (l *Launcher) OnStop(f func(name string)) {
 	l.onStop = f
 }
 
+// LaunchOptions configures a guarded launch.
+type LaunchOptions struct {
+	// Restart stops the commands that are still active in the PID store
+	// before launching, and refuses when active commands remain after
+	// the stop.
+	Restart bool
+}
+
 // LaunchAll launches all commands from the configuration, respecting
 // dependencies, delays and timeouts.
 func (l *Launcher) LaunchAll(ctx context.Context) error {
-	if l.pidStoreErr != nil {
+	return l.LaunchAllWithOptions(ctx, LaunchOptions{})
+}
+
+// acquireLaunchGate acquires the in-process launch guard, waiting until
+// no other launch of this Launcher instance is in progress. An idle
+// guard is taken immediately, so an already canceled context still
+// reaches the launch path and its interruption report. When the guard is
+// busy, the wait is context-aware: it aborts with the context error
+// instead of blocking indefinitely (FR-015).
+func (l *Launcher) acquireLaunchGate(ctx context.Context) error {
+	select {
+	case l.launchGate <- struct{}{}:
+		return nil
+	default:
+	}
+
+	select {
+	case l.launchGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// LaunchAllWithOptions launches all commands from the configuration with
+// the shared launch guard: the store lock is acquired, the store is
+// reloaded, the tracked and unverifiable commands are checked (and, with
+// Restart, stopped first and rechecked), and the commands are launched.
+// The guard is released via defer when the launch returns or is
+// interrupted.
+func (l *Launcher) LaunchAllWithOptions(ctx context.Context, opts LaunchOptions) error {
+	if err := l.acquireLaunchGate(ctx); err != nil {
+		return err
+	}
+	defer func() { <-l.launchGate }()
+
+	// Step 1: acquire the store launch lock (when a store is configured)
+	// and hold it until the launch has finished.
+	if l.pidStore != nil {
+		if err := l.pidStore.Lock(ctx); err != nil {
+			return err
+		}
+		defer func() {
+			_ = l.pidStore.Unlock()
+		}()
+	}
+
+	// Steps 2 to 4: reload the store, check for active commands and,
+	// with Restart, stop them and recheck.
+	if err := l.guardStoreAndCommands(ctx, opts); err != nil {
+		return err
+	}
+
+	// The per-run state is reset at the start of each guarded launch.
+	l.mu.Lock()
+	l.skipped = nil
+	l.failed = make(map[string]bool)
+	l.pids = make(map[string]int)
+	l.mu.Unlock()
+
+	return l.launchAll(ctx)
+}
+
+// guardStoreAndCommands implements steps 2 to 4 of the launch guard:
+// the guarded store reload (which clears a transient pidStoreErr),
+// the running-command check and, with Restart, the stop+recheck of the
+// restart path.
+func (l *Launcher) guardStoreAndCommands(ctx context.Context, opts LaunchOptions) error {
+	if l.pidStore == nil && l.pidStoreErr != nil {
 		return l.pidStoreErr
 	}
 
-	l.launchMu.Lock()
-	defer l.launchMu.Unlock()
+	if l.pidStore != nil {
+		if err := l.pidStore.Load(); err != nil {
+			// Remember the failure, so that stop and status also
+			// refuse until the store is fixed.
+			l.pidStoreErr = fmt.Errorf("%w: reload pid store: %w", ErrPIDStoreLoad, err)
 
+			return l.pidStoreErr
+		}
+
+		l.pidStoreErr = nil
+	}
+
+	states := l.storeStates()
+	if err := l.checkActiveCommands(states, opts); err != nil {
+		return err
+	}
+
+	if opts.Restart && l.pidStore != nil {
+		if err := l.restartGuarded(ctx); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// checkActiveCommands returns the typed launch refusal when commands are
+// still active and Restart is not requested; it returns nil otherwise.
+func (l *Launcher) checkActiveCommands(states map[string]LivenessState, opts LaunchOptions) error {
+	if len(activeCommandNames(states)) == 0 || opts.Restart {
+		return nil
+	}
+
+	return newActiveCommandsError(states)
+}
+
+// restartGuarded stops the active commands and rechecks, so that a restart
+// refuses when commands remain active. A restart refusal names the
+// commands that remain active.
+func (l *Launcher) restartGuarded(ctx context.Context) error {
+	if _, err := l.StopAll(ctx, StopOptions{}); err != nil {
+		return err
+	}
+
+	states := l.storeStates()
+	if len(activeCommandNames(states)) > 0 {
+		return newRestartRefusalError(states)
+	}
+
+	return nil
+}
+
+// launchAll launches the commands of the configuration, respecting
+// dependencies, delays and timeouts.
+func (l *Launcher) launchAll(ctx context.Context) error {
 	ordered, err := l.cfg.TopologicalOrder()
 	if err != nil {
 		return fmt.Errorf("topological sort error: %w", err)
@@ -239,35 +415,40 @@ func (l *Launcher) markSkipped(name string) {
 }
 
 // interruptionError returns the error that reports the commands that were
-// not started because the run was interrupted. It returns nil when the run
-// was not interrupted.
+// not started because the run was interrupted.
 //
-// An interruption that arrives after the last command was started leaves no
-// command to report, but the run was interrupted all the same: it returns an
-// error that wraps the error of the context, so that the run does not end as
-// a successful one.
+// It returns nil when ctx.Err() is nil, even when the skipped list is
+// not empty: a run that was not interrupted reports no error. The skipped
+// entries of a run that was not interrupted belong to a dependency
+// failure, not to an interruption.
+//
+// An interruption that arrives after the last command was started leaves
+// no command to report, but the run was interrupted all the same: it
+// returns an error that wraps the error of the context, so that the run
+// does not end as a successful one.
 func (l *Launcher) interruptionError(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+
 	l.mu.Lock()
 	skipped := make([]string, len(l.skipped))
 	copy(skipped, l.skipped)
 	l.mu.Unlock()
 
-	if len(skipped) == 0 {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("run interrupted: no command was started after the interruption: %w", err)
-		}
-
-		return nil
-	}
-
 	sort.Strings(skipped)
 
+	if len(skipped) == 0 {
+		return fmt.Errorf("run interrupted: no command was started after the interruption: %w", err)
+	}
+
 	if len(skipped) == 1 {
-		return fmt.Errorf("run interrupted: 1 command was not started: %s: %w", skipped[0], ctx.Err())
+		return fmt.Errorf("run interrupted: 1 command was not started: %s: %w", skipped[0], err)
 	}
 
 	return fmt.Errorf("run interrupted: %d commands were not started: %s: %w",
-		len(skipped), strings.Join(skipped, ", "), ctx.Err())
+		len(skipped), strings.Join(skipped, ", "), err)
 }
 
 // waitForDependencies waits for all of the command's dependencies to finish
@@ -328,7 +509,8 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	// be preceded by a fresh identity check (BUG-01, BUG-03, T080).
 	startTime, _ := l.processStartTime(pid)
 	entry := trackedProcess{PID: pid, StartTime: startTime}
-	l.recordProcess(cmd, pid)
+	//nolint:contextcheck // recordProcess persists the entry without a context; threading it is tracked separately.
+	l.recordProcess(cmd, entry)
 
 	if cmd.Detach != nil && *cmd.Detach {
 		if err := execCmd.Process.Release(); err != nil {
@@ -343,7 +525,8 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 	// The command has finished, so it must not be tracked as a running
 	// process anymore.
 	if l.pidStore != nil {
-		l.pidStore.Delete(cmd.Name)
+		//nolint:contextcheck // Delete removes the entry without a context; threading it is tracked separately.
+		l.pidStore.Delete(cmd.Name, entry)
 	}
 
 	return err
@@ -354,7 +537,9 @@ func (l *Launcher) launchCommand(ctx context.Context, cmd *config.Command) error
 // started: the returned error is wrapped in errCommandNotStarted.
 func (l *Launcher) awaitStart(ctx context.Context, cmd *config.Command) error {
 	if err := l.waitForDelay(ctx, cmd.Name, cmd.Delay.Duration); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
+			// The wait was interrupted (canceled or deadline exceeded):
+			// the command was not started, and the cause is preserved.
 			return fmt.Errorf("%w: %w", errCommandNotStarted, err)
 		}
 
@@ -369,17 +554,18 @@ func (l *Launcher) awaitStart(ctx context.Context, cmd *config.Command) error {
 	return nil
 }
 
-// recordProcess tracks the PID of the started process and notifies the
-// callbacks that the command is running.
-func (l *Launcher) recordProcess(cmd *config.Command, pid int) {
+// recordProcess tracks the started process, using the launch-time
+// identity snapshot, and notifies the callbacks that the command is
+// running.
+func (l *Launcher) recordProcess(cmd *config.Command, entry trackedProcess) {
 	l.mu.Lock()
-	l.pids[cmd.Name] = pid
+	l.pids[cmd.Name] = entry.PID
 	if l.pidStore != nil {
-		l.pidStore.Put(cmd.Name, pid)
+		l.pidStore.Put(cmd.Name, entry)
 	}
 	l.mu.Unlock()
 
-	l.log.Info("process started", "name", cmd.Name, "pid", pid)
+	l.log.Info("process started", "name", cmd.Name, "pid", entry.PID)
 
 	if l.onStart != nil {
 		l.onStart(cmd.Name)
@@ -471,27 +657,100 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 	}
 }
 
+// identityVerificationUnavailable reports whether the identity of the
+// tracked entry cannot be verified on this platform: either the launch
+// snapshot has no start time or the platform cannot read the start time
+// of the process with the entry PID.
+func (l *Launcher) identityVerificationUnavailable(entry trackedProcess) bool {
+	if entry.StartTime == 0 {
+		return true
+	}
+	_, ok := l.processStartTime(entry.PID)
+
+	return !ok
+}
+
+// unverifiedIdentityFallbackUsed reports whether the launch-time
+// termination of entry will use the unverified fallback: the identity
+// cannot be verified and the process (or its process group) is still
+// alive, so the group signal is sent without identity verification.
+func (l *Launcher) unverifiedIdentityFallbackUsed(entry trackedProcess) bool {
+	if !l.identityVerificationUnavailable(entry) {
+		return false
+	}
+	if IsProcessRunning(entry.PID) {
+		return true
+	}
+
+	return processGroupAlive(entry.PID)
+}
+
+// warnUnverifiedIdentityIfFallbackUsed emits the one-time structured
+// warning when the launch-time termination of entry will use the
+// unverified fallback: the identity cannot be verified and the process
+// (or its process group) is still alive.
+func (l *Launcher) warnUnverifiedIdentityIfFallbackUsed(entry trackedProcess) {
+	if !l.unverifiedIdentityFallbackUsed(entry) {
+		return
+	}
+
+	l.warnUnverifiedIdentity(entry)
+}
+
+// signalWithheld reports whether the group signal was withheld because
+// the identity of the tracked process could not be re-confirmed.
+func signalWithheld(err error) bool {
+	return errors.Is(err, errGroupIdentityUnverified) || errors.Is(err, errGroupIdentityReused)
+}
+
+// reapExitedLeader reaps a leader that already exited when the group
+// signal was withheld, without waiting for one that was
+// intentionally left running.
+func (l *Launcher) reapExitedLeader(done <-chan error, logMsg, name string, entry trackedProcess) {
+	select {
+	case err := <-done:
+		l.logTermination(logMsg, name, entry.PID, err)
+	default:
+	}
+}
+
+// warnUnverifiedIdentity emits the one-time structured warning that the
+// process identity cannot be verified on this platform and that the
+// termination proceeds without identity verification.
+func (l *Launcher) warnUnverifiedIdentity(entry trackedProcess) {
+	l.unverifiedWarnMu.Lock()
+	if l.unverifiedWarned {
+		l.unverifiedWarnMu.Unlock()
+
+		return
+	}
+	l.unverifiedWarned = true
+	l.unverifiedWarnMu.Unlock()
+
+	l.log.Warn("process identity cannot be verified on this platform, terminating the process group without identity verification",
+		"pid", entry.PID)
+}
+
 // terminateProcessGroup sends SIGTERM to the process group after re-verifying
 // the process identity, waits for the leader and its children, and escalates
 // to a verified group SIGKILL when the grace period expires. The escalation
 // is awaited here instead of running in a background goroutine, so that no
 // child is left running when the launcher returns (BUG-03, T079, T080).
+// When the identity of the entry cannot be verified on this platform, the
+// group signal is sent without identity verification and a one-time
+// warning is emitted (BUG-10).
 func (l *Launcher) terminateProcessGroup(name string, entry trackedProcess, grace time.Duration, done <-chan error, logMsg string) {
-	signalErr := signalGroupAfterVerify(entry, false, l.processStartTime, terminateProcess)
+	l.warnUnverifiedIdentityIfFallbackUsed(entry)
+	signalErr := signalGroupAfterVerify(entry, true, l.processStartTime, processGroupAlive, terminateProcess)
 	if signalErr != nil {
 		logGroupSignalOutcome(l.log, entry, signalErr)
 	}
 
-	signalWithheld := errors.Is(signalErr, errGroupIdentityUnverified) || errors.Is(signalErr, errGroupIdentityReused)
-	if signalWithheld {
+	if signalWithheld(signalErr) {
 		// The identity could not be re-confirmed, so no group signal was
 		// sent. Reap a leader that already exited without waiting for one
 		// that was intentionally left running.
-		select {
-		case err := <-done:
-			l.logTermination(logMsg, name, entry.PID, err)
-		default:
-		}
+		l.reapExitedLeader(done, logMsg, name, entry)
 
 		return
 	}
@@ -551,7 +810,8 @@ func (l *Launcher) waitForRemainingGroup(name string, entry trackedProcess, time
 // the process group to disappear, which is false when the identity was
 // withheld or the signal failed.
 func (l *Launcher) escalateProcessGroup(name string, entry trackedProcess, done <-chan error, logMsg string, awaitDone bool) bool {
-	killErr := signalGroupAfterVerify(entry, false, l.processStartTime, func(pid int) error {
+	l.warnUnverifiedIdentityIfFallbackUsed(entry)
+	killErr := signalGroupAfterVerify(entry, true, l.processStartTime, processGroupAlive, func(pid int) error {
 		return killProcessGroupWithWatchdog(pid, true)
 	})
 	if killErr != nil {
@@ -733,55 +993,76 @@ func probeTimeout(ctx context.Context) time.Duration {
 }
 
 func (l *Launcher) buildEnv(customEnv map[string]string) []string {
-	env := os.Environ()
-	result := make([]string, 0, len(env)+len(customEnv))
+	return buildEnvWithPolicy(os.Environ(), customEnv, envKeyPolicyFor(runtime.GOOS))
+}
 
-	// Quick path: if no custom environment, just return inherited env.
-	if len(customEnv) == 0 {
-		return env
+// buildEnvWithPolicy merges the inherited environment entries with the
+// custom entries in a single pass: an inherited entry is skipped when its
+// normalized key is overridden by a custom entry, and the custom entries
+// are appended in sorted normalized-key order. Custom keys that differ
+// only in case collapse to one entry, deterministically to the last key in
+// sorted order (last-wins). On Unix keys remain case-sensitive.
+func buildEnvWithPolicy(environ []string, custom map[string]string, policy envKeyPolicy) []string {
+	// Step 1: normalize the custom keys in sorted order, so that
+	// case-variant duplicates resolve deterministically to the last
+	// key in sorted order (last-wins).
+	sortedCustomKeys := make([]string, 0, len(custom))
+	for key := range custom {
+		sortedCustomKeys = append(sortedCustomKeys, key)
+	}
+	sort.Strings(sortedCustomKeys)
+
+	customByNorm := make(map[string]string, len(custom))
+	customRawKeyByNorm := make(map[string]string, len(custom))
+	for _, key := range sortedCustomKeys {
+		normalized := policy.normalize(key)
+		customByNorm[normalized] = custom[key]
+		customRawKeyByNorm[normalized] = key
 	}
 
-	// Build a set of custom keys for fast lookup.
-	customKeys := make(map[string]bool, len(customEnv))
-	for k := range customEnv {
-		customKeys[k] = true
-	}
+	result := make([]string, 0, len(environ)+len(customByNorm))
 
-	keyComparer, keyNormalizer := envKeyPolicy(runtime.GOOS)
-
-	for _, envVar := range env {
-		key := strings.SplitN(envVar, "=", 2)[0]
-		// Skip inherited entry if a custom key matches (case-insensitive on Windows).
-		var matchFound bool
-		for customKey := range customKeys {
-			if keyComparer(keyNormalizer(key), keyNormalizer(customKey)) {
-				matchFound = true
-
-				break
-			}
+	// Step 2: inherited entries in order; skip the entries whose
+	// normalized key is overridden by a custom entry.
+	for _, entry := range environ {
+		key := strings.SplitN(entry, "=", 2)[0]
+		if _, overridden := customByNorm[policy.normalize(key)]; overridden {
+			continue
 		}
-		if !matchFound {
-			result = append(result, envVar)
-		}
+
+		result = append(result, entry)
 	}
-	for k, v := range customEnv {
-		result = append(result, k+"="+v)
+
+	// Step 3: the custom entries in sorted normalized-key order,
+	// using the last raw key of each normalized key.
+	normalizedKeys := make([]string, 0, len(customByNorm))
+	for normalized := range customByNorm {
+		normalizedKeys = append(normalizedKeys, normalized)
+	}
+	sort.Strings(normalizedKeys)
+	for _, normalized := range normalizedKeys {
+		result = append(result, customRawKeyByNorm[normalized]+"="+customByNorm[normalized])
 	}
 
 	return result
 }
 
-// envKeyPolicy returns the key comparer and normalizer for the given GOOS.
-// On Windows environment keys are case-insensitive, so keys are compared with
-// strings.EqualFold and normalized with strings.ToUpper. On Unix keys remain
-// case-sensitive. Extracting this into a pure function lets unit tests drive
-// both policies with explicit arguments (BUG-09, T070).
-func envKeyPolicy(goos string) (func(a, b string) bool, func(s string) string) {
+// envKeyPolicy holds the platform policy for environment variable keys.
+// On Windows environment keys are case-insensitive, so keys are
+// normalized to uppercase. On Unix keys remain case-sensitive, so the
+// normalized form of a key is the key itself.
+type envKeyPolicy struct {
+	// normalize returns the normalized form of a key.
+	normalize func(s string) string
+}
+
+// envKeyPolicyFor returns the envKeyPolicy for the given GOOS.
+func envKeyPolicyFor(goos string) envKeyPolicy {
 	if goos == "windows" {
-		return strings.EqualFold, strings.ToUpper
+		return envKeyPolicy{normalize: strings.ToUpper}
 	}
 
-	return func(a, b string) bool { return a == b }, func(s string) string { return s }
+	return envKeyPolicy{normalize: func(s string) string { return s }}
 }
 
 // GetPIDs returns the PIDs of the started processes.
@@ -837,6 +1118,106 @@ func (l *Launcher) TrackedProcesses() []string {
 	return names
 }
 
+// storeStates returns the liveness states of the tracked commands, or
+// nil when no PID store is configured.
+func (l *Launcher) storeStates() map[string]LivenessState {
+	if l.pidStore == nil {
+		return nil
+	}
+
+	return l.pidStore.States()
+}
+
+// ActiveCommands returns the sorted names of the tracked or
+// unverifiable-live commands.
+func (l *Launcher) ActiveCommands() []string {
+	return activeCommandNames(l.storeStates())
+}
+
+// RefuseActive returns an error when the launcher has active commands:
+// a *RunningCommandsError wrapping ErrCommandsAlreadyRunning, or nil
+// when no command is tracked or unverifiable.
+func (l *Launcher) RefuseActive() error {
+	states := l.storeStates()
+	if len(activeCommandNames(states)) == 0 {
+		return nil
+	}
+
+	return newActiveCommandsError(states)
+}
+
+// Restart stops the tracked and unverifiable commands (a StopAll with
+// the default options leaves unverifiable entries untouched) and then
+// returns the restart refusal error when commands remain active after
+// the stop.
+func (l *Launcher) Restart(ctx context.Context, opts StopOptions) error {
+	if l.pidStore == nil {
+		return errPIDStoreNotConfigured
+	}
+
+	if _, err := l.StopAll(ctx, opts); err != nil {
+		return err
+	}
+
+	states := l.storeStates()
+	if len(activeCommandNames(states)) > 0 {
+		return newRestartRefusalError(states)
+	}
+
+	return nil
+}
+
+// activeCommandNames returns the sorted names of the commands whose
+// liveness state is tracked or unverifiable.
+func activeCommandNames(states map[string]LivenessState) []string {
+	names := make([]string, 0, len(states))
+	for name, state := range states {
+		if state == LivenessTracked || state == LivenessUnverifiable {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	return names
+}
+
+// commandStopHint returns the operator hint for the command with the
+// given name and liveness state: "stop <name>" for a tracked command
+// and "stop <name> --force-unverified" for an unverifiable command.
+func commandStopHint(name string, state LivenessState) string {
+	if state == LivenessUnverifiable {
+		return fmt.Sprintf("stop %s --force-unverified", name)
+	}
+
+	return "stop " + name
+}
+
+// newActiveCommandsError builds the launch refusal for the active
+// commands: the message names the commands and hints "stop-all",
+// followed by one hint per command.
+func newActiveCommandsError(states map[string]LivenessState) *RunningCommandsError {
+	names := activeCommandNames(states)
+	hints := make([]string, 0, len(names)+1)
+	hints = append(hints, "stop-all")
+	for _, name := range names {
+		hints = append(hints, commandStopHint(name, states[name]))
+	}
+
+	return &RunningCommandsError{Names: names, Hints: hints}
+}
+
+// newRestartRefusalError builds the restart refusal for the commands
+// that remain active after a restart attempt.
+func newRestartRefusalError(states map[string]LivenessState) *RunningCommandsError {
+	names := activeCommandNames(states)
+	hints := make([]string, 0, len(names))
+	for _, name := range names {
+		hints = append(hints, commandStopHint(name, states[name]))
+	}
+
+	return &RunningCommandsError{Names: names, Hints: hints}
+}
+
 // Stop stops the detached process tracked under name. It sends SIGTERM,
 // waits for the process to exit, and escalates to SIGKILL if it does not
 // exit within the grace period.
@@ -880,21 +1261,40 @@ func (l *Launcher) StopAll(ctx context.Context, opts StopOptions) (StopAllReport
 	}
 
 	var report StopAllReport
+	results := make(map[string]StopResult)
 	for _, group := range l.stopGroups() {
-		groupReport, err := l.pidStore.stopAll(ctx, group, opts)
+		groupReport, groupResults, err := l.pidStore.stopAll(ctx, group, opts)
 		report.Stopped += groupReport.Stopped
 		report.Gone += groupReport.Gone
 		report.LeftUntouched += groupReport.LeftUntouched
+		for name, result := range groupResults {
+			results[name] = result
+		}
 		if err != nil {
+			l.removeStoppedFromPids(results)
+
 			return report, err
 		}
 	}
 
-	l.mu.Lock()
-	l.pids = make(map[string]int)
-	l.mu.Unlock()
+	l.removeStoppedFromPids(results)
 
 	return report, nil
+}
+
+// removeStoppedFromPids removes from the in-memory tracking the names
+// whose stop result is stopped or gone. Names whose result is
+// StopResultLeftUntouched stay tracked, because their processes may
+// still be running.
+func (l *Launcher) removeStoppedFromPids(results map[string]StopResult) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for name := range l.pids {
+		if result, ok := results[name]; ok && (result == StopResultStopped || result == StopResultGone) {
+			delete(l.pids, name)
+		}
+	}
 }
 
 // stopGroups returns the tracked processes, grouped by their dependency

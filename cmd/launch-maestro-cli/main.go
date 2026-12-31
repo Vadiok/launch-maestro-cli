@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mattn/go-shellwords"
@@ -43,56 +44,71 @@ var (
 	errInvalidEnvVar    = errors.New("invalid environment variable, expected KEY=VAL")
 	errUnknownCommand   = errors.New("unknown command; available commands: init, add, remove, stop, stop-all, list, status, validate, version")
 
-	// errConfigAlreadyRunning is returned when the processes of the config
-	// are still running, so launching it again would orphan them.
-	errConfigAlreadyRunning = errors.New("configuration is already running")
-
 	// errRestartWithSubcommand is returned when -restart is used with a subcommand.
 	errRestartWithSubcommand = errors.New("-restart can only be used with the main command, not with subcommands")
 )
 
-// isUsageError reports whether err is a usage error: a misuse of the command
-// line, such as an unknown subcommand, -restart used with a subcommand, or a
-// flag parsing error. Usage errors use exit code 2; all other errors use
-// exit code 1.
+// usageError is the type of usage errors: a misuse of the command line,
+// such as an unknown subcommand, -restart used with a subcommand, or a
+// flag parsing error.
+type usageError struct {
+	err error
+}
+
+// Error returns the message of the wrapped error.
+func (u *usageError) Error() string {
+	if u.err == nil {
+		return ""
+	}
+
+	return u.err.Error()
+}
+
+// Unwrap returns the wrapped error.
+func (u *usageError) Unwrap() error {
+	return u.err
+}
+
+// newUsageError wraps err in a usageError. It returns nil for nil and
+// preserves existing usageError wrappers.
+func newUsageError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var usage *usageError
+	if errors.As(err, &usage) {
+		return err
+	}
+
+	return &usageError{err: err}
+}
+
+// isUsageError reports whether err is a usage error: a misuse of the
+// command line, such as an unknown subcommand, -restart used with a
+// subcommand, or a flag parsing error. Usage errors use exit code 2;
+// all other errors use exit code 1.
+//
+// Classification of a typed usageError uses errors.As with the target
+// *usageError. There is no message-prefix matching: only the typed
+// classification decides.
 func isUsageError(err error) bool {
 	if err == nil {
 		return false
 	}
 
-	return errors.Is(err, errRestartWithSubcommand) ||
-		errors.Is(err, errUnknownCommand) ||
-		isFlagParseError(err)
-}
+	var usage *usageError
 
-// isFlagParseError reports whether err is an error produced by a FlagSet
-// parse. The standard flag package does not export its error type, so every
-// message it produces through failf is recognized explicitly: unknown flags,
-// missing arguments, invalid boolean values, invalid values of other flags,
-// bad flag syntax and help requests.
-func isFlagParseError(err error) bool {
-	if errors.Is(err, flag.ErrHelp) {
-		return true
-	}
-
-	msg := err.Error()
-
-	return strings.HasPrefix(msg, "flag provided but not defined: ") ||
-		strings.HasPrefix(msg, "flag needs an argument: ") ||
-		strings.HasPrefix(msg, "flag: help requested") ||
-		strings.HasPrefix(msg, "invalid boolean value ") ||
-		strings.HasPrefix(msg, "invalid boolean flag ") ||
-		strings.HasPrefix(msg, "invalid value ") ||
-		strings.HasPrefix(msg, "bad flag syntax: ")
+	return errors.As(err, &usage)
 }
 
 func main() {
-	configPath := flag.String("config", "", "Path to YAML configuration file")
-	showVersion := flag.Bool("version", false, "Show version and exit")
-	restart := flag.Bool("restart", false, "Stop the processes that are already running for the config before launching it")
-	flag.Parse()
+	configPath, restart, showVersion, args, err := parseGlobalFlags(os.Args[1:])
+	if err != nil {
+		reportError(err)
+	}
 
-	if *showVersion {
+	if showVersion {
 		printVersion()
 		os.Exit(0)
 	}
@@ -101,18 +117,41 @@ func main() {
 	// configuration, which reports the commands it did not start.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
-	err := runCommand(ctx, flag.Args(), *configPath, *restart)
+	runErr := runCommand(ctx, args, configPath, restart)
 	cancel()
 
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		if isUsageError(err) {
-			// Usage errors (misuse of the command line) use exit code 2.
-			os.Exit(2)
-		}
-		// Operational errors, including interruption, use exit code 1.
-		os.Exit(1)
+	if runErr != nil {
+		reportError(runErr)
 	}
+}
+
+// parseGlobalFlags parses the global flags with a FlagSet that reports
+// parse errors instead of exiting, so that they are classified as usage
+// errors (exit code 2) through the unified error path. The returned args
+// are the non-flag arguments of the command line.
+func parseGlobalFlags(args []string) (string, bool, bool, []string, error) {
+	flags := flag.NewFlagSet("launch-maestro-cli", flag.ContinueOnError)
+	configPathPtr := flags.String("config", "", "Path to YAML configuration file")
+	showVersionPtr := flags.Bool("version", false, "Show version and exit")
+	restartPtr := flags.Bool("restart", false, "Stop the processes that are already running for the config before launching it")
+	if err := flags.Parse(args); err != nil {
+		return "", false, false, nil, newUsageError(err)
+	}
+
+	return *configPathPtr, *restartPtr, *showVersionPtr, flags.Args(), nil
+}
+
+// reportError prints the error to standard error and exits with the
+// status required by the error classification: usage errors (errors
+// wrapping usageError) exit 2, all other errors exit 1.
+func reportError(err error) {
+	fmt.Fprintln(os.Stderr, "Error:", err)
+	if isUsageError(err) {
+		// Usage errors (misuse of the command line) use exit code 2.
+		os.Exit(2)
+	}
+	// Operational errors, including interruption, use exit code 1.
+	os.Exit(1)
 }
 
 // runCommand dispatches the sub-command given on the command line. The
@@ -126,7 +165,7 @@ func runCommand(ctx context.Context, args []string, globalConfigPath string, res
 
 	// -restart is only valid for the main command, not subcommands
 	if restart {
-		return errRestartWithSubcommand
+		return newUsageError(errRestartWithSubcommand)
 	}
 
 	return runSubcommand(ctx, args[0], args[1:], globalConfigPath)
@@ -150,7 +189,7 @@ var subcommands = map[string]func(context.Context, []string, string) error{
 func runSubcommand(ctx context.Context, command string, args []string, globalConfigPath string) error {
 	fn, ok := subcommands[command]
 	if !ok {
-		return errUnknownCommand
+		return newUsageError(errUnknownCommand)
 	}
 
 	return fn(ctx, args, globalConfigPath)
@@ -189,34 +228,11 @@ func run(ctx context.Context, configPath string, restart bool) error {
 
 	runner := launcher.New(log, cfg, launcher.WithPIDStore(pidFile))
 
-	// Acquire an inter-process launch lock so the check-then-launch below is
-	// atomic across concurrent invocations of the tool (BUG-05). The lock is
-	// held while checking for running processes and launching, so a second
-	// invocation cannot sneak in between the check and the launch.
-	store := runner.PIDStore()
-	if store != nil {
-		if err := store.Lock(); err != nil {
-			return fmt.Errorf("failed to acquire launch lock: %w", err)
-		}
-		defer func() { _ = store.Unlock() }()
-
-		// Reload the store under the lock so the running-check below
-		// observes entries written by another invocation while this one
-		// was waiting for the lock (BUG-05).
-		if err := store.Load(); err != nil {
-			return fmt.Errorf("failed to reload pid store: %w", err)
-		}
-	}
-
-	// Launching a config whose processes are still running would overwrite
-	// the PID store and orphan those processes, so the launch is refused
-	// unless the running processes are stopped first.
-	running := runner.RunningProcesses()
-	if err := stopRunningProcessesIfRestart(ctx, log, runner, restart, configPath, running); err != nil {
-		return fmt.Errorf("failed to stop running processes: %w", err)
-	}
-
-	if err := runner.LaunchAll(ctx); err != nil {
+	// The launcher owns the launch guard: the store lock, the store
+	// reload and the running-command check are performed by
+	// LaunchAllWithOptions. The restart choice is passed to the launcher,
+	// which stops the active commands and rechecks.
+	if err := runner.LaunchAllWithOptions(ctx, launcher.LaunchOptions{Restart: restart}); err != nil {
 		if errors.Is(err, launcher.ErrPIDStoreLoad) {
 			return fmt.Errorf("refusing to launch: %w", err)
 		}
@@ -229,27 +245,6 @@ func run(ctx context.Context, configPath string, restart bool) error {
 	return nil
 }
 
-// stopRunningProcessesIfRestart stops already-running processes when restart
-// is enabled. It returns an error if a running config is not restarted or if
-// stopping fails.
-func stopRunningProcessesIfRestart(ctx context.Context, log *slog.Logger, runner *launcher.Launcher, restart bool, configPath string, running []string) error {
-	if len(running) == 0 {
-		return nil
-	}
-
-	if !restart {
-		return fmt.Errorf("%w: %s; stop them with %q or relaunch with -restart",
-			errConfigAlreadyRunning,
-			strings.Join(running, ", "),
-			"launch-maestro-cli stop-all -config "+configPath)
-	}
-
-	log.Info("stopping the processes that are already running", "commands", running)
-	_, err := runner.StopAll(ctx, launcher.StopOptions{})
-
-	return err
-}
-
 func initCmd(_ context.Context, args []string, globalConfigPath string) error {
 	initFlags := flag.NewFlagSet("init", flag.ContinueOnError)
 	configPath := initFlags.String("config", globalConfigPath, "Path to YAML configuration file to create")
@@ -259,12 +254,13 @@ func initCmd(_ context.Context, args []string, globalConfigPath string) error {
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath
 	}
 
+	//nolint:gosec // The configuration path is provided by the user.
 	if _, err := os.Stat(*configPath); err == nil && !*force {
 		return errConfigFileExists
 	}
@@ -290,10 +286,10 @@ func addCmd(_ context.Context, args []string, globalConfigPath string) error {
 	}
 
 	if name == "" {
-		return errNameFlagRequired
+		return newUsageError(errNameFlagRequired)
 	}
 	if cmdStr == "" {
-		return errCmdFlagRequired
+		return newUsageError(errCmdFlagRequired)
 	}
 
 	cmd, err := buildCommand(name, cmdStr, flags.args, flags.delay, flags.timeout, flags.detach, flags.shell, flags.shellPath, flags.env, flags.cwd, flags.dependsOn)
@@ -359,7 +355,11 @@ func parseAddFlags(args []string, globalConfigPath string) (addFlags, string, st
 	dependsOnStr := addFlagsSet.String("depends_on", "", "Dependency names, comma-separated")
 
 	if err := addFlagsSet.Parse(args); err != nil {
-		return addFlags{}, "", "", "", err
+		if errors.Is(err, flag.ErrHelp) {
+			return addFlags{}, "", "", "", err
+		}
+
+		return addFlags{}, "", "", "", newUsageError(err)
 	}
 
 	if *configPath == "" {
@@ -430,19 +430,19 @@ func parseStringList(input string) []string {
 	if input == "" {
 		return nil
 	}
-	if strings.Contains(input, ",") {
-		parts := strings.Split(input, ",")
-		result := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				result = append(result, trimmed)
-			}
+	parts := strings.Split(input, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			result = append(result, trimmed)
 		}
-
-		return result
 	}
 
-	return []string{input}
+	if len(result) == 0 {
+		return nil
+	}
+
+	return result
 }
 
 func parseEnv(s string) (map[string]string, error) {
@@ -450,15 +450,33 @@ func parseEnv(s string) (map[string]string, error) {
 	if s == "" {
 		return env, nil
 	}
-	for _, pair := range strings.Split(s, ",") {
-		kv := strings.SplitN(pair, "=", 2)
-		if len(kv) != 2 || kv[0] == "" {
-			return nil, errInvalidEnvVar
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
 		}
-		env[kv[0]] = kv[1]
+		parts := strings.SplitN(item, "=", 2)
+		if len(parts) != 2 {
+			return nil, newEnvVarUsageError(item)
+		}
+		key := strings.TrimSpace(parts[0])
+		if key == "" {
+			return nil, newEnvVarUsageError(item)
+		}
+		if strings.IndexFunc(key, unicode.IsSpace) >= 0 {
+			return nil, newEnvVarUsageError(item)
+		}
+		env[key] = strings.TrimSpace(parts[1])
 	}
 
 	return env, nil
+}
+
+// newEnvVarUsageError returns the usage error for a malformed environment
+// variable item: it wraps errInvalidEnvVar so callers can classify it
+// with errors.Is, and it is a usageError so the CLI exits with status 2.
+func newEnvVarUsageError(item string) error {
+	return newUsageError(fmt.Errorf("%w: %q", errInvalidEnvVar, item))
 }
 
 func removeCmd(_ context.Context, args []string, globalConfigPath string) error {
@@ -471,14 +489,14 @@ func removeCmd(_ context.Context, args []string, globalConfigPath string) error 
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath
 	}
 
 	if *name == "" {
-		return errNameFlagRequired
+		return newUsageError(errNameFlagRequired)
 	}
 
 	cfg, err := config.LoadRaw(*configPath)
@@ -510,14 +528,14 @@ func stopCmd(ctx context.Context, args []string, globalConfigPath string) error 
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath
 	}
 
 	if *name == "" {
-		return errNameFlagRequired
+		return newUsageError(errNameFlagRequired)
 	}
 
 	log := logger.New()
@@ -588,7 +606,11 @@ func parseStopAllFlags(args []string, globalConfigPath string) (string, error) {
 	stopAllFlags := flag.NewFlagSet("stop-all", flag.ContinueOnError)
 	configPath := stopAllFlags.String("config", globalConfigPath, "Path to YAML configuration file")
 	if err := stopAllFlags.Parse(args); err != nil {
-		return "", err
+		if errors.Is(err, flag.ErrHelp) {
+			return "", err
+		}
+
+		return "", newUsageError(err)
 	}
 
 	if *configPath == "" {
@@ -701,13 +723,16 @@ func listCmd(_ context.Context, args []string, globalConfigPath string) error {
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath
 	}
 
-	cfg, err := config.Load(*configPath)
+	// list shows the configuration as written: it loads with LoadRaw,
+	// so ${VAR} placeholders are preserved and resolved values are
+	// never printed (BUG-18).
+	cfg, err := config.LoadRaw(*configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
@@ -754,7 +779,7 @@ func statusCmd(_ context.Context, args []string, globalConfigPath string) error 
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath
@@ -772,52 +797,64 @@ func statusCmd(_ context.Context, args []string, globalConfigPath string) error 
 		return fmt.Errorf("failed to load pid store: %w", err)
 	}
 
-	all := store.All()
-	if len(all) == 0 {
-		_, _ = fmt.Fprint(os.Stdout, "no running processes\n")
+	states := store.States()
 
-		return nil
-	}
+	statuses := make([]procStatus, 0, len(states))
+	for name, state := range states {
+		if state != launcher.LivenessTracked && state != launcher.LivenessUnverifiable {
+			continue
+		}
 
-	statuses := make([]procStatus, 0, len(all))
-	for name, pid := range all {
-		statuses = append(statuses, procStatus{name: name, pid: pid, running: store.IsRunning(name)})
+		pid, _ := store.Get(name)
+		statuses = append(statuses, procStatus{name: name, pid: pid, state: state})
 	}
 	sort.Slice(statuses, func(i, j int) bool {
 		return statuses[i].name < statuses[j].name
 	})
 
-	pruneStopped(store, statuses)
+	//nolint:contextcheck // The pid store prune chain does not take a context; threading it is tracked separately.
+	pruneStopped(store, states)
+
+	if len(statuses) == 0 {
+		_, _ = fmt.Fprint(os.Stdout, "no running processes\n")
+
+		return nil
+	}
+
 	printStatusTable(os.Stdout, statuses)
 
 	return nil
 }
 
-// procStatus is the liveness state of a tracked process.
+// procStatus is a row of the status table.
 type procStatus struct {
-	name    string
-	pid     int
-	running bool
+	name  string
+	pid   int
+	state launcher.LivenessState
 }
 
-// pruneStopped deletes entries for processes that are no longer running, so
-// stale PIDs do not pile up in the store.
-func pruneStopped(store *launcher.PIDStore, statuses []procStatus) {
-	for _, s := range statuses {
-		if !s.running {
-			store.Delete(s.name)
+// pruneStopped deletes the entries of the processes that are gone or
+// whose identifier was reused, so stale entries do not pile up.
+// Unverifiable entries are kept, because their process may still be
+// alive.
+func pruneStopped(store *launcher.PIDStore, states map[string]launcher.LivenessState) {
+	for name, state := range states {
+		if state != launcher.LivenessGone && state != launcher.LivenessReused {
+			continue
 		}
+
+		store.PruneNotRunning(name)
 	}
 }
 
-// printStatusTable renders the status table for tracked processes.
+// printStatusTable renders the status table for the tracked processes.
 func printStatusTable(out io.Writer, statuses []procStatus) {
 	rows := make([][]string, 0, len(statuses)+1)
 	rows = append(rows, []string{"NAME", "PID", "STATUS"})
 	for _, s := range statuses {
 		status := "running"
-		if !s.running {
-			status = "stopped"
+		if s.state == launcher.LivenessUnverifiable {
+			status = "unverifiable"
 		}
 		rows = append(rows, []string{s.name, strconv.Itoa(s.pid), status})
 	}
@@ -833,7 +870,7 @@ func validateCmd(_ context.Context, args []string, globalConfigPath string) erro
 			return nil
 		}
 
-		return err
+		return newUsageError(err)
 	}
 	if *configPath == "" {
 		*configPath = defaultConfigPath

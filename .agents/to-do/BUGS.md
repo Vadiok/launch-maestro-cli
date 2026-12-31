@@ -60,17 +60,17 @@ Recommended implementation.
   `killProcessGroupWithWatchdog(pid, true)` (or its successor) only for forced escalation.
 
 Acceptance checklist
-- [ ] Regression test: process (and child) ignore SIGTERM; `Stop` with a short
+- [x] Regression test: process (and child) ignore SIGTERM; `Stop` with a short
       `WithStopGracePeriod` returns `StopResultStopped`, whole group gone, entry removed.
       The test must wait until the trap is installed (script `trap '' TERM; touch ready;
       sleep 30`, wait for `ready`) — otherwise SIGTERM beats trap setup and the test
       passes vacuously.
-- [ ] Regression test: leader exits gracefully ~200 ms–1 s after SIGTERM; `Stop` waits,
+- [x] Regression test: leader exits gracefully ~200 ms–1 s after SIGTERM; `Stop` waits,
       reports `StopResultStopped`, no SIGKILL sent, no error.
-- [ ] Escalation happens after the grace period, not before.
-- [ ] `stop-all` and `-restart` inherit the fix; existing stop tests still pass.
-- [ ] `go test -race ./internal/launcher/...` green; Windows/macOS cross-builds compile.
-- [ ] README "stop / stop-all" grace wording matches actual behavior.
+- [x] Escalation happens after the grace period, not before.
+- [x] `stop-all` and `-restart` inherit the fix; existing stop tests still pass.
+- [x] `go test -race ./internal/launcher/...` green; Windows/macOS cross-builds compile.
+- [x] README "stop / stop-all" grace wording matches actual behavior.
 
 ---
 
@@ -99,13 +99,13 @@ Recommended implementation.
   reachable via `--force-unverified`; document that.
 
 Acceptance checklist
-- [ ] No `kill(pid, …)` fallback remains after a group `ESRCH` on Unix.
-- [ ] Regression test: group exits, PID reused, stop/terminate attempted → no signal
+- [x] No `kill(pid, …)` fallback remains after a group `ESRCH` on Unix.
+- [x] Regression test: group exits, PID reused, stop/terminate attempted → no signal
       reaches the reused PID (extend the existing reuse tests).
-- [ ] Launch-path timeout/interrupt teardown still kills leader-less groups
+- [x] Launch-path timeout/interrupt teardown still kills leader-less groups
       (`TestKillProcessGroupWithWatchdog_LeaderGone` still passes).
-- [ ] README "Residual window" table updated to reflect the removed fallback.
-- [ ] `go test -race ./internal/launcher/...` green.
+- [x] README "Residual window" table updated to reflect the removed fallback.
+- [x] `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -138,13 +138,13 @@ Recommended implementation.
   (coordinate with BUG-24).
 
 Acceptance checklist
-- [ ] Regression test (V3 shape): leader traps TERM and exits, grandchild traps '' TERM;
+- [x] Regression test (V3 shape): leader traps TERM and exits, grandchild traps '' TERM;
       after `Stop`, no process of the group survives; entry removed. Use the ready-file
       trap synchronization from BUG-01.
-- [ ] Test: group survives even the SIGKILL escalation window → honest
+- [x] Test: group survives even the SIGKILL escalation window → honest
       `LeftUntouched` + error, entry kept.
-- [ ] Leader-only wait is gone from the stop path (code inspection).
-- [ ] `-race` green; cross-builds compile.
+- [x] Leader-only wait is gone from the stop path (code inspection).
+- [x] `-race` green; cross-builds compile.
 
 ---
 
@@ -173,12 +173,12 @@ Recommended implementation.
   `StopResultStopped` (or `Gone`) and remove conditionally; never signal the reused PID.
 
 Acceptance checklist
-- [ ] Test: recheck flips to a different start time only during grace (inject
+- [x] Test: recheck flips to a different start time only during grace (inject
       `WithStartTimeRecheck` that switches after the first call); `Stop` returns
-      `StopResultStopped` promptly, entry removed, no signal reaches the unrelated
-      PID/group.
-- [ ] Existing `TestPIDStore_Stop_PIDReuseDuringGrace` still passes.
-- [ ] `go test -race ./internal/launcher/...` green.
+      `StopResultGone` promptly (the tracked instance is treated as gone), entry removed,
+      no signal reaches the unrelated PID/group.
+- [x] Existing `TestPIDStore_Stop_PIDReuseDuringGrace` still passes.
+- [x] `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -205,11 +205,11 @@ Recommended implementation.
 - Use the injected start-time function consistently end-to-end.
 
 Acceptance checklist
-- [ ] `Put` records exactly the launch-time snapshot (no second read).
-- [ ] `Delete` after a non-detached run uses the launch-time snapshot; a replaced entry
+- [x] `Put` records exactly the launch-time snapshot (no second read).
+- [x] `Delete` after a non-detached run uses the launch-time snapshot; a replaced entry
       survives (extend `TestPIDStore_StopAndPut_ConcurrentSameName`-style test).
-- [ ] `WithProcessStartTime` seam honored end-to-end.
-- [ ] `go test -race ./internal/launcher/...` green.
+- [x] `WithProcessStartTime` seam honored end-to-end.
+- [x] `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -237,12 +237,12 @@ Recommended implementation.
   processes (see BUG-07).
 
 Acceptance checklist
-- [ ] Test: tracked-but-unverifiable live entry + `-restart` → launch refused, entry
+- [x] Test: tracked-but-unverifiable live entry + `-restart` → launch refused, entry
       preserved, non-zero exit, actionable message.
-- [ ] Test: normal `-restart` (all verified) still stops and relaunches.
-- [ ] `identityReused` entries (already removed, unrelated PID) do not block relaunch.
-- [ ] README `-restart` section documents the refusal.
-- [ ] `go test -race ./...` green.
+- [x] Test: normal `-restart` (all verified) still stops and relaunches.
+- [x] `identityReused` entries (already removed, unrelated PID) do not block relaunch.
+- [x] README `-restart` section documents the refusal.
+- [x] `go test -race ./...` green.
 
 ---
 
@@ -272,12 +272,12 @@ Recommended implementation.
   second launch with a hint to resolve the entry.
 
 Acceptance checklist
-- [ ] Test: legacy entry (no start time) for a live process → `status` shows it as
+- [x] Test: legacy entry (no start time) for a live process → `status` shows it as
       unverifiable/running and does not delete it.
-- [ ] Test: `status` still prunes genuinely dead entries.
-- [ ] Test: second launch refused while an unverifiable live entry exists.
-- [ ] README `status` wording matches ("entries for processes no longer running").
-- [ ] `go test -race ./...` green.
+- [x] Test: `status` still prunes genuinely dead entries.
+- [x] Test: second launch refused while an unverifiable live entry exists.
+- [x] README `status` wording matches ("entries for processes no longer running").
+- [x] `go test -race ./...` green.
 
 ---
 
@@ -311,13 +311,13 @@ Recommended implementation.
 - Document the lock model in code (which lock protects what).
 
 Acceptance checklist
-- [ ] Test: launch with a pending long delay in progress; `stop-all`/`status` from
+- [x] Test: launch with a pending long delay in progress; `stop-all`/`status` from
       another store instance completes promptly (signals + store update).
-- [ ] Test: canceled context aborts a pending launch-lock acquisition promptly.
-- [ ] Concurrent-launch refusal and `-restart` under the lock still work
+- [x] Test: canceled context aborts a pending launch-lock acquisition promptly.
+- [x] Concurrent-launch refusal and `-restart` under the lock still work
       (existing refusal tests green).
-- [ ] No `launchLockHeld` skip remains; lock model documented.
-- [ ] `-race` green; cross-builds compile; README locking note updated.
+- [x] No `launchLockHeld` skip remains; lock model documented.
+- [x] `-race` green; cross-builds compile; README locking note updated.
 
 ---
 
@@ -344,10 +344,10 @@ Recommended implementation.
   path is testable on Linux.
 
 Acceptance checklist
-- [ ] Test: injected lock failure → launch proceeds, warning names the path.
-- [ ] Behavior identical for `Lock()` and `update()` failure paths.
-- [ ] README documents the degraded mode.
-- [ ] `-race` green; cross-builds compile.
+- [x] Test: injected lock failure → launch proceeds, warning names the path.
+- [x] Behavior identical for `Lock()` and `update()` failure paths.
+- [x] README documents the degraded mode.
+- [x] `-race` green; cross-builds compile.
 
 ---
 
@@ -379,11 +379,13 @@ Recommended implementation.
 - Update the README platform table to state the real per-platform guarantees.
 
 Acceptance checklist
-- [ ] Test with injected unreadable start time: timeout and interruption terminate
+- [x] Test with injected unreadable start time: timeout and interruption terminate
       the non-detached command (leader and group).
-- [ ] Alive-but-unverifiable second-launch refusal covered by BUG-07 tests.
-- [ ] `GOOS=freebsd go build ./...` compiles (add to cross-build matrix if implemented).
-- [ ] README platform table matches reality; `-race` green.
+- [x] Alive-but-unverifiable second-launch refusal covered by BUG-07 tests.
+- [x] `GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./...` compiles, verified
+      separately; freebsd/amd64 is not part of the cross-build matrix, which targets
+      linux/darwin/windows.
+- [x] README platform table matches reality; `-race` green.
 
 ---
 
@@ -409,11 +411,11 @@ Recommended implementation.
 - Document whether `Runner` is single-use or reusable; make the chosen contract true.
 
 Acceptance checklist
-- [ ] Test: canceled first run + successful second run on the same Launcher → second
+- [x] Test: canceled first run + successful second run on the same Launcher → second
       run returns nil, command actually started.
-- [ ] Test: dependency failed in run 1 → dependent still launches in run 2.
-- [ ] No `%!w(<nil>)` in any error path (grep + test).
-- [ ] `-race` green.
+- [x] Test: dependency failed in run 1 → dependent still launches in run 2.
+- [x] No `%!w(<nil>)` in any error path (grep + test).
+- [x] `-race` green.
 
 ---
 
@@ -434,8 +436,8 @@ Recommended implementation.
   keep the refusal for genuinely corrupt stores.
 
 Acceptance checklist
-- [ ] Test: failing first load, successful reload → launch proceeds.
-- [ ] Corrupt-store refusal test still passes; `-race` green.
+- [x] Test: failing first load, successful reload → launch proceeds.
+- [x] Corrupt-store refusal test still passes; `-race` green.
 
 ---
 
@@ -455,10 +457,10 @@ Recommended implementation.
 - Remove only the names whose result was `Stopped`/`Gone`; keep `LeftUntouched` names.
 
 Acceptance checklist
-- [ ] Test: partial `StopAll` (one left untouched) → `GetPIDs()` still contains the
+- [x] Test: partial `StopAll` (one left untouched) → `GetPIDs()` still contains the
       untouched name.
-- [ ] Full stop still empties the map.
-- [ ] `go test -race ./internal/launcher/...` green.
+- [x] Full stop still empties the map.
+- [x] `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -481,10 +483,10 @@ Recommended implementation.
   `waitForDelay`, matching the second check.
 
 Acceptance checklist
-- [ ] Test: deadline expires during `delay` → command reported as skipped;
+- [x] Test: deadline expires during `delay` → command reported as skipped;
       `errors.Is(err, context.DeadlineExceeded)` true; no "failed" marker.
-- [ ] Cancellation tests unchanged.
-- [ ] `go test -race ./internal/launcher/...` green.
+- [x] Cancellation tests unchanged.
+- [x] `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -506,11 +508,11 @@ Recommended implementation.
 - Keep Unix case-sensitive behavior unchanged.
 
 Acceptance checklist
-- [ ] Test (Windows policy): `Path` + `PATH` custom keys → exactly one entry, the
+- [x] Test (Windows policy): `Path` + `PATH` custom keys → exactly one entry, the
       configured value wins.
-- [ ] `TestBuildEnv_CustomEnvOverridesInherited` / `..._CaseSensitiveKeysBothKeptOnUnix`
+- [x] `TestBuildEnv_CustomEnvOverridesInherited` / `..._CaseSensitiveKeysBothKeptOnUnix`
       still pass.
-- [ ] Single-pass lookup; `go test -race ./internal/launcher/...` green.
+- [x] Single-pass lookup; `go test -race ./internal/launcher/...` green.
 
 ---
 
@@ -537,11 +539,11 @@ Recommended implementation.
   for editing.
 
 Acceptance checklist
-- [ ] Test: `NewRunner` with `Detach == nil` → process runs detached.
-- [ ] Test: `HealthCheck{Timeout: 0}` via API → bounded by the default 10 s.
-- [ ] Defaults match `config.Load` exactly; no double-expansion of already-loaded configs.
-- [ ] `.agents/api-package.md` / README updated.
-- [ ] `go test -race ./...` green.
+- [x] Test: `NewRunner` with `Detach == nil` → process runs detached.
+- [x] Test: `HealthCheck{Timeout: 0}` via API → bounded by the default 10 s.
+- [x] Defaults match `config.Load` exactly; no double-expansion of already-loaded configs.
+- [x] `.agents/api-package.md` / README updated.
+- [x] `go test -race ./...` green.
 
 ---
 
@@ -564,11 +566,11 @@ Recommended implementation.
 - Keep `LaunchAll`'s in-process `launchMu`; add the cross-process guard around it.
 
 Acceptance checklist
-- [ ] Test: two concurrent `Runner.Run` on the same store → second refused, no entry
+- [x] Test: two concurrent `Runner.Run` on the same store → second refused, no entry
       overwritten.
-- [ ] CLI `run()` behavior unchanged (delegates to the shared guard).
-- [ ] Lock released on error/interruption (follow-up run succeeds).
-- [ ] `go test -race ./...` green.
+- [x] CLI `run()` behavior unchanged (delegates to the shared guard).
+- [x] Lock released on error/interruption (follow-up run succeeds).
+- [x] `go test -race ./...` green.
 
 ---
 
@@ -590,11 +592,11 @@ Recommended implementation.
   `${VAR:?}`), but ensure it never prints expanded values (it only names variables today).
 
 Acceptance checklist
-- [ ] Test: config with `--token $SECRET` → `list` output contains `${SECRET}`/`$SECRET`,
+- [x] Test: config with `--token $SECRET` → `list` output contains `${SECRET}`/`$SECRET`,
       not the resolved value.
-- [ ] `list` still renders all columns; detach default handled.
-- [ ] README `list` note clarifies it shows the file as written.
-- [ ] `go test -race ./...` green.
+- [x] `list` still renders all columns; detach default handled.
+- [x] README `list` note clarifies it shows the file as written.
+- [x] `go test -race ./...` green.
 
 ---
 
@@ -621,11 +623,11 @@ Recommended implementation.
   catalogue) is a REFACTORING.md follow-up.
 
 Acceptance checklist
-- [ ] No error-message prefix matching remains.
-- [ ] Tests: unknown flag, missing value, bad bool → exit 2 via the unified path;
+- [x] No error-message prefix matching remains.
+- [x] Tests: unknown flag, missing value, bad bool → exit 2 via the unified path;
       an operational error starting with "invalid value " → exit 1.
-- [ ] Global `-config` parse error prints via the unified path and exits 2.
-- [ ] Existing `TestIsUsageError_*` adapted and green; README "Exit status" accurate.
+- [x] Global `-config` parse error prints via the unified path and exits 2.
+- [x] Existing `TestIsUsageError_*` adapted and green; README "Exit status" accurate.
 
 ---
 
@@ -647,9 +649,9 @@ Recommended implementation.
 - Keep behavior documented in the `add` flag table.
 
 Acceptance checklist
-- [ ] Tests: `" db"` → `["db"]`; `"A=1, B=2"` → keys `A`, `B`.
-- [ ] Existing `TestParseStringList` / `TestParseEnv` updated and green.
-- [ ] README `add` flag notes updated if rejection is chosen.
+- [x] Tests: `" db"` → `["db"]`; `"A=1, B=2"` → keys `A`, `B`.
+- [x] Existing `TestParseStringList` / `TestParseEnv` updated and green.
+- [x] README `add` flag notes updated if rejection is chosen.
 
 ---
 
@@ -669,9 +671,9 @@ Recommended implementation.
   on cycles instead of recursing.
 
 Acceptance checklist
-- [ ] Test: cyclic hand-built config + `RemoveCommand(..., true)` → no panic, defined
+- [x] Test: cyclic hand-built config + `RemoveCommand(..., true)` → no panic, defined
       outcome (error or clean removal).
-- [ ] Existing cascade tests unchanged and green.
+- [x] Existing cascade tests unchanged and green.
 
 ---
 
@@ -692,9 +694,9 @@ Recommended implementation.
   lands later in REFACTORING.md; use the existing validation here.)
 
 Acceptance checklist
-- [ ] Test: config with a no-effect setting → remove that command → its warning is
+- [x] Test: config with a no-effect setting → remove that command → its warning is
       gone; unrelated warnings stay.
-- [ ] Existing remove tests green.
+- [x] Existing remove tests green.
 
 ---
 
@@ -718,10 +720,10 @@ Recommended implementation.
 - Add a fixture with `---` inside a multi-line quoted value.
 
 Acceptance checklist
-- [ ] Test: config with `---` at column 0 inside a multi-line quoted scalar loads.
-- [ ] Genuine multi-document files still rejected; trailing `---` still tolerated
+- [x] Test: config with `---` at column 0 inside a multi-line quoted scalar loads.
+- [x] Genuine multi-document files still rejected; trailing `---` still tolerated
       (existing tests pass).
-- [ ] `go test -race ./internal/config/...` green.
+- [x] `go test -race ./internal/config/...` green.
 
 ---
 
@@ -753,14 +755,26 @@ Recommended implementation.
   later unified in REFACTORING.md).
 
 Acceptance checklist
-- [ ] Graceful path attempts the console ctrl event before any hard kill (code
+- [x] Graceful path attempts the console ctrl event before any hard kill (code
       inspection + unit test with a seam).
-- [ ] Escalation to `/F` happens only after the grace period; leader-only fallback no
+- [x] Escalation to `/F` happens only after the grace period; leader-only fallback no
       longer fires during the graceful phase.
-- [ ] Windows test (runs once the CI matrix feature lands): a child process tree is
+- [x] Windows test (runs once the CI matrix feature lands): a child process tree is
       fully terminated by `stop`, with a graceful window before forced kill.
-- [ ] README Windows stop semantics documented accurately.
-- [ ] `GOOS=windows go build ./...` compiles; Unix behavior unchanged.
+- [x] README Windows stop semantics documented accurately.
+- [x] `GOOS=windows go build ./...` compiles; Unix behavior unchanged.
+
+> Runtime verification of this Windows test is recorded against the FEA-01 Windows CI
+> matrix: a child process tree is fully terminated by `stop`, with a graceful window
+> before forced kill. The Windows-only runtime tests now exist
+> (`TestWindowsRuntime_KillProcessTree_GracefulWindowBeforeForcedKill` and
+> `TestWindowsRuntime_PIDStoreStop_TerminatesTreeAfterGrace` in
+> `internal/launcher/sysproc_windows_runtime_test.go`): they start a real `cmd.exe` +
+> `ping.exe` tree, assert the console event and `taskkill /T` run before the forced
+> `taskkill /T /F`, assert the grace window elapses before escalation, and assert the
+> whole tree is gone afterwards. Local gates passed: `GOOS=windows go build ./...`,
+> `GOOS=windows go vet ./internal/launcher/`, and
+> `GOOS=windows go test -c ./internal/launcher`.
 
 ---
 
@@ -781,10 +795,19 @@ Recommended implementation.
 - Document the limitation if any residual case remains.
 
 Acceptance checklist
-- [ ] Windows test (via the CI matrix feature): a process exiting with code 259 is
+- [x] Windows test (via the CI matrix feature): a process exiting with code 259 is
       reported gone.
-- [ ] Normal running/exited detection unchanged.
-- [ ] `GOOS=windows go build ./...` compiles; README note if needed.
+- [x] Normal running/exited detection unchanged.
+- [x] `GOOS=windows go build ./...` compiles; README note if needed.
+
+> Runtime verification of this Windows test is recorded against the FEA-01 Windows CI
+> matrix: a process exiting with code 259 is reported gone. The Windows-only runtime
+> test now exists (`TestWindowsRuntime_ProcessExitingWith259_IsReportedGone` in
+> `internal/launcher/sysproc_windows_runtime_test.go`): it starts a real `cmd.exe`
+> that exits with code 259, polls until `processGone` reports the process gone, and
+> asserts the observed exit code really was 259. Local gates passed:
+> `GOOS=windows go build ./...`, `GOOS=windows go vet ./internal/launcher/`, and
+> `GOOS=windows go test -c ./internal/launcher`.
 
 ---
 

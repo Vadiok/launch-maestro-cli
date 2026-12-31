@@ -95,6 +95,44 @@ const (
 	identityUnverifiable
 )
 
+// LivenessState reports the liveness of a tracked process entry, derived
+// from the identity state of the entry.
+type LivenessState int
+
+const (
+	// LivenessTracked means the tracked process is running and its
+	// identity is confirmed.
+	LivenessTracked LivenessState = iota
+	// LivenessUnverifiable means the tracked process exists, but its
+	// identity could not be confirmed.
+	LivenessUnverifiable
+	// LivenessGone means the tracked process is gone.
+	LivenessGone
+	// LivenessReused means the tracked process's identifier was reused
+	// by an unrelated process.
+	LivenessReused
+	// LivenessNotTracked means no entry is tracked for the name.
+	LivenessNotTracked
+)
+
+// String returns the name of the liveness state.
+func (l LivenessState) String() string {
+	switch l {
+	case LivenessTracked:
+		return "tracked-running"
+	case LivenessUnverifiable:
+		return "unverifiable"
+	case LivenessGone:
+		return "gone"
+	case LivenessReused:
+		return "reused"
+	case LivenessNotTracked:
+		return "not-tracked"
+	default:
+		return "unknown"
+	}
+}
+
 // IsProcessRunning reports whether the process with pid exists and is not a
 // zombie. A pid less than or equal to zero is not running. A process owned
 // by another user counts as running.
@@ -116,29 +154,35 @@ type PIDStore struct {
 	// were written in the meantime.
 	fileMu sync.Mutex
 	path   string
-	// lockPath is the file that carries the advisory lock between the
-	// invocations of the tool. It is a separate file, because the tracking
-	// file is replaced by a rename and a lock on it would belong to the
-	// file that was replaced.
+	// lockPath is the file that carries the short advisory lock used by
+	// update() and the other read-modify-write paths of the store. It is a
+	// separate file, because the tracking file is replaced by a rename and
+	// a lock on it would belong to the file that was replaced.
 	lockPath string
-	data     map[string]trackedProcess
+	// launchLockPath is the file that carries the launch lock, acquired
+	// by Lock and held by the caller across the launch guard.
+	launchLockPath string
+	data           map[string]trackedProcess
 	// launchLockMu serializes Lock/Unlock calls so concurrent goroutines
 	// in the same process do not race on the launch lock file.
 	launchLockMu sync.Mutex
-	// launchLockFile holds the advisory lock file for cross-process launch
-	// serialization. It reuses the same lock file as update() (s.lockPath)
-	// so that a single inter-process lock protects both the launch check and
-	// the read-modify-write cycles (BUG-05, T072). launchLockHeld records
-	// whether Lock() currently holds the lock, so that update() can skip
-	// re-acquiring it and avoid a self-deadlock.
+	// launchLockFile holds the advisory lock file of the launch lock
+	// acquired by Lock. It is nil when the launch lock is not held.
 	launchLockFile *os.File
-	launchLockHeld bool
+	// lockFile is the function used to acquire advisory file locks. It is
+	// injectable for tests; the default is the platform acquireFileLock.
+	lockFile func(ctx context.Context, path string) (*os.File, error)
 	// stopGrace is how long stop waits for a process to exit after SIGTERM
 	// before escalating to SIGKILL.
 	stopGrace time.Duration
 	// recheckStartTime re-reads the start time of a process before a raw
 	// process-group signal, so a reused PID is never signaled.
 	recheckStartTime func(pid int) (uint64, bool)
+	// groupAlive reports whether the process with the given PID is the
+	// leader of a live process group. It is used to determine if the
+	// tracked process group is still alive during the stop wait path.
+	// The default is the platform processGroupAlive function.
+	groupAlive func(pid int) bool
 }
 
 // PIDStoreOption configures a PIDStore.
@@ -162,6 +206,15 @@ func WithStartTimeRecheck(recheck func(pid int) (uint64, bool)) PIDStoreOption {
 	}
 }
 
+// WithGroupAlive sets the function used to check whether a process is the
+// leader of a live process group. Tests use it to simulate group liveness
+// behavior deterministically, such as a group that survives even SIGKILL.
+func WithGroupAlive(alive func(pid int) bool) PIDStoreOption {
+	return func(s *PIDStore) {
+		s.groupAlive = alive
+	}
+}
+
 // NewPIDStore creates a PIDStore backed by the given file. The store is
 // not populated until Load is called.
 func NewPIDStore(path string, log *slog.Logger, opts ...PIDStoreOption) *PIDStore {
@@ -169,9 +222,12 @@ func NewPIDStore(path string, log *slog.Logger, opts ...PIDStoreOption) *PIDStor
 		log:              log,
 		path:             path,
 		lockPath:         path + ".lock",
+		launchLockPath:   path + ".launch.lock",
 		data:             make(map[string]trackedProcess),
 		stopGrace:        defaultStopGracePeriod,
 		recheckStartTime: processStartTime,
+		groupAlive:       processGroupAlive,
+		lockFile:         acquireFileLock,
 	}
 	for _, opt := range opts {
 		opt(store)
@@ -180,24 +236,35 @@ func NewPIDStore(path string, log *slog.Logger, opts ...PIDStoreOption) *PIDStor
 	return store
 }
 
-// Lock acquires an advisory lock on the store's lock file (the same lock
-// used by update()), serializing launch checks across processes. Reusing the
-// same lock file as update() means a single inter-process lock protects both
-// the check-then-launch and the read-modify-write cycles (BUG-05, T072).
-// The caller must call Unlock when done. While Lock is held, update() skips
-// re-acquiring the lock to avoid a self-deadlock.
-func (s *PIDStore) Lock() error {
+// Lock acquires the launch lock on the store's launch lock file
+// (<store>.launch.lock), so that the check-then-launch of the launch
+// guard is serialized across processes. The caller must call Unlock when
+// done.
+//
+// When the advisory locking is unavailable (errFileLockUnavailable), a
+// loud warning naming the lock path is logged and Lock returns nil: the
+// launch proceeds without the lock, with the caveat that concurrent
+// invocations may race.
+func (s *PIDStore) Lock(ctx context.Context) error {
 	s.launchLockMu.Lock()
 	defer s.launchLockMu.Unlock()
 
-	if s.launchLockFile == nil {
-		f, lockErr := acquireFileLock(s.lockPath)
-		if lockErr != nil {
-			return fmt.Errorf("acquire launch lock: %w", lockErr)
-		}
-		s.launchLockFile = f
+	if s.launchLockFile != nil {
+		return nil
 	}
-	s.launchLockHeld = true
+
+	file, err := s.lockFile(ctx, s.launchLockPath)
+	if err != nil {
+		if errors.Is(err, errFileLockUnavailable) {
+			s.log.Warn("cannot lock the launch lock, concurrent invocations may race",
+				"path", s.launchLockPath, "error", err)
+
+			return nil
+		}
+
+		return fmt.Errorf("acquire launch lock: %w", err)
+	}
+	s.launchLockFile = file
 
 	return nil
 }
@@ -210,13 +277,11 @@ func (s *PIDStore) Unlock() error {
 	if s.launchLockFile != nil {
 		if err := releaseFileLock(s.launchLockFile); err != nil {
 			s.launchLockFile = nil
-			s.launchLockHeld = false
 
 			return fmt.Errorf("release launch lock: %w", err)
 		}
 		s.launchLockFile = nil
 	}
-	s.launchLockHeld = false
 
 	return nil
 }
@@ -356,15 +421,11 @@ func (s *PIDStore) mergeData(data map[string]trackedProcess) {
 	}
 }
 
-// Put records the pid of the process launched under name and persists it.
-// The start time of the process is recorded as well, so that a PID reused
-// by an unrelated process is not terminated later on.
-func (s *PIDStore) Put(name string, pid int) {
-	entry := trackedProcess{PID: pid}
-	if startTime, ok := processStartTime(pid); ok {
-		entry.StartTime = startTime
-	}
-
+// Put records the tracked process entry under name and persists it. The
+// entry is stored as given: the caller captures the launch-time identity
+// snapshot and passes it unchanged, so the stored start time is not
+// re-read.
+func (s *PIDStore) Put(name string, entry trackedProcess) {
 	err := s.update(func(data map[string]trackedProcess) {
 		data[name] = entry
 	})
@@ -382,24 +443,36 @@ func (s *PIDStore) Get(name string) (int, bool) {
 	return entry.PID, ok
 }
 
-// Delete removes name from the store and persists the change. A failure to
-// persist the change is logged, because the caller cannot handle it.
-func (s *PIDStore) Delete(name string) {
-	// Get the current entry to use as the snapshot for the conditional delete
+// Delete removes name from the store only when the entry still identifies
+// the same process as the given snapshot. A failure to persist the change
+// is logged, because the caller cannot handle it.
+func (s *PIDStore) Delete(name string, entry trackedProcess) {
+	removed, err := s.removeIfSame(name, entry)
+	switch {
+	case err != nil:
+		s.log.Warn("failed to persist pid store", "path", s.path, "error", err)
+	case !removed:
+		s.log.Info("the entry was replaced by another invocation, keeping the new entry",
+			"name", name, "pid", entry.PID)
+	}
+}
+
+// PruneNotRunning removes the entry for name when its liveness state is
+// gone or reused, so that entries for processes that are no longer
+// running or whose identifier was reused do not pile up. Entries whose
+// identity cannot be verified are kept, because the process may still
+// be alive.
+func (s *PIDStore) PruneNotRunning(name string) {
 	s.mu.Lock()
 	entry, ok := s.data[name]
 	s.mu.Unlock()
-
 	if !ok {
 		return
 	}
 
-	removed, err := s.remove(name, entry)
-	if err != nil {
-		s.log.Warn("failed to persist pid store", "path", s.path, "error", err)
-	} else if !removed {
-		s.log.Info("the entry was replaced by another invocation, keeping the new entry",
-			"name", name, "pid", entry.PID)
+	state := stateOfEntry(entry)
+	if state == LivenessGone || state == LivenessReused {
+		s.removeTracked(name, entry)
 	}
 }
 
@@ -429,7 +502,8 @@ func (s *PIDStore) Running() map[string]int {
 
 	running := make(map[string]int)
 	for name, entry := range entries {
-		if identityStateOf(entry) == identityTracked {
+		state := identityStateOf(entry)
+		if state == identityTracked || state == identityUnverifiable {
 			running[name] = entry.PID
 		}
 	}
@@ -446,7 +520,36 @@ func (s *PIDStore) IsRunning(name string) bool {
 		return false
 	}
 
-	return identityStateOf(entry) == identityTracked
+	state := identityStateOf(entry)
+
+	return state == identityTracked || state == identityUnverifiable
+}
+
+// State returns the liveness state of the tracked process under name. It
+// returns LivenessNotTracked when no entry is tracked under name.
+func (s *PIDStore) State(name string) LivenessState {
+	s.mu.Lock()
+	entry, ok := s.data[name]
+	s.mu.Unlock()
+	if !ok {
+		return LivenessNotTracked
+	}
+
+	return stateOfEntry(entry)
+}
+
+// States returns the liveness state of every tracked process, keyed by
+// command name.
+func (s *PIDStore) States() map[string]LivenessState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	states := make(map[string]LivenessState, len(s.data))
+	for name, entry := range s.data {
+		states[name] = stateOfEntry(entry)
+	}
+
+	return states
 }
 
 // confirmIdentity compares the tracked process with the process that
@@ -515,6 +618,23 @@ func identityStateOf(entry trackedProcess) identityState {
 	return state
 }
 
+// stateOfEntry maps the identity state of a tracked process entry to the
+// liveness state used for status and launch decisions.
+func stateOfEntry(entry trackedProcess) LivenessState {
+	switch identityStateOf(entry) {
+	case identityTracked:
+		return LivenessTracked
+	case identityUnverifiable:
+		return LivenessUnverifiable
+	case identityGone:
+		return LivenessGone
+	case identityReused:
+		return LivenessReused
+	}
+
+	return LivenessNotTracked
+}
+
 // update applies the given change to the tracked processes and persists the
 // result.
 //
@@ -529,27 +649,16 @@ func (s *PIDStore) update(change func(data map[string]trackedProcess)) error {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
-	// If the launch lock is already held (by Lock()), this process already
-	// holds s.lockPath, so re-acquiring it would deadlock. Skip the lock
-	// acquisition in that case (T072).
-	s.launchLockMu.Lock()
-	lockHeld := s.launchLockHeld
-	s.launchLockMu.Unlock()
-
-	var lock *os.File
-	if !lockHeld {
-		var err error
-		lock, err = acquireFileLock(s.lockPath)
-		if err != nil {
-			s.log.Warn("cannot lock the pid store, concurrent invocations may lose entries",
-				"path", s.path, "error", err)
-		} else {
-			defer func() {
-				if unlockErr := releaseFileLock(lock); unlockErr != nil {
-					s.log.Warn("cannot release the lock of the pid store", "path", s.path, "error", unlockErr)
-				}
-			}()
-		}
+	lock, err := s.lockFile(context.Background(), s.lockPath)
+	if err != nil {
+		s.log.Warn("cannot lock the pid store, concurrent invocations may lose entries",
+			"path", s.path, "error", err)
+	} else {
+		defer func() {
+			if unlockErr := releaseFileLock(lock); unlockErr != nil {
+				s.log.Warn("cannot release the lock of the pid store", "path", s.path, "error", unlockErr)
+			}
+		}()
 	}
 
 	// The file is read again under the lock, so that the change is applied
@@ -688,15 +797,18 @@ func (s *PIDStore) remove(name string, snapshot trackedProcess) (bool, error) {
 	return removed, nil
 }
 
-// Stop stops the process tracked under name: it sends SIGTERM to the process
-// group, waits for the process to exit within the grace period, and escalates
-// to SIGKILL otherwise. The entry is removed from the store once the process
-// is gone. A PID that is owned by an unrelated process is never signaled.
+// Stop stops the process tracked under name: it confirms the identity of
+// the tracked process, sends one verified graceful group signal
+// (SIGTERM), waits for the whole tracked process group to disappear
+// within the stop grace period, and escalates to a verified forced
+// group signal (SIGKILL) only after the grace period. The entry is
+// removed from the store only when it still identifies the tracked
+// instance.
 //
-// A process whose identity cannot be verified is not signaled either, unless
-// the caller asks for it explicitly with StopOptions.AllowUnverified. The
-// result reports whether the process was stopped, so that a process that was
-// left untouched is not reported as stopped.
+// A process whose identity cannot be verified is not signaled either,
+// unless the caller asks for it explicitly with StopOptions.AllowUnverified.
+// The result reports whether the process was stopped, so that a process
+// that was left untouched is not reported as stopped.
 func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) (StopResult, error) {
 	s.mu.Lock()
 	entry, ok := s.data[name]
@@ -705,104 +817,138 @@ func (s *PIDStore) Stop(ctx context.Context, name string, opts StopOptions) (Sto
 		return StopResultLeftUntouched, fmt.Errorf("command %q: %w", name, ErrCommandNotTracked)
 	}
 
-	state, handle := confirmIdentity(entry)
-	defer handle.close()
-
-	result, proceed := s.checkIdentity(name, entry, state, opts)
+	// Step 1: confirm the identity of the tracked process.
+	//nolint:contextcheck // confirmStopEntry reaches the contextless store update path; threading it is tracked separately.
+	result, proceed := s.confirmStopEntry(name, entry, opts)
 	if !proceed {
 		return result, nil
 	}
 
-	if err := s.terminateTracked(entry, handle, opts.AllowUnverified); err != nil {
+	// Steps 2 to 4: send one verified graceful group signal,
+	// wait for the whole tracked process group to disappear,
+	// and escalate to a verified forced group signal after
+	// the grace period.
+	result, err := s.stopTrackedEntry(ctx, name, entry, opts)
+	if err != nil || (result != StopResultStopped && result != StopResultGone) {
+		return StopResultLeftUntouched, err
+	}
+
+	return result, nil
+}
+
+// confirmStopEntry performs the first step of the stop sequence: it
+// confirms the identity of the tracked entry. It removes the entry
+// when the tracked process is already gone or its identity was
+// reused, and reports whether the stop should continue with the
+// tracked entry.
+func (s *PIDStore) confirmStopEntry(name string, entry trackedProcess, opts StopOptions) (StopResult, bool) {
+	state, handle := confirmIdentity(entry)
+	defer handle.close()
+
+	switch state {
+	case identityReused:
+		// The PID was reused by an unrelated process: the tracked
+		// process is gone, and the original process group cannot
+		// exist.
+		s.removeTracked(name, entry)
+		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
+
+		return StopResultGone, false
+	case identityGone:
+		s.removeTracked(name, entry)
+		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
+
+		return StopResultGone, false
+	case identityUnverifiable:
+		if !opts.AllowUnverified {
+			s.log.Warn("cannot verify the process identity, leaving it untouched", "name", name, "pid", entry.PID)
+
+			return StopResultLeftUntouched, false
+		}
+
+		s.log.Warn("cannot be verified, stopping it anyway", "name", name, "pid", entry.PID)
+	case identityTracked:
+		// The identity of the tracked process is confirmed; the
+		// stop continues with the tracked entry.
+	}
+
+	return StopResultLeftUntouched, true
+}
+
+// stopTrackedEntry performs steps 2 to 4 of the stop sequence for a
+// tracked entry whose identity was confirmed: it sends one verified
+// graceful group signal (SIGTERM), waits for the whole tracked
+// process group to disappear within the stop grace period, and
+// escalates to a verified forced group signal (SIGKILL) only after
+// the grace period. It returns the final stop result, or a
+// LeftUntouched result with an error when the group survived the
+// forced window or the context was canceled.
+func (s *PIDStore) stopTrackedEntry(ctx context.Context, name string, entry trackedProcess, opts StopOptions) (StopResult, error) {
+	// Step 2: send one verified graceful group signal.
+	if err := s.terminateTracked(entry, opts.AllowUnverified, false); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
+			//nolint:contextcheck // removeTracked reaches the contextless store update path; threading it is tracked separately.
 			s.removeTracked(name, entry)
 			s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 
 			return StopResultGone, nil
 		}
 
+		s.log.Warn("could not signal the process group", "name", name, "pid", entry.PID, "error", err)
+
 		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, err)
 	}
+	s.log.Info("stop signal delivered", "name", name, "pid", entry.PID)
 
-	if err := s.waitForStop(ctx, entry, name, handle, opts.AllowUnverified); err != nil {
+	// Steps 3 and 4: wait for the whole tracked process group to
+	// disappear, escalating to a verified forced group signal after
+	// the grace period.
+	result, err := s.waitForStop(ctx, entry, name, opts)
+	if err != nil || (result != StopResultStopped && result != StopResultGone) {
+		if err != nil {
+			s.log.Warn("stop left the process untouched", "name", name, "pid", entry.PID, "error", err)
+		}
+
 		return StopResultLeftUntouched, err
 	}
 
-	// Use conditional delete: remove only if PID+StartTime still match
-	removed, err := s.remove(name, entry)
+	// The tracked process is confirmed gone: remove the entry only
+	// when it still identifies the tracked instance.
+	//nolint:contextcheck // removeStoppedEntry reaches the contextless store update path; threading it is tracked separately.
+	s.removeStoppedEntry(name, entry, result)
+
+	return result, nil
+}
+
+// removeStoppedEntry removes the tracked entry after a stop that
+// confirmed the tracked process is gone. The entry is removed only
+// when it still identifies the tracked instance.
+func (s *PIDStore) removeStoppedEntry(name string, entry trackedProcess, result StopResult) {
+	removed, rmErr := s.remove(name, entry)
 	switch {
-	case err != nil:
-		s.log.Warn("failed to persist pid store", "path", s.path, "error", err)
+	case rmErr != nil:
+		s.log.Warn("failed to persist pid store", "path", s.path, "error", rmErr)
 	case !removed:
 		s.log.Info("the tracked entry was replaced by another invocation, keeping the new entry",
 			"name", name, "pid", entry.PID)
+	case result == StopResultGone:
+		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
 	default:
 		s.log.Info("process stopped", "name", name, "pid", entry.PID)
 	}
-
-	return StopResultStopped, nil
 }
 
-// checkIdentity inspects the identity of the tracked process and returns the
-// outcome of the stop request together with the decision whether the process
-// may be signaled. A process whose identifier was reused by an unrelated
-// process is never signaled, and neither is a process whose identity cannot be
-// verified, unless the caller asks for it with StopOptions.AllowUnverified.
-func (s *PIDStore) checkIdentity(
-	name string,
-	entry trackedProcess,
-	state identityState,
-	opts StopOptions,
-) (StopResult, bool) {
-	switch state {
-	case identityReused:
-		// The PID was reused by an unrelated process: signaling it would
-		// terminate a process that was never launched by launch-maestro.
-		s.removeTracked(name, entry)
-		s.log.Warn("pid reused by another process, leaving it untouched", "name", name, "pid", entry.PID)
-
-		return StopResultLeftUntouched, false
-	case identityUnverifiable:
-		if !opts.AllowUnverified {
-			// The identity of the process cannot be confirmed, so the
-			// process is left alone and the entry stays in the store.
-			s.log.Warn("cannot verify the process identity, leaving it untouched", "name", name, "pid", entry.PID)
-
-			return StopResultLeftUntouched, false
-		}
-		s.log.Warn("cannot be verified, stopping it anyway", "name", name, "pid", entry.PID)
-
-		return StopResultStopped, true
-	case identityGone:
-		s.removeTracked(name, entry)
-		s.log.Info("process already stopped", "name", name, "pid", entry.PID)
-
-		return StopResultGone, false
-	case identityTracked:
-	}
-
-	return StopResultStopped, true
-}
-
-// terminateTracked sends the termination signal to the tracked process and
-// to its process group, so that the children are stopped as well.
+// terminateTracked sends the termination signal to the tracked process
+// group, so that the children are stopped as well. The signal is the
+// group signal for force: SIGTERM when force is false, SIGKILL when
+// force is true.
 //
-// The tracked process is signaled through the handle that pins its instance,
-// so that a process that took over the identifier cannot receive the signal.
-// The process group is signaled by raw pid, so its identity is re-verified
-// first: a PID that was taken over by an unrelated process must never
-// receive the group signal.
-func (s *PIDStore) terminateTracked(entry trackedProcess, handle processHandle, allowUnverified bool) error {
-	if handle.ok {
-		// Signal the pinned instance through its handle, so that a process
-		// that took over the identifier cannot receive the signal.
-		_ = handle.signalTermination()
-	}
-
-	// The process group is signaled by raw pid, so re-verify the identity
-	// immediately before the signal.
-	return signalGroupAfterVerify(entry, allowUnverified, s.recheckStartTime, func(pid int) error {
-		return killProcessGroupWithWatchdog(pid, false)
+// The process group is signaled by raw pid, so its identity is
+// re-verified first: a PID that was taken over by an unrelated
+// process must never receive the group signal.
+func (s *PIDStore) terminateTracked(entry trackedProcess, allowUnverified, force bool) error {
+	return signalGroupAfterVerify(entry, allowUnverified, s.recheckStartTime, s.groupAlive, func(pid int) error {
+		return killProcessGroupWithWatchdog(pid, force)
 	})
 }
 
@@ -823,6 +969,7 @@ func signalGroupAfterVerify(
 	entry trackedProcess,
 	allowUnverified bool,
 	recheckStartTime func(pid int) (uint64, bool),
+	groupAlive func(pid int) bool,
 	sig func(int) error,
 ) error {
 	startTime, ok := recheckStartTime(entry.PID)
@@ -834,7 +981,7 @@ func signalGroupAfterVerify(
 
 			return errGroupIdentityUnverified
 		}
-		if processGroupAlive(entry.PID) {
+		if groupAlive(entry.PID) {
 			return sig(entry.PID)
 		}
 
@@ -871,34 +1018,124 @@ func logGroupSignalOutcome(log *slog.Logger, entry trackedProcess, err error) {
 	}
 }
 
-// waitForStop waits for the terminated process to exit and escalates to
-// SIGKILL when it does not stop within the grace period.
-func (s *PIDStore) waitForStop(ctx context.Context, entry trackedProcess, name string, handle processHandle, allowUnverified bool) error {
-	if err := s.waitUntilExit(ctx, entry.PID, s.stopGrace); err != nil {
-		if !errors.Is(err, errStopGraceExpired) {
-			return err
-		}
+// waitForStop waits for the tracked process group to disappear. It
+// escalates to a verified forced group signal after the grace period.
+// It returns StopResultStopped when the whole tracked group is
+// confirmed gone, StopResultGone when the tracked identity was
+// reused (no forced signal is sent), or StopResultLeftUntouched
+// with an error when the group survived the forced window, or the
+// context was canceled.
+func (s *PIDStore) waitForStop(ctx context.Context, entry trackedProcess, name string, opts StopOptions) (StopResult, error) {
+	// Step 3: wait for the whole tracked process group to disappear
+	// within the grace period.
+	complete, reused, err := s.waitForStopPhase(ctx, entry)
+	if err != nil {
+		return StopResultLeftUntouched, err
+	}
+	if reused {
+		// The tracked identity was reused: the tracked process
+		// is gone and the original process group cannot exist.
+		return StopResultGone, nil
+	}
+	if complete {
+		return StopResultStopped, nil
+	}
 
-		// Grace period expired: force kill the pinned instance through its
-		// handle (pidfd on Linux) first, so that a process that took over
-		// the identifier cannot receive the kill.
-		handle.forceTermination()
+	// Step 4: the grace period expired. Re-verify the identity
+	// before the forced group signal.
+	if identityStateOf(entry) == identityReused {
+		return StopResultGone, nil
+	}
 
-		// Then signal the process group by raw pid, after re-verifying the
-		// identity: the tracked process exited and the PID may have been
-		// reused by an unrelated process.
-		if err := signalGroupAfterVerify(entry, allowUnverified, s.recheckStartTime, func(pid int) error {
-			return killProcessGroupWithWatchdog(pid, true)
-		}); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return fmt.Errorf("kill command %q (pid %d): %w", name, entry.PID, err)
-		}
+	s.log.Info("stop grace period expired, escalating to a forced group signal", "name", name, "pid", entry.PID)
 
-		if err := s.waitUntilExit(ctx, entry.PID, s.stopGrace); err != nil {
-			return fmt.Errorf("command %q (pid %d) did not stop: %w", name, entry.PID, err)
+	// Send the forced group signal (SIGKILL) to the process group.
+	sigErr := s.terminateTracked(entry, opts.AllowUnverified, true)
+	if sigErr != nil {
+		return s.forcedSignalFailure(name, entry, sigErr)
+	}
+
+	// Wait a bounded forced window for the process group to disappear.
+	complete, reused, err = s.waitForStopPhase(ctx, entry)
+	if err != nil {
+		return StopResultLeftUntouched, err
+	}
+	if reused {
+		return StopResultGone, nil
+	}
+	if !complete {
+		// The process group survived the forced window.
+		s.log.Warn("the process group survived the forced window", "name", name, "pid", entry.PID)
+
+		return StopResultLeftUntouched, fmt.Errorf("%w: command %q (pid %d) still has live processes", errStopGraceExpired, name, entry.PID)
+	}
+
+	return StopResultStopped, nil
+}
+
+// forcedSignalFailure reports the outcome of a failed forced group signal.
+//
+// A group that is already gone is reported as stopped. A reused identity
+// means the tracked instance is gone: StopResultGone is reported and the
+// caller removes the snapshot entry once, because the reused PID and its
+// group must never receive the signal (BUG-04). Any other error leaves
+// the process untouched and is reported as an error.
+func (s *PIDStore) forcedSignalFailure(name string, entry trackedProcess, sigErr error) (StopResult, error) {
+	switch {
+	case errors.Is(sigErr, os.ErrProcessDone):
+		// The process group is already gone.
+		return StopResultStopped, nil
+
+	case errors.Is(sigErr, errGroupIdentityReused):
+		// The tracked process's PID was reused (start time changed) even
+		// after the forced group signal. The tracked instance is treated
+		// as gone and StopResultGone is reported: the caller removes the
+		// snapshot entry once, so no second store write happens here. This
+		// avoids reporting a false LeftUntouched when the original process
+		// was stopped but its PID was quickly reused.
+		s.log.Info("process group terminated but PID was reused", "name", name, "pid", entry.PID)
+
+		return StopResultGone, nil
+
+	default:
+		s.log.Warn("could not signal the forced process group", "name", name, "pid", entry.PID, "error", sigErr)
+
+		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, sigErr)
+	}
+}
+
+// waitForStopPhase waits for the tracked process to become complete:
+// the tracked identity was reused, or the whole tracked process group
+// is gone. It returns when the completion is observed, when the
+// context is canceled, or when the stop grace period expires.
+func (s *PIDStore) waitForStopPhase(ctx context.Context, entry trackedProcess) (bool, bool, error) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(s.stopGrace)
+	defer timer.Stop()
+
+	for !stopComplete(entry, s.groupAlive) {
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-timer.C:
+			return false, false, nil
+		case <-tick.C:
 		}
 	}
 
-	return nil
+	return true, identityStateOf(entry) == identityReused, nil
+}
+
+// stopComplete reports whether the tracked process is complete for
+// stopping: the tracked identity was reused, or the whole tracked
+// process group is gone.
+func stopComplete(entry trackedProcess, groupAlive func(pid int) bool) bool {
+	if identityStateOf(entry) == identityReused {
+		return true
+	}
+
+	return !groupAlive(entry.PID)
 }
 
 // StopAllReport summarizes the outcome of stopping all tracked processes.
@@ -931,17 +1168,30 @@ func (s *PIDStore) StopAll(ctx context.Context, opts StopOptions) (StopAllReport
 
 	sort.Strings(names)
 
-	return s.stopAll(ctx, names, opts)
+	report, _, err := s.stopAll(ctx, names, opts)
+	if err != nil {
+		return report, err
+	}
+
+	return report, nil
+}
+
+// stopOutcome pairs the result of a stop with the name of the command.
+type stopOutcome struct {
+	name   string
+	result StopResult
 }
 
 // stopAll stops the given processes in parallel and returns all errors
-// combined. A StopAllReport reports how many processes were stopped, already
-// gone, or left untouched. At most maxStopConcurrency processes are stopped
-// at the same time.
-func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions) (StopAllReport, error) {
+// combined. A StopAllReport reports how many processes were stopped,
+// already gone, or left untouched. At most maxStopConcurrency processes
+// are stopped at the same time.
+// The per-name results are returned as well, so that callers can tell
+// stopped/gone names from left-untouched ones.
+func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions) (StopAllReport, map[string]StopResult, error) {
 	var waitGroup sync.WaitGroup
 	errCh := make(chan error, len(names))
-	resultCh := make(chan StopResult, len(names))
+	outcomeCh := make(chan stopOutcome, len(names))
 	semaphore := make(chan struct{}, maxStopConcurrency)
 
 	for _, name := range names {
@@ -956,22 +1206,24 @@ func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions
 			if err != nil {
 				errCh <- fmt.Errorf("stop %q: %w", name, err)
 			}
-			resultCh <- result
+			outcomeCh <- stopOutcome{name: name, result: result}
 		}(name)
 	}
 
 	waitGroup.Wait()
 	close(errCh)
-	close(resultCh)
+	close(outcomeCh)
 
 	var errs []error
 	for err := range errCh {
 		errs = append(errs, err)
 	}
 
+	results := make(map[string]StopResult, len(names))
 	var report StopAllReport
-	for result := range resultCh {
-		switch result {
+	for outcome := range outcomeCh {
+		results[outcome.name] = outcome.result
+		switch outcome.result {
 		case StopResultStopped:
 			report.Stopped++
 		case StopResultGone:
@@ -981,28 +1233,5 @@ func (s *PIDStore) stopAll(ctx context.Context, names []string, opts StopOptions
 		}
 	}
 
-	return report, errors.Join(errs...)
-}
-
-// waitUntilExit waits for the process with pid to exit, returning nil once
-// it is gone. It returns errStopGraceExpired if the process is still
-// running after grace, or ctx.Err() if the context is canceled first.
-func (s *PIDStore) waitUntilExit(ctx context.Context, pid int, grace time.Duration) error {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return errStopGraceExpired
-		case <-tick.C:
-			if processGone(pid) {
-				return nil
-			}
-		}
-	}
+	return report, results, errors.Join(errs...)
 }

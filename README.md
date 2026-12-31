@@ -96,10 +96,22 @@ If neither is provided, `./launch-maestro.yaml` is used.
 
 A configuration whose processes are still running is not launched a second
 time, because that would overwrite the PID file and orphan the running
-processes. The launch is refused with a hint to stop the processes first:
+processes. The launch is refused with a hint to stop the processes first.
+A command that is tracked (its identity was confirmed) or that is
+unverifiable but still alive blocks the launch; the refusal names the
+commands and gives hints: `stop-all`, followed by one hint per command
+(`stop <name>` for a tracked command, `stop <name>
+--force-unverified` for an unverifiable one). Commands that are verified
+gone or whose PID was reused do not block.
 
 ```bash
 launch-maestro-cli -config config.yaml stop-all
+```
+
+For example, with a tracked command `api` still running, the refusal message is:
+
+```text
+Error: error running commands: commands are already running: api; stop-all; stop api
 ```
 
 The global `-restart` flag stops the running processes of the configuration
@@ -107,6 +119,16 @@ and launches it again:
 
 ```bash
 launch-maestro-cli -config config.yaml -restart
+```
+
+`-restart` stops the tracked commands first. A command whose identity cannot
+be verified is left untouched by a restart: it is not stopped without
+`--force-unverified`. When any command is left untouched and may still be
+alive, the restart refuses the launch: the affected commands are named,
+their entries are preserved, and the invocation exits non-zero:
+
+```text
+Error: error running commands: commands are already running: legacy; stop legacy --force-unverified
 ```
 
 `-restart` is only valid for the main command (no subcommand). Using it with
@@ -150,13 +172,17 @@ runner := api.NewRunner(cfg, api.WithLogger(log))
 | `--detach` | bool | `true` | Run in background |
 | `--shell` | bool | `false` | Run via shell |
 | `--shell_path` | string | | Shell to run the command through, e.g. `/bin/bash` (only with `--shell`; without it the setting has no effect and `add` reports it) |
-| `--env` | string | | Environment variables as `KEY=VAL`, comma-separated |
+| `--env` | string | | Environment variables as `KEY=VAL`, comma-separated; items are trimmed, values are trimmed, duplicate keys use the last value, and malformed items (missing `=`, empty key, or a key containing whitespace) are rejected |
 | `-cwd` | string | | Working directory |
-| `--depends_on` | string | | Dependency names, comma-separated |
+| `--depends_on` | string | | Dependency names, comma-separated; items are trimmed and empty items are dropped |
 
 Note: unlike `depends_on`, `--args` is not comma-separated. A comma is a literal
 character; use shell-style quoting for arguments containing spaces, e.g.
 `--args '--tags "a, b" --verbose'`.
+
+The `list` command loads the configuration with `LoadRaw` and prints it as
+written: `${VAR}` placeholders are shown as written and resolved values are
+never printed.
 
 ### `remove` command flags
 
@@ -169,16 +195,38 @@ character; use shell-style quoting for arguments containing spaces, e.g.
 ### `status` command
 
 Reads the PID file (`<config>.pids.json`, written when commands are launched) and
-reports each tracked process as `running` or `stopped`. Entries for processes
-that are no longer running are removed from the PID file.
+reports each tracked process: a command whose identity was confirmed is shown
+as `running`; a command whose identity cannot be verified but whose process is
+alive is shown as `unverifiable`. The table has the columns `NAME`, `PID`,
+`STATUS`. Entries for processes that are gone or whose PID was reused are
+removed from the PID file; entries that cannot be verified are kept, because
+their process may still be alive.
 
 ### `stop` / `stop-all` commands
 
 Stop detached processes recorded in the PID file. `stop` targets one command
 by name; `stop-all` stops everything recorded for the config. The whole
 process group of a command is signaled, so its children are stopped as well.
-Processes are sent `SIGTERM` first and escalated to `SIGKILL` after a grace
-period.
+
+A stop waits for the whole process group to disappear:
+
+1. The identity of the tracked entry is confirmed using the launch-time
+   start time. A reused or already-gone identity reports the command as
+   already stopped and removes the entry; an unverifiable identity is
+   left untouched unless `--force-unverified` is given.
+2. One verified graceful group signal is delivered (on Unix: `SIGTERM`
+   to the process group; on Windows: a console control event where a
+   console is attached, then `taskkill /T` without `/F`).
+3. The tool waits for the whole process group to disappear within the
+   stop grace period (10 s by default; on Windows the process tree — the
+   leader and all of its descendants — is the unit of the wait).
+   Escalation to a verified forced
+   group signal (`SIGKILL` to the process group on Unix;
+   `taskkill /T /F` on Windows) happens only after that grace period.
+4. The command is reported as stopped only after the whole process group
+   is gone. A command that still has live processes after the forced
+   window is left untouched: an error is returned and its tracking
+   entry is kept.
 
 `stop-all` stops the commands in reverse dependency order, so a command is
 stopped before the commands it depends on. The commands of one dependency
@@ -189,22 +237,29 @@ The PID file records the start time of every process, so a PID that was
 reused by an unrelated process after the tracked one exited is never
 signaled.
 
-Which identity check the tool uses depends on the platform:
+Which identity check the tool uses, and which signals are available, depends
+on the platform:
 
-| Platform | Identity check | Residual window |
-|----------|----------------|-----------------|
-| Linux | The process instance is pinned with a `pidfd` and signaled through it; the start time must match as well; the process group is then signaled by raw PID after identity re-verification | The tracked instance is protected by the handle, but the group signal is sent by raw PID after re-verification: a PID reused between re-verification and the `kill` call can receive the group signal |
-| Windows | The process is pinned with a process handle and terminated through it; the creation time must match as well; the process group is then signaled by raw PID after identity re-verification | The tracked instance is protected by the handle, but the group signal is sent by raw PID after re-verification: a PID reused between re-verification and the `kill` call can receive the group signal |
-| macOS, other platforms | The start time is compared again immediately before the signal | The PID can be reused between that comparison and the signal, so an unrelated process can be signaled in that window; the window is the time of one `kill` call |
+| Platform | Identity check | Group liveness | Graceful signal | Forced escalation | Notes |
+|----------|----------------|----------------|-----------------|-------------------|-------|
+| Linux | start time of the process instance (via `/proc`), pinned with a pidfd handle; the start time must match | the whole process group (`kill(-pgid, 0)`) | verified group `SIGTERM` | verified group `SIGKILL` after the grace period | exact identity and group liveness; no raw-PID fallback |
+| macOS | start time via `sysctl`; no pidfd | the whole process group | verified group `SIGTERM` | verified group `SIGKILL` after the grace period | same as Linux |
+| Other Unix | start time unavailable | the whole process group | verified only for tracked entries; launch-time termination of the tool's own commands uses the unverified fallback with a one-time warning | verified group `SIGKILL` after the grace period | reduced identity guarantee; stop of an unverifiable entry requires `--force-unverified` |
+| Windows | creation time via `GetProcessTimes`; liveness via the process handle (exit code 259 is disambiguated with `WaitForSingleObject` / `GetProcessTimes`) | the whole process tree: the leader or any descendant, via a toolhelp process snapshot | console control event (`CTRL_BREAK_EVENT`) where a console is attached, then `taskkill /T` without `/F`; no leader-only forced kill during the grace period | `taskkill /T /F` after the grace period | a detached process (`DETACHED_PROCESS`) has no console, so the graceful phase is best effort and the forced whole-tree termination after the grace period is the guarantee |
 
-Where a pinned handle cannot be opened — for example when the process does
-not belong to the user — the start-time comparison is the only protection,
-the same as on the platforms that have no handle.
+There is no raw-PID fallback: when the process group no longer exists, the
+command is reported as already stopped, and a PID that was reused by an
+unrelated process is never signaled. Where a pinned handle cannot be opened
+— for example when the process does not belong to the user — the
+start-time comparison is the only protection, the same as on the platforms
+that have no handle.
 
 A process whose identity cannot be verified — for example an entry written by
 an older version of the tool, which carries no start time — is not signaled
 either: the warning is printed on standard error, the entry stays in the PID
-file, and the command is reported as *not* stopped. Pass `--force-unverified`
+file, and the command is reported as *not* stopped. Such an entry is shown
+as `unverifiable` by `status`, is kept by `status`, and blocks a new launch.
+Pass `--force-unverified`
 to signal it anyway:
 
 ```bash
@@ -231,6 +286,22 @@ a warning naming the file is printed on standard error, and the launch
 proceeds. The entries without a process identity are dropped, and the file
 is repaired when the tool writes it next, so reading it alone leaves it
 unchanged.
+
+### Locking
+
+The tool serializes store updates with a short advisory lock on the pid
+store update lock file, and serializes a launch (the store reload, the
+running-command check and the launch itself) with a separate launch lock
+file. The store update lock is `<store>.lock`, that is
+`<config>.pids.json.lock`; the launch lock is `<store>.launch.lock`,
+that is `<config>.pids.json.launch.lock`. The launch lock is acquired
+with a context-aware, non-blocking poll, so a canceled wait aborts
+promptly; `status`, `stop` and `stop-all` do not wait for a launch that
+spans a delay or a long attached command. When advisory locking is
+unavailable on the platform or filesystem, a warning is logged naming
+the affected path (the store update lock file for store updates, the
+launch lock file for launches), and the store update or launch
+proceeds with the caveat that concurrent invocations may race.
 
 ### `validate` command
 
@@ -405,6 +476,14 @@ The forms resolve as follows:
    set to an empty value.
 5. `$$` is a literal dollar sign and is not expanded.
 
+Environment placeholders are expanded exactly once when the configuration
+is loaded or when the runner accepts a programmatically constructed
+configuration: `api.LoadConfig` expands and `api.LoadConfigRaw` keeps the
+placeholders; `api.NewRunner` applies the same defaults (detach: true,
+health-check interval 1 s / timeout 10 s) and expands raw placeholders
+exactly once, so an already expanded configuration is not expanded a
+second time.
+
 A file with several YAML documents is rejected: the configuration must be a
 single document. Every second document is rejected, also when it is empty or
 holds no commands at all. A `---` separator as the final line of the file is
@@ -488,7 +567,7 @@ In this example:
 |------|---------|
 | `0` | The invocation did what it was asked to do: every command was started, every requested process was stopped (or was already gone, or was deliberately left untouched), a `stop` of an untracked command reported a warning, or `-version` printed the version |
 | `1` | An error was printed on standard error: an invalid or refused configuration, a command that failed to start or failed its health check, or the run was interrupted (`SIGINT` or `SIGTERM`) |
-| `2` | A usage error: `-restart` used with a subcommand, an unknown subcommand, or a flag parsing error |
+| `2` | A usage error: an unknown flag, a missing flag value, an invalid boolean, an unknown subcommand, `-restart` used with a subcommand, a missing required flag, or a malformed environment key. Usage errors are classified by type, not by message text, so an operational error whose message resembles a usage error exits with status 1 |
 
 An interrupted run (`SIGINT` or `SIGTERM`) starts no further process: every
 command that was not started is named in the error and in a structured log

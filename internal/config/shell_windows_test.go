@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // shellHelperEnv names the environment variable that carries the expected
@@ -19,57 +21,32 @@ import (
 // test only, so the helper skips when it is absent.
 const shellHelperEnv = "LAUNCH_MAESTRO_SHELL_HELPER"
 
-var (
-	shell32                = syscall.NewLazyDLL("shell32.dll")
-	procCommandLineToArgvW = shell32.NewProc("CommandLineToArgvW")
-	kernel32               = syscall.NewLazyDLL("kernel32.dll")
-	procLocalFree          = kernel32.NewProc("LocalFree")
-)
-
 // decodePayload returns the arguments that CommandLineToArgvW reads from the
 // payload, the way a program started through cmd.exe reads them.
 func decodePayload(t *testing.T, payload string) []string {
 	t.Helper()
 
-	line, err := syscall.UTF16PtrFromString(payload)
+	line, err := windows.UTF16PtrFromString(payload)
 	if err != nil {
 		t.Fatalf("UTF16PtrFromString(%q): %v", payload, err)
 	}
 
 	var count int32
-	argv, _, callErr := procCommandLineToArgvW.Call(
-		uintptr(unsafe.Pointer(line)),
-		uintptr(unsafe.Pointer(&count)),
-	)
-	if argv == 0 {
-		t.Fatalf("CommandLineToArgvW(%q): %v", payload, callErr)
+	argv, err := windows.CommandLineToArgv(line, &count)
+	if err != nil {
+		t.Fatalf("CommandLineToArgv(%q): %v", payload, err)
 	}
-	defer procLocalFree.Call(argv)
+	// CommandLineToArgv allocates the argument array with LocalAlloc, so it
+	// is released once the strings are copied out. The handle value is never
+	// converted back to an unsafe.Pointer.
+	_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(argv)))
 
-	//nolint:govet // CommandLineToArgvW returns the address of the array; the
-	// array is only read here and freed with LocalFree.
-	pointers := unsafe.Slice((**uint16)(unsafe.Pointer(argv)), int(count))
 	result := make([]string, 0, int(count))
-	for _, pointer := range pointers {
-		result = append(result, utf16PtrToString(pointer))
+	for _, argument := range argv[:count] {
+		result = append(result, windows.UTF16ToString(argument[:]))
 	}
 
 	return result
-}
-
-// utf16PtrToString returns the string that a NUL-terminated UTF-16 pointer
-// points to.
-func utf16PtrToString(pointer *uint16) string {
-	if pointer == nil {
-		return ""
-	}
-
-	length := 0
-	for *(*uint16)(unsafe.Add(unsafe.Pointer(pointer), uintptr(length)*unsafe.Sizeof(*pointer))) != 0 {
-		length++
-	}
-
-	return syscall.UTF16ToString(unsafe.Slice(pointer, length))
 }
 
 // TestPayloadIsDecodedByCommandLineToArgvW checks that the program started

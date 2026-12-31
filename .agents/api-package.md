@@ -7,10 +7,20 @@ Public Go API for external libraries (e.g., Wails GUI).
 - `api.Command` — alias for `config.Command`
 - `api.HealthCheck` — alias for `config.HealthCheck` (readiness probe of a command)
 - `api.StringOrList`, `api.DelaySeconds`, `api.TimeoutSeconds` — aliases for the matching config types
-- `api.Runner` — launches commands from config
+- `api.Runner` — launches commands from config; reusable across runs
 - `api.LoadConfig(path)` — load YAML config (expands env vars, applies defaults)
 - `api.LoadConfigRaw(path)` — load YAML config for editing (keeps `${VAR}` placeholders)
 - `api.SaveConfig(cfg, path)` — save config
+
+## Runner defaults and env expansion
+`api.NewRunner` copies the given configuration and prepares it: the same
+defaults as file-loaded configurations are applied (`detach: true`,
+`health_check.interval` 1 s, `health_check.timeout` 10 s), and raw
+environment placeholders are expanded exactly once using the same
+expander as `config.Load`. A configuration that was already expanded
+(`api.LoadConfig` output, or one whose `envResolved` is set) is not
+expanded a second time. An expansion error is returned by `Run` before
+anything is launched.
 
 ## Editing a configuration
 Use the raw load, so that the `${VAR}` placeholders of the file are kept and
@@ -31,6 +41,14 @@ runner := api.NewRunner(cfg)
 err := runner.Run(ctx)
 ```
 
+The runner enforces the shared launch guard: the store lock is acquired,
+the PID store is reloaded, the tracked and unverifiable commands are
+checked, and a second launch is refused with a typed error. The refusal
+is re-exported: `api.ErrCommandsAlreadyRunning` (sentinel) and
+`api.RunningCommandsError` (typed, carries the command names and
+hints). The runner is reusable: per-run state (skipped commands, failed
+commands, tracked PIDs) is reset at the start of every `Run`.
+
 ## Stopping processes
 
 ```go
@@ -46,6 +64,25 @@ and is dropped in the second. `StopUnverified` is the explicit override and
 logs a loud warning before the signal. Stopping a command that is not tracked
 returns an error wrapping `launcher.ErrCommandNotTracked`, which the CLI
 reports as a warning instead.
+
+A stop signals the whole tracked process group, waits for the whole
+group to disappear within the stop grace period (10 s by default), and
+escalates to a forced group signal only after that grace period. A stop
+returns success only after the whole process group is gone. A command
+that still has live processes after the forced window is left untouched,
+its entry is kept, and the stop returns an error. There is no raw-PID
+fallback: a reused PID is never signaled.
+
+## Platform guarantees
+Identity verification and stop semantics follow the platform policy:
+Linux and macOS compare process start times; other Unix platforms have
+no start-time support, so launch-time termination of the tool's own
+commands uses the unverified fallback with a one-time warning, and a
+stop of an unverifiable entry requires the explicit override. Windows
+detached processes have no console, so their graceful phase is best
+effort; forced whole-tree termination after the grace period is the
+guarantee. See `.agents/process-management.md` and the platform policy
+matrix in the feature data model.
 
 ## Shell mode
 

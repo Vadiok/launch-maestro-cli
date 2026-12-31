@@ -49,23 +49,6 @@ func (h processHandle) confirmed(startTime uint64) bool {
 	return uint64(creation.HighDateTime)<<32|uint64(creation.LowDateTime) == startTime
 }
 
-// signalTermination reports that the graceful termination of the pinned
-// process is not possible on this platform: the process tree is stopped with
-// taskkill, which sends the close request to the windows of the process.
-func (h processHandle) signalTermination() bool {
-	return false
-}
-
-// forceTermination kills the pinned process and reports whether it was
-// killed.
-func (h processHandle) forceTermination() bool {
-	if !h.ok {
-		return false
-	}
-
-	return windows.TerminateProcess(h.handle, 1) == nil
-}
-
 // close releases the pinned instance.
 func (h processHandle) close() {
 	if h.ok {

@@ -151,6 +151,16 @@ func WithStopCallback(f func(name string)) RunnerOption {
 	}
 }
 
+// ErrCommandsAlreadyRunning re-exports the launcher sentinel of the launch
+// guard refusal, so API consumers can match the refusal with
+// errors.Is without importing the internal launcher package.
+var ErrCommandsAlreadyRunning = launcher.ErrCommandsAlreadyRunning
+
+// RunningCommandsError re-exports the launcher's typed launch refusal, so
+// API consumers can match the refusal with errors.As without importing
+// the internal launcher package.
+type RunningCommandsError = launcher.RunningCommandsError
+
 // Runner runs commands from a configuration.
 type Runner struct {
 	logger       *slog.Logger
@@ -159,6 +169,10 @@ type Runner struct {
 	onStart      func(name string)
 	onStop       func(name string)
 	launcher     *launcher.Launcher
+	// prepareErr holds the error of the preparation of the
+	// configuration (defaults and a single env expansion). Run
+	// returns it before launching anything.
+	prepareErr error
 }
 
 // NewRunner creates a new Runner for the given configuration. The runner
@@ -183,7 +197,17 @@ func NewRunner(cfg *Config, opts ...RunnerOption) *Runner {
 		launcherOpts = append(launcherOpts, launcher.WithPIDStore(runner.pidStorePath))
 	}
 
-	runner.launcher = launcher.New(log, copyConfig(cfg), launcherOpts...)
+	// Copy the configuration so that later changes to the caller's
+	// configuration do not affect the runner. The copy preserves
+	// envResolved, so a configuration that was already expanded is
+	// not expanded again; a raw configuration is expanded exactly
+	// once, here, when the runner is created.
+	cfgCopy := copyConfig(cfg)
+	if err := cfgCopy.PrepareForRun(); err != nil {
+		runner.prepareErr = err
+	}
+
+	runner.launcher = launcher.New(log, cfgCopy, launcherOpts...)
 	if runner.onStart != nil {
 		runner.launcher.OnStart(runner.onStart)
 	}
@@ -196,7 +220,15 @@ func NewRunner(cfg *Config, opts ...RunnerOption) *Runner {
 
 // Run launches all commands from the configuration.
 // The context can be used to cancel the operation.
+// The launcher owns the shared launch guard: the store lock, the store
+// reload, the running-command check (typed refusal, re-exported as
+// ErrCommandsAlreadyRunning/RunningCommandsError) and the restart
+// stop+recheck when the launcher was created with restart support.
 func (r *Runner) Run(ctx context.Context) error {
+	if r.prepareErr != nil {
+		return r.prepareErr
+	}
+
 	return r.launcher.LaunchAll(ctx)
 }
 
