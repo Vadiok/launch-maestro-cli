@@ -1,0 +1,24 @@
+{
+  "workflow": "speckit",
+  "specName": "CLI Structural Refactor (REF-08, REF-09, REF-10)",
+  "branch": "main",
+  "currentStep": "specify",
+  "status": "specified",
+  "history": [
+    {
+      "step": "specify",
+      "substep": null,
+      "kind": "start",
+      "by": "extension",
+      "at": "2026-12-31T18:38:28.181Z"
+    },
+    {
+      "step": "specify",
+      "substep": null,
+      "kind": "complete",
+      "by": "extension",
+      "at": "2026-12-31T18:39:38.536Z"
+    }
+  ],
+  "telemetryInstanceId": "345ca294-73dd-41d0-ba4e-8b4bb13b2fdc"
+}

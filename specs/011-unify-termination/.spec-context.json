@@ -1,0 +1,38 @@
+{
+  "workflow": "speckit",
+  "specName": "Unify Process-Tree Termination (REF-01)",
+  "branch": "main",
+  "currentStep": "specify",
+  "status": "specified",
+  "history": [
+    {
+      "step": "specify",
+      "substep": null,
+      "kind": "start",
+      "by": "extension",
+      "at": "2026-12-31T18:29:35.115Z"
+    },
+    {
+      "step": "specify",
+      "substep": null,
+      "kind": "complete",
+      "by": "extension",
+      "at": "2026-12-31T18:31:38.444Z"
+    },
+    {
+      "step": "clarify",
+      "substep": null,
+      "kind": "start",
+      "by": "extension",
+      "at": "2026-12-31T18:37:11.288Z"
+    },
+    {
+      "step": "clarify",
+      "substep": null,
+      "kind": "complete",
+      "by": "extension",
+      "at": "2026-12-31T18:37:57.658Z"
+    }
+  ],
+  "telemetryInstanceId": "11641486-86ec-42cf-869d-41825d768715"
+}
