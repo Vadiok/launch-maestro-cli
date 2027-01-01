@@ -41,7 +41,9 @@ const (
 )
 
 // logMessage returns the termination log message of the call site. The
-// message is empty when the call site never logs leader terminations.
+// message is empty when the call site never logs leader terminations: the
+// stop path owns no leader exit channel, so it reports the outcome
+// through its result instead, with its own stop-path messages.
 func (c terminationCaller) logMessage() string {
 	switch c {
 	case callerLaunch:
@@ -49,8 +51,6 @@ func (c terminationCaller) logMessage() string {
 	case callerHealthCheck:
 		return "health check terminated"
 	case callerStop:
-		// The stop path has no leader-termination log of its own: it
-		// reports the outcome through its result instead.
 		return ""
 	}
 
@@ -86,11 +86,22 @@ type terminationRequest struct {
 	// launcher just started the process); the stop path forwards the
 	// operator's explicit choice.
 	AllowUnverified bool
+	// identityReused reports whether the tracked identity was reused by
+	// an unrelated process. It is optional: the stop path wires it, so
+	// its wait completes as soon as the PID is taken over. The launch
+	// path has no equivalent, because it observes the leader through
+	// the done channel.
+	identityReused func(entry trackedProcess) bool
 	// pollInterval is how often the group liveness is polled while
 	// waiting for a group to empty. Zero means groupLivenessPollInterval.
 	// Call sites with a wider documented poll interval (the stop path
 	// polls every 100 ms) keep their observable timing by setting it.
 	pollInterval time.Duration
+	// teardownWait bounds the teardown wait that follows the verified
+	// group SIGKILL. Zero means teardownWaitDeadline. The stop path
+	// widens it to its own grace period, preserving the documented
+	// forced window of the stop.
+	teardownWait time.Duration
 
 	// recheckStartTime re-reads the start time of the process before a
 	// raw process-group signal, so a reused PID is never signaled.
@@ -149,6 +160,31 @@ func (req terminationRequest) poll() time.Duration {
 	return groupLivenessPollInterval
 }
 
+// teardownDeadline returns the deadline of the teardown wait.
+func (req terminationRequest) teardownDeadline() time.Duration {
+	if req.teardownWait > 0 {
+		return req.teardownWait
+	}
+
+	return teardownWaitDeadline
+}
+
+// trackedIdentityReused reports whether the tracked identity was reused
+// by an unrelated process, when the request carries the reuse check.
+func (req terminationRequest) trackedIdentityReused() bool {
+	return req.identityReused != nil && req.identityReused(req.Entry)
+}
+
+// pollComplete reports whether the polling wait is complete: the tracked
+// identity was reused, or the whole process group is gone.
+func (req terminationRequest) pollComplete() bool {
+	if req.trackedIdentityReused() {
+		return true
+	}
+
+	return !req.groupAlive(req.Entry.PID)
+}
+
 // terminationState identifies the step at which a termination ended.
 type terminationState int
 
@@ -196,12 +232,32 @@ func (s terminationState) String() string {
 	return "unknown"
 }
 
+// terminationStep identifies the protocol step at which a termination
+// ended, so a caller can map the outcome to its own report.
+type terminationStep int
+
+const (
+	// terminationStepSigterm: the protocol ended at the graceful group
+	// signal step.
+	terminationStepSigterm terminationStep = iota
+	// terminationStepGrace: the protocol ended during the grace wait.
+	terminationStepGrace
+	// terminationStepSigkill: the protocol ended at the verified forced
+	// group signal step.
+	terminationStepSigkill
+	// terminationStepTeardown: the protocol ended during the teardown
+	// wait.
+	terminationStepTeardown
+)
+
 // terminationOutcome is the result of one invocation of the unified
 // termination protocol: the step at which it ended, together with the
 // error of that step when there is one.
 type terminationOutcome struct {
 	// state is the terminal step of the protocol.
 	state terminationState
+	// step is the protocol step at which the termination ended.
+	step terminationStep
 	// err is the error of the terminal step, or nil when the protocol
 	// completed cleanly or was withheld by design.
 	err error
@@ -224,7 +280,7 @@ type terminationOutcome struct {
 //     unconditional group kill. A group that is already gone is a silent
 //     no-op.
 //  5. AWAIT_TEARDOWN: poll the group liveness until the group is gone or
-//     the teardown deadline (2 s) expires.
+//     the teardown deadline expires.
 //
 // All timing and escalation policy lives here; the platform backends only
 // signal and answer liveness queries. At most one SIGTERM and one verified
@@ -265,7 +321,7 @@ func terminateTreeLeader(req terminationRequest) terminationOutcome {
 		// for one that was intentionally left running.
 		reapTreeLeader(req, msg)
 
-		return terminationOutcome{state: terminationIdentityWithheld}
+		return terminationOutcome{state: terminationIdentityWithheld, step: terminationStepSigterm}
 	}
 
 	// GRACE: wait for the leader to exit or the grace period to expire.
@@ -287,7 +343,7 @@ func terminateTreeLeader(req terminationRequest) terminationOutcome {
 	// The leader exited within the grace period: wait for the remaining
 	// group members to leave, escalating when the grace period expires.
 	if !req.groupAlive(entry.PID) {
-		return terminationOutcome{state: terminationCompleted}
+		return terminationOutcome{state: terminationCompleted, step: terminationStepGrace}
 	}
 
 	ticker := time.NewTicker(req.poll())
@@ -299,60 +355,84 @@ func terminateTreeLeader(req terminationRequest) terminationOutcome {
 			return req.escalateTree(msg, false)
 		case <-ticker.C:
 			if !req.groupAlive(entry.PID) {
-				return terminationOutcome{state: terminationCompleted}
+				return terminationOutcome{state: terminationCompleted, step: terminationStepGrace}
 			}
 		}
 	}
 }
 
 // terminateTreePolling runs the protocol in polling mode: the stop path
-// owns no leader exit channel, so both the grace period and the teardown
-// wait observe the group through the liveness poll. The waits honor the
-// context.
+// owns no leader exit channel, so the grace period and the teardown wait
+// observe the group through the liveness poll, and the waits honor the
+// context. The stop-path messages are emitted here, selected by the
+// caller.
 func terminateTreePolling(ctx context.Context, req terminationRequest) terminationOutcome {
 	entry := req.Entry
 
 	// VERIFY → SIGTERM.
 	sigErr := req.verifyAndSignalGroup(syscall.SIGTERM, false)
 	if sigErr != nil {
-		return terminationOutcome{state: signalFailureState(sigErr), err: sigErr}
+		return terminationOutcome{state: signalFailureState(sigErr), step: terminationStepSigterm, err: sigErr}
+	}
+	if req.Caller == callerStop {
+		req.log.Info("stop signal delivered", "name", req.Name, "pid", entry.PID)
 	}
 
-	// GRACE: poll until the group empties, the grace period expires or
-	// the context is canceled.
+	// GRACE: poll until the group empties, the tracked identity is
+	// reused, the grace period expires or the context is canceled.
+	outcome, final := req.awaitGracePolling(ctx)
+	if final {
+		return outcome
+	}
+
+	// VERIFIED_SIGKILL.
+	if req.Caller == callerStop {
+		req.log.Info("stop grace period expired, escalating to a forced group signal", "name", req.Name, "pid", entry.PID)
+	}
+	killErr := req.verifyAndSignalGroup(syscall.SIGKILL, true)
+	if killErr != nil {
+		return terminationOutcome{state: signalFailureState(killErr), step: terminationStepSigkill, err: killErr}
+	}
+
+	// AWAIT_TEARDOWN: bounded by the teardown deadline.
+	return req.awaitTeardownPolling(ctx)
+}
+
+// awaitGracePolling performs the GRACE step in polling mode. It returns
+// the terminal outcome and true, or a zero outcome and false when the
+// grace period expired and the protocol must escalate to a verified
+// forced group signal.
+func (req terminationRequest) awaitGracePolling(ctx context.Context) (terminationOutcome, bool) {
 	tick := time.NewTicker(req.poll())
 	defer tick.Stop()
 
 	timer := time.NewTimer(req.Grace)
 	defer timer.Stop()
 
-	graceExpired := false
-	for req.groupAlive(entry.PID) {
+	for !req.pollComplete() {
 		select {
 		case <-ctx.Done():
-			return terminationOutcome{state: terminationContextCanceled, err: ctx.Err()}
+			return terminationOutcome{state: terminationContextCanceled, step: terminationStepGrace, err: ctx.Err()}, true
 		case <-timer.C:
-			graceExpired = true
+			// The grace period expired: re-verify the identity before
+			// the forced signal, so a PID that was taken over in the
+			// meantime is never killed.
+			if req.trackedIdentityReused() {
+				return terminationOutcome{state: terminationGroupAlreadyGone, step: terminationStepGrace}, true
+			}
+
+			return terminationOutcome{}, false
 		case <-tick.C:
 		}
-
-		if graceExpired {
-			break
-		}
 	}
 
-	if !graceExpired && !req.groupAlive(entry.PID) {
-		return terminationOutcome{state: terminationCompleted}
+	// The wait completed within the grace period: the tracked identity
+	// was reused, or the whole process group is gone.
+	if req.trackedIdentityReused() {
+		return terminationOutcome{state: terminationGroupAlreadyGone, step: terminationStepGrace}, true
 	}
 
-	// VERIFIED_SIGKILL.
-	killErr := req.verifyAndSignalGroup(syscall.SIGKILL, true)
-	if killErr != nil {
-		return terminationOutcome{state: signalFailureState(killErr), err: killErr}
-	}
-
-	// AWAIT_TEARDOWN: bounded by the teardown deadline.
-	return req.awaitTeardownPolling(ctx)
+	return terminationOutcome{state: terminationCompleted, step: terminationStepGrace}, true
 }
 
 // escalateTree performs the VERIFIED_SIGKILL and AWAIT_TEARDOWN steps of
@@ -365,7 +445,7 @@ func (req terminationRequest) escalateTree(msg string, awaitDone bool) terminati
 	if killErr != nil {
 		logGroupSignalOutcome(req.log, req.Entry, killErr)
 		if state, failed := signalFailureOutcome(killErr); failed {
-			return terminationOutcome{state: state, err: killErr}
+			return terminationOutcome{state: state, step: terminationStepSigkill, err: killErr}
 		}
 	}
 
@@ -376,15 +456,15 @@ func (req terminationRequest) escalateTree(msg string, awaitDone bool) terminati
 
 	if killErr != nil {
 		// The group was already gone at escalation: a silent no-op.
-		return terminationOutcome{state: terminationGroupAlreadyGone}
+		return terminationOutcome{state: terminationGroupAlreadyGone, step: terminationStepSigkill}
 	}
 
 	// AWAIT_TEARDOWN: bounded by the teardown deadline.
 	if req.awaitTeardown() {
-		return terminationOutcome{state: terminationCompleted}
+		return terminationOutcome{state: terminationCompleted, step: terminationStepTeardown}
 	}
 
-	return terminationOutcome{state: terminationTeardownDeadlineExpired}
+	return terminationOutcome{state: terminationTeardownDeadlineExpired, step: terminationStepTeardown}
 }
 
 // verifyAndSignalGroup performs the VERIFY step and, only when the entry
@@ -415,10 +495,6 @@ func (req terminationRequest) verifyAndSignalGroup(sig syscall.Signal, force boo
 // still delivered: the PID is not occupied by another process, so the group
 // can be signaled without reaching an unrelated process. A process group
 // that is already gone is reported as os.ErrProcessDone.
-//
-// TODO(T009): this is the VERIFY step of the unified protocol; the stop
-// path in pidstore.go still calls it directly until Phase 3 migrates
-// PIDStore.Stop to terminateTree.
 func signalGroupAfterVerify(
 	entry trackedProcess,
 	allowUnverified bool,
@@ -495,7 +571,7 @@ func (req terminationRequest) identityVerificationUnavailable() bool {
 // group after a verified SIGKILL, bounded by the teardown deadline. It
 // reports whether the group is gone.
 func (req terminationRequest) awaitTeardown() bool {
-	deadline := time.Now().Add(teardownWaitDeadline)
+	deadline := time.Now().Add(req.teardownDeadline())
 	for req.groupAlive(req.Entry.PID) && time.Now().Before(deadline) {
 		time.Sleep(req.poll())
 	}
@@ -505,21 +581,27 @@ func (req terminationRequest) awaitTeardown() bool {
 
 // awaitTeardownPolling waits for the teardown like awaitTeardown, but
 // honors the context: a canceled context ends the wait with the context
-// error while the kill was already delivered.
+// error while the kill was already delivered. A tracked identity that was
+// reused during the wait ends it as well: the tracked instance is gone
+// and the original process group cannot exist.
 func (req terminationRequest) awaitTeardownPolling(ctx context.Context) terminationOutcome {
-	deadline := time.Now().Add(teardownWaitDeadline)
-	for req.groupAlive(req.Entry.PID) {
+	deadline := time.Now().Add(req.teardownDeadline())
+	for {
+		if req.trackedIdentityReused() {
+			return terminationOutcome{state: terminationGroupAlreadyGone, step: terminationStepTeardown}
+		}
+		if !req.groupAlive(req.Entry.PID) {
+			return terminationOutcome{state: terminationCompleted, step: terminationStepTeardown}
+		}
 		if err := ctx.Err(); err != nil {
-			return terminationOutcome{state: terminationContextCanceled, err: err}
+			return terminationOutcome{state: terminationContextCanceled, step: terminationStepTeardown, err: err}
 		}
 		if !time.Now().Before(deadline) {
-			return terminationOutcome{state: terminationTeardownDeadlineExpired}
+			return terminationOutcome{state: terminationTeardownDeadlineExpired, step: terminationStepTeardown}
 		}
 
 		time.Sleep(req.poll())
 	}
-
-	return terminationOutcome{state: terminationCompleted}
 }
 
 // signalFailureState maps a failed group signal to its terminal state.
@@ -566,5 +648,25 @@ func reapTreeLeader(req terminationRequest, msg string) {
 func logTreeTermination(log *slog.Logger, msg, name string, pid int, err error) {
 	if err != nil {
 		log.Debug(msg, "name", name, "pid", pid, "error", err)
+	}
+}
+
+// signalWithheld reports whether the group signal was withheld because
+// the identity of the tracked process could not be re-confirmed.
+func signalWithheld(err error) bool {
+	return errors.Is(err, errGroupIdentityUnverified) || errors.Is(err, errGroupIdentityReused)
+}
+
+// logGroupSignalOutcome reports why a group signal was not delivered. A
+// missing process group is not worth a warning: the tracked process is the
+// one that matters and it was signaled through its handle or is gone.
+func logGroupSignalOutcome(log *slog.Logger, entry trackedProcess, err error) {
+	switch {
+	case err == nil, errors.Is(err, os.ErrProcessDone):
+	case signalWithheld(err):
+		log.Warn("skipped the process group signal, the identity of the tracked process could not be re-confirmed",
+			"pid", entry.PID)
+	default:
+		log.Warn("could not signal the process group", "pid", entry.PID, "error", err)
 	}
 }

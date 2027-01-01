@@ -19,9 +19,6 @@ func sysProcAttr(detached bool) *syscall.SysProcAttr {
 // killProcessGroup sends sig to the process group led by pid.
 func killProcessGroup(pid int, sig syscall.Signal) error { return signalProcessGroup(pid, sig) }
 
-// terminateProcess sends SIGTERM to the process group led by pid.
-func terminateProcess(pid int) error { return signalProcessGroup(pid, syscall.SIGTERM) }
-
 // killProcessGroupWithWatchdog sends the group signal for the force flag:
 // SIGTERM when force is false and SIGKILL when force is true. It does not
 // wait for the processes to exit; the caller owns the wait.

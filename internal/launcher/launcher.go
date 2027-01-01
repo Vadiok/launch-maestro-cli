@@ -637,12 +637,12 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 	select {
 	case <-ctx.Done():
 		l.log.Warn("context canceled, terminating process group", "name", cmd.Name, "pid", entry.PID)
-		l.terminateProcessGroup(cmd.Name, entry, l.terminationGrace, done, "command terminated")
+		l.terminateCommand(ctx, cmd.Name, entry, l.terminationGrace, callerLaunch, done)
 
 		return ctx.Err()
 	case <-timeoutCh:
 		l.log.Warn("command timeout, terminating process group", "name", cmd.Name, "pid", entry.PID, "timeout", cmd.Timeout.Duration)
-		l.terminateProcessGroup(cmd.Name, entry, l.terminationGrace, done, "command terminated")
+		l.terminateCommand(ctx, cmd.Name, entry, l.terminationGrace, callerLaunch, done)
 
 		return errCommandTimeout
 	case err := <-done:
@@ -657,66 +657,11 @@ func (l *Launcher) waitForCommand(ctx context.Context, execCmd *exec.Cmd, cmd *c
 	}
 }
 
-// identityVerificationUnavailable reports whether the identity of the
-// tracked entry cannot be verified on this platform: either the launch
-// snapshot has no start time or the platform cannot read the start time
-// of the process with the entry PID.
-func (l *Launcher) identityVerificationUnavailable(entry trackedProcess) bool {
-	if entry.StartTime == 0 {
-		return true
-	}
-	_, ok := l.processStartTime(entry.PID)
-
-	return !ok
-}
-
-// unverifiedIdentityFallbackUsed reports whether the launch-time
-// termination of entry will use the unverified fallback: the identity
-// cannot be verified and the process (or its process group) is still
-// alive, so the group signal is sent without identity verification.
-func (l *Launcher) unverifiedIdentityFallbackUsed(entry trackedProcess) bool {
-	if !l.identityVerificationUnavailable(entry) {
-		return false
-	}
-	if IsProcessRunning(entry.PID) {
-		return true
-	}
-
-	return processGroupAlive(entry.PID)
-}
-
-// warnUnverifiedIdentityIfFallbackUsed emits the one-time structured
-// warning when the launch-time termination of entry will use the
-// unverified fallback: the identity cannot be verified and the process
-// (or its process group) is still alive.
-func (l *Launcher) warnUnverifiedIdentityIfFallbackUsed(entry trackedProcess) {
-	if !l.unverifiedIdentityFallbackUsed(entry) {
-		return
-	}
-
-	l.warnUnverifiedIdentity(entry)
-}
-
-// signalWithheld reports whether the group signal was withheld because
-// the identity of the tracked process could not be re-confirmed.
-func signalWithheld(err error) bool {
-	return errors.Is(err, errGroupIdentityUnverified) || errors.Is(err, errGroupIdentityReused)
-}
-
-// reapExitedLeader reaps a leader that already exited when the group
-// signal was withheld, without waiting for one that was
-// intentionally left running.
-func (l *Launcher) reapExitedLeader(done <-chan error, logMsg, name string, entry trackedProcess) {
-	select {
-	case err := <-done:
-		l.logTermination(logMsg, name, entry.PID, err)
-	default:
-	}
-}
-
 // warnUnverifiedIdentity emits the one-time structured warning that the
 // process identity cannot be verified on this platform and that the
-// termination proceeds without identity verification.
+// termination proceeds without identity verification. The one-time state
+// lives here: the unified termination protocol calls it through the
+// warnUnverified hook of its request (BUG-10).
 func (l *Launcher) warnUnverifiedIdentity(entry trackedProcess) {
 	l.unverifiedWarnMu.Lock()
 	if l.unverifiedWarned {
@@ -731,121 +676,26 @@ func (l *Launcher) warnUnverifiedIdentity(entry trackedProcess) {
 		"pid", entry.PID)
 }
 
-// terminateProcessGroup sends SIGTERM to the process group after re-verifying
-// the process identity, waits for the leader and its children, and escalates
-// to a verified group SIGKILL when the grace period expires. The escalation
-// is awaited here instead of running in a background goroutine, so that no
-// child is left running when the launcher returns (BUG-03, T079, T080).
-// When the identity of the entry cannot be verified on this platform, the
-// group signal is sent without identity verification and a one-time
-// warning is emitted (BUG-10).
-func (l *Launcher) terminateProcessGroup(name string, entry trackedProcess, grace time.Duration, done <-chan error, logMsg string) {
-	l.warnUnverifiedIdentityIfFallbackUsed(entry)
-	signalErr := signalGroupAfterVerify(entry, true, l.processStartTime, processGroupAlive, terminateProcess)
-	if signalErr != nil {
-		logGroupSignalOutcome(l.log, entry, signalErr)
+// terminateCommand tears down the process group of a command through the
+// unified termination protocol, in leader mode: the done channel reports
+// the exit of the command process, so the protocol reaps it. The grace
+// period is the caller's; the escalation and the teardown are awaited
+// here instead of running in a background goroutine, so that no child is
+// left running when the launcher returns (BUG-03, T079, T080). When the
+// identity of the entry cannot be verified on this platform, the group
+// signal is sent without identity verification and a one-time warning
+// is emitted (BUG-10).
+func (l *Launcher) terminateCommand(ctx context.Context, name string, entry trackedProcess, grace time.Duration, caller terminationCaller, done <-chan error) {
+	req := newTerminationRequest(name, entry, grace, caller)
+	req.Done = done
+	req.AllowUnverified = true
+	req.recheckStartTime = l.processStartTime
+	req.warnUnverified = func() {
+		l.warnUnverifiedIdentity(entry)
 	}
+	req.log = l.log
 
-	if signalWithheld(signalErr) {
-		// The identity could not be re-confirmed, so no group signal was
-		// sent. Reap a leader that already exited without waiting for one
-		// that was intentionally left running.
-		l.reapExitedLeader(done, logMsg, name, entry)
-
-		return
-	}
-
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
-	leaderDone := false
-	select {
-	case err := <-done:
-		leaderDone = true
-		l.logTermination(logMsg, name, entry.PID, err)
-	case <-timer.C:
-	}
-
-	if !leaderDone {
-		if l.escalateProcessGroup(name, entry, done, logMsg, true) {
-			waitForProcessGroupGone(entry.PID)
-		}
-
-		return
-	}
-
-	l.waitForRemainingGroup(name, entry, timer, done, logMsg)
-}
-
-// waitForRemainingGroup waits for the children of a leader that already
-// exited to leave the process group, escalating to group SIGKILL when the
-// grace period expires while they are still alive.
-func (l *Launcher) waitForRemainingGroup(name string, entry trackedProcess, timer *time.Timer, done <-chan error, logMsg string) {
-	if !processGroupAlive(entry.PID) {
-		return
-	}
-
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timer.C:
-			if l.escalateProcessGroup(name, entry, done, logMsg, false) {
-				waitForProcessGroupGone(entry.PID)
-			}
-
-			return
-		case <-ticker.C:
-			if !processGroupAlive(entry.PID) {
-				return
-			}
-		}
-	}
-}
-
-// escalateProcessGroup re-verifies the process identity and sends SIGKILL to
-// the process group. When awaitDone is true, it waits for the leader's exit
-// that is still pending. It reports whether the escalation should wait for
-// the process group to disappear, which is false when the identity was
-// withheld or the signal failed.
-func (l *Launcher) escalateProcessGroup(name string, entry trackedProcess, done <-chan error, logMsg string, awaitDone bool) bool {
-	l.warnUnverifiedIdentityIfFallbackUsed(entry)
-	killErr := signalGroupAfterVerify(entry, true, l.processStartTime, processGroupAlive, func(pid int) error {
-		return killProcessGroupWithWatchdog(pid, true)
-	})
-	if killErr != nil {
-		logGroupSignalOutcome(l.log, entry, killErr)
-		if errors.Is(killErr, errGroupIdentityUnverified) || errors.Is(killErr, errGroupIdentityReused) {
-			return false
-		}
-		if !errors.Is(killErr, os.ErrProcessDone) {
-			return false
-		}
-	}
-
-	if awaitDone {
-		err := <-done
-		l.logTermination(logMsg, name, entry.PID, err)
-	}
-
-	return true
-}
-
-// waitForProcessGroupGone waits briefly for the kernel to finish tearing
-// down a process group after a SIGKILL.
-func waitForProcessGroupGone(pid int) {
-	deadline := time.Now().Add(2 * time.Second)
-	for processGroupAlive(pid) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// logTermination logs why a terminated command exited.
-func (l *Launcher) logTermination(msg, name string, pid int, err error) {
-	if err != nil {
-		l.log.Debug(msg, "name", name, "pid", pid, "error", err)
-	}
+	_ = terminateTree(ctx, req)
 }
 
 // errHealthCheckTimeout is returned when a command does not become ready
@@ -967,7 +817,7 @@ func (l *Launcher) runHealthCheck(ctx context.Context, cmd *config.Command, prob
 		// Terminate the whole probe process group and await the escalation,
 		// so children that ignore SIGTERM are killed before returning and
 		// raw-PID group signals are identity-verified (BUG-03, T079, T080).
-		l.terminateProcessGroup(cmd.Name, entry, healthCheckProbeGrace, done, "health check terminated")
+		l.terminateCommand(probeCtx, cmd.Name, entry, healthCheckProbeGrace, callerHealthCheck, done)
 
 		return probeCtx.Err()
 	case err := <-done:

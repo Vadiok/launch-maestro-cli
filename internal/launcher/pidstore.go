@@ -26,6 +26,11 @@ const maxStopConcurrency = 8
 // stop grace period.
 var errStopGraceExpired = errors.New("stop grace period expired")
 
+// errUnexpectedTerminationState reports a termination outcome the stop
+// path does not map to a stop result. It is unreachable unless the
+// unified termination protocol gains a new terminal state.
+var errUnexpectedTerminationState = errors.New("unexpected termination state")
+
 // errGroupIdentityUnverified is returned when the identity of a process
 // cannot be re-confirmed right before a raw group signal is sent, so the
 // group signal is withheld.
@@ -875,18 +880,28 @@ func (s *PIDStore) confirmStopEntry(name string, entry trackedProcess, opts Stop
 	return StopResultLeftUntouched, true
 }
 
+// stopPhasePollInterval is how often the stop path polls the liveness of
+// the tracked process group while it waits for the group to disappear. The
+// stop path keeps its documented polling interval, which is wider than the
+// launch path's.
+const stopPhasePollInterval = 100 * time.Millisecond
+
 // stopTrackedEntry performs steps 2 to 4 of the stop sequence for a
 // tracked entry whose identity was confirmed: it sends one verified
 // graceful group signal (SIGTERM), waits for the whole tracked
 // process group to disappear within the stop grace period, and
 // escalates to a verified forced group signal (SIGKILL) only after
-// the grace period. It returns the final stop result, or a
-// LeftUntouched result with an error when the group survived the
-// forced window or the context was canceled.
+// the grace period. The unified termination protocol runs in polling
+// mode, because the stop path owns no leader exit channel. It returns
+// the final stop result, or a LeftUntouched result with an error when
+// the group survived the forced window or the context was canceled.
 func (s *PIDStore) stopTrackedEntry(ctx context.Context, name string, entry trackedProcess, opts StopOptions) (StopResult, error) {
-	// Step 2: send one verified graceful group signal.
-	if err := s.terminateTracked(entry, opts.AllowUnverified, false); err != nil {
-		if errors.Is(err, os.ErrProcessDone) {
+	outcome := terminateTree(ctx, s.stopTerminationRequest(name, entry, opts))
+
+	if outcome.step == terminationStepSigterm {
+		if outcome.state == terminationGroupAlreadyGone {
+			// The process group was already gone before the graceful
+			// signal was sent.
 			//nolint:contextcheck // removeTracked reaches the contextless store update path; threading it is tracked separately.
 			s.removeTracked(name, entry)
 			s.log.Info("process already stopped", "name", name, "pid", entry.PID)
@@ -894,16 +909,13 @@ func (s *PIDStore) stopTrackedEntry(ctx context.Context, name string, entry trac
 			return StopResultGone, nil
 		}
 
-		s.log.Warn("could not signal the process group", "name", name, "pid", entry.PID, "error", err)
+		// The graceful group signal was withheld or failed.
+		s.log.Warn("could not signal the process group", "name", name, "pid", entry.PID, "error", outcome.err)
 
-		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, err)
+		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, outcome.err)
 	}
-	s.log.Info("stop signal delivered", "name", name, "pid", entry.PID)
 
-	// Steps 3 and 4: wait for the whole tracked process group to
-	// disappear, escalating to a verified forced group signal after
-	// the grace period.
-	result, err := s.waitForStop(ctx, entry, name, opts)
+	result, err := s.stopWaitOutcome(name, entry, outcome)
 	if err != nil || (result != StopResultStopped && result != StopResultGone) {
 		if err != nil {
 			s.log.Warn("stop left the process untouched", "name", name, "pid", entry.PID, "error", err)
@@ -918,6 +930,86 @@ func (s *PIDStore) stopTrackedEntry(ctx context.Context, name string, entry trac
 	s.removeStoppedEntry(name, entry, result)
 
 	return result, nil
+}
+
+// stopTerminationRequest builds the termination request of the stop path:
+// the unified termination protocol runs in polling mode, with the
+// injected identity-recheck and group-liveness functions of the store and
+// a reuse check that ends the wait as soon as the tracked identity is
+// taken over by an unrelated process.
+func (s *PIDStore) stopTerminationRequest(name string, entry trackedProcess, opts StopOptions) terminationRequest {
+	req := newTerminationRequest(name, entry, s.stopGrace, callerStop)
+	req.AllowUnverified = opts.AllowUnverified
+	req.identityReused = stopIdentityReused
+	req.pollInterval = stopPhasePollInterval
+	req.teardownWait = s.stopGrace
+	req.recheckStartTime = s.recheckStartTime
+	req.groupAlive = s.groupAlive
+	req.log = s.log
+
+	return req
+}
+
+// stopIdentityReused reports whether the PID of the tracked entry was
+// reused by an unrelated process.
+func stopIdentityReused(entry trackedProcess) bool {
+	return identityStateOf(entry) == identityReused
+}
+
+// stopWaitOutcome maps the outcome of the unified termination protocol to
+// the stop result and its error, emitting the stop-path messages of the
+// outcome. The entry removal is left to the caller, so the entry is
+// removed only once.
+func (s *PIDStore) stopWaitOutcome(name string, entry trackedProcess, outcome terminationOutcome) (StopResult, error) {
+	switch outcome.state {
+	case terminationCompleted:
+		return StopResultStopped, nil
+
+	case terminationGroupAlreadyGone:
+		if outcome.step == terminationStepSigkill {
+			// The process group was already gone when the forced signal
+			// was about to be sent: a silent no-op.
+			return StopResultStopped, nil
+		}
+
+		// The tracked identity was reused during the wait: the tracked
+		// instance is gone and the original process group cannot exist.
+		return StopResultGone, nil
+
+	case terminationIdentityWithheld:
+		if errors.Is(outcome.err, errGroupIdentityReused) {
+			// The tracked process's PID was reused (start time changed)
+			// even after the forced group signal. The tracked instance
+			// is treated as gone and StopResultGone is reported: the
+			// caller removes the snapshot entry once, so no second
+			// store write happens here. This avoids reporting a false
+			// LeftUntouched when the original process was stopped but
+			// its PID was quickly reused (BUG-04).
+			s.log.Info("process group terminated but PID was reused", "name", name, "pid", entry.PID)
+
+			return StopResultGone, nil
+		}
+
+		s.log.Warn("could not signal the forced process group", "name", name, "pid", entry.PID, "error", outcome.err)
+
+		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, outcome.err)
+
+	case terminationSignalFailed:
+		s.log.Warn("could not signal the forced process group", "name", name, "pid", entry.PID, "error", outcome.err)
+
+		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, outcome.err)
+
+	case terminationTeardownDeadlineExpired:
+		// The process group survived the forced window.
+		s.log.Warn("the process group survived the forced window", "name", name, "pid", entry.PID)
+
+		return StopResultLeftUntouched, fmt.Errorf("%w: command %q (pid %d) still has live processes", errStopGraceExpired, name, entry.PID)
+
+	case terminationContextCanceled:
+		return StopResultLeftUntouched, outcome.err
+	}
+
+	return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w %v", name, entry.PID, errUnexpectedTerminationState, outcome.state)
 }
 
 // removeStoppedEntry removes the tracked entry after a stop that
@@ -936,154 +1028,6 @@ func (s *PIDStore) removeStoppedEntry(name string, entry trackedProcess, result 
 	default:
 		s.log.Info("process stopped", "name", name, "pid", entry.PID)
 	}
-}
-
-// terminateTracked sends the termination signal to the tracked process
-// group, so that the children are stopped as well. The signal is the
-// group signal for force: SIGTERM when force is false, SIGKILL when
-// force is true.
-//
-// The process group is signaled by raw pid, so its identity is
-// re-verified first: a PID that was taken over by an unrelated
-// process must never receive the group signal.
-func (s *PIDStore) terminateTracked(entry trackedProcess, allowUnverified, force bool) error {
-	return signalGroupAfterVerify(entry, allowUnverified, s.recheckStartTime, s.groupAlive, func(pid int) error {
-		return killProcessGroupWithWatchdog(pid, force)
-	})
-}
-
-// logGroupSignalOutcome reports why a group signal was not delivered. A
-// missing process group is not worth a warning: the tracked process is the
-// one that matters and it was signaled through its handle or is gone.
-func logGroupSignalOutcome(log *slog.Logger, entry trackedProcess, err error) {
-	switch {
-	case err == nil, errors.Is(err, os.ErrProcessDone):
-	case errors.Is(err, errGroupIdentityUnverified), errors.Is(err, errGroupIdentityReused):
-		log.Warn("skipped the process group signal, the identity of the tracked process could not be re-confirmed",
-			"pid", entry.PID)
-	default:
-		log.Warn("could not signal the process group", "pid", entry.PID, "error", err)
-	}
-}
-
-// waitForStop waits for the tracked process group to disappear. It
-// escalates to a verified forced group signal after the grace period.
-// It returns StopResultStopped when the whole tracked group is
-// confirmed gone, StopResultGone when the tracked identity was
-// reused (no forced signal is sent), or StopResultLeftUntouched
-// with an error when the group survived the forced window, or the
-// context was canceled.
-func (s *PIDStore) waitForStop(ctx context.Context, entry trackedProcess, name string, opts StopOptions) (StopResult, error) {
-	// Step 3: wait for the whole tracked process group to disappear
-	// within the grace period.
-	complete, reused, err := s.waitForStopPhase(ctx, entry)
-	if err != nil {
-		return StopResultLeftUntouched, err
-	}
-	if reused {
-		// The tracked identity was reused: the tracked process
-		// is gone and the original process group cannot exist.
-		return StopResultGone, nil
-	}
-	if complete {
-		return StopResultStopped, nil
-	}
-
-	// Step 4: the grace period expired. Re-verify the identity
-	// before the forced group signal.
-	if identityStateOf(entry) == identityReused {
-		return StopResultGone, nil
-	}
-
-	s.log.Info("stop grace period expired, escalating to a forced group signal", "name", name, "pid", entry.PID)
-
-	// Send the forced group signal (SIGKILL) to the process group.
-	sigErr := s.terminateTracked(entry, opts.AllowUnverified, true)
-	if sigErr != nil {
-		return s.forcedSignalFailure(name, entry, sigErr)
-	}
-
-	// Wait a bounded forced window for the process group to disappear.
-	complete, reused, err = s.waitForStopPhase(ctx, entry)
-	if err != nil {
-		return StopResultLeftUntouched, err
-	}
-	if reused {
-		return StopResultGone, nil
-	}
-	if !complete {
-		// The process group survived the forced window.
-		s.log.Warn("the process group survived the forced window", "name", name, "pid", entry.PID)
-
-		return StopResultLeftUntouched, fmt.Errorf("%w: command %q (pid %d) still has live processes", errStopGraceExpired, name, entry.PID)
-	}
-
-	return StopResultStopped, nil
-}
-
-// forcedSignalFailure reports the outcome of a failed forced group signal.
-//
-// A group that is already gone is reported as stopped. A reused identity
-// means the tracked instance is gone: StopResultGone is reported and the
-// caller removes the snapshot entry once, because the reused PID and its
-// group must never receive the signal (BUG-04). Any other error leaves
-// the process untouched and is reported as an error.
-func (s *PIDStore) forcedSignalFailure(name string, entry trackedProcess, sigErr error) (StopResult, error) {
-	switch {
-	case errors.Is(sigErr, os.ErrProcessDone):
-		// The process group is already gone.
-		return StopResultStopped, nil
-
-	case errors.Is(sigErr, errGroupIdentityReused):
-		// The tracked process's PID was reused (start time changed) even
-		// after the forced group signal. The tracked instance is treated
-		// as gone and StopResultGone is reported: the caller removes the
-		// snapshot entry once, so no second store write happens here. This
-		// avoids reporting a false LeftUntouched when the original process
-		// was stopped but its PID was quickly reused.
-		s.log.Info("process group terminated but PID was reused", "name", name, "pid", entry.PID)
-
-		return StopResultGone, nil
-
-	default:
-		s.log.Warn("could not signal the forced process group", "name", name, "pid", entry.PID, "error", sigErr)
-
-		return StopResultLeftUntouched, fmt.Errorf("stop command %q (pid %d): %w", name, entry.PID, sigErr)
-	}
-}
-
-// waitForStopPhase waits for the tracked process to become complete:
-// the tracked identity was reused, or the whole tracked process group
-// is gone. It returns when the completion is observed, when the
-// context is canceled, or when the stop grace period expires.
-func (s *PIDStore) waitForStopPhase(ctx context.Context, entry trackedProcess) (bool, bool, error) {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	timer := time.NewTimer(s.stopGrace)
-	defer timer.Stop()
-
-	for !stopComplete(entry, s.groupAlive) {
-		select {
-		case <-ctx.Done():
-			return false, false, ctx.Err()
-		case <-timer.C:
-			return false, false, nil
-		case <-tick.C:
-		}
-	}
-
-	return true, identityStateOf(entry) == identityReused, nil
-}
-
-// stopComplete reports whether the tracked process is complete for
-// stopping: the tracked identity was reused, or the whole tracked
-// process group is gone.
-func stopComplete(entry trackedProcess, groupAlive func(pid int) bool) bool {
-	if identityStateOf(entry) == identityReused {
-		return true
-	}
-
-	return !groupAlive(entry.PID)
 }
 
 // StopAllReport summarizes the outcome of stopping all tracked processes.

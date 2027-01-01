@@ -1317,35 +1317,34 @@ func newTestPIDStore(t *testing.T) *PIDStore {
 	return NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), logger.New())
 }
 
-// TestWaitForStopPhase_CanceledContext verifies that a canceled context
-// aborts the grace wait of the stop phase, reporting the context error.
-func TestWaitForStopPhase_CanceledContext(t *testing.T) {
+// TestTerminateTree_StopPathCanceledContext verifies that a canceled
+// context aborts the grace wait of the stop path, reporting the context
+// error without escalating to a forced group signal.
+func TestTerminateTree_StopPathCanceledContext(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("process identity test requires Linux process inspection")
 	}
 
-	store := newShortGracePIDStore(t)
+	log, _ := newCapturedLogger()
+	store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), log,
+		WithStopGracePeriod(testStopGrace),
+		WithGroupAlive(func(int) bool { return true }),
+	)
 
 	cmd, startTime := startGroupCommand(t, "sleep", "10")
 	defer func() { _ = cmd.Process.Kill() }()
 
 	entry := trackedProcess{PID: cmd.Process.Pid, StartTime: startTime}
-	if stopComplete(entry, processGroupAlive) {
-		t.Fatal("the process is not complete yet")
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	complete, reused, err := store.waitForStopPhase(ctx, entry)
-	if err == nil {
-		t.Fatal("expected an error for the canceled context")
+	outcome := terminateTree(ctx, store.stopTerminationRequest("sleeper", entry, StopOptions{}))
+	if outcome.state != terminationContextCanceled {
+		t.Fatalf("expected outcome %v, got %v (%v)", terminationContextCanceled, outcome.state, outcome.err)
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("expected the context canceled error, got %v", err)
-	}
-	if complete || reused {
-		t.Errorf("expected no completion, got complete=%v reused=%v", complete, reused)
+	if !errors.Is(outcome.err, context.Canceled) {
+		t.Errorf("expected the context canceled error, got %v", outcome.err)
 	}
 }
 
