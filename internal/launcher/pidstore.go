@@ -952,58 +952,6 @@ func (s *PIDStore) terminateTracked(entry trackedProcess, allowUnverified, force
 	})
 }
 
-// signalGroupAfterVerify re-checks the identity of entry and, only when the
-// process still owns its identifier, signals the process group through sig.
-//
-// The pinned handle protects only the tracked instance itself, so a signal
-// to the process group is sent by raw pid and must be preceded by a fresh
-// identity check: a PID that was taken over by an unrelated process in the
-// meantime must never receive the signal. An entry whose start time was
-// never recorded cannot be re-checked, so the group signal is sent only
-// when the operator explicitly allows unverified processes. When the leader
-// is gone but its process group still contains children, the group signal is
-// still delivered: the PID is not occupied by another process, so the group
-// can be signaled without reaching an unrelated process. A process group
-// that is already gone is reported as os.ErrProcessDone.
-func signalGroupAfterVerify(
-	entry trackedProcess,
-	allowUnverified bool,
-	recheckStartTime func(pid int) (uint64, bool),
-	groupAlive func(pid int) bool,
-	sig func(int) error,
-) error {
-	startTime, ok := recheckStartTime(entry.PID)
-	if !ok {
-		if IsProcessRunning(entry.PID) {
-			if allowUnverified {
-				return sig(entry.PID)
-			}
-
-			return errGroupIdentityUnverified
-		}
-		if groupAlive(entry.PID) {
-			return sig(entry.PID)
-		}
-
-		return os.ErrProcessDone
-	}
-	if entry.StartTime == 0 {
-		// The start time of the tracked entry was never recorded, so the
-		// identity of the process that currently owns the PID cannot be
-		// confirmed even though its start time is readable.
-		if allowUnverified {
-			return sig(entry.PID)
-		}
-
-		return errGroupIdentityUnverified
-	}
-	if startTime != entry.StartTime {
-		return errGroupIdentityReused
-	}
-
-	return sig(entry.PID)
-}
-
 // logGroupSignalOutcome reports why a group signal was not delivered. A
 // missing process group is not worth a warning: the tracked process is the
 // one that matters and it was signaled through its handle or is gone.
