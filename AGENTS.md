@@ -60,6 +60,7 @@ cmd/
 | Quick Reference Cheat Sheet | [.agents/quick-reference.md](.agents/quick-reference.md) |
 | Process Management (PIDStore, stop) | [.agents/process-management.md](.agents/process-management.md) |
 | Public API Package | [.agents/api-package.md](.agents/api-package.md) |
+| Dependency Policy & Size Budget | [.agents/dependency-policy.md](.agents/dependency-policy.md) |
 
 ---
 
@@ -80,6 +81,9 @@ return fmt.Errorf("error loading config")
 log.Info("command started", "name", cmd.Name, "pid", pid)
 log.Error("command failed", "name", cmd.Name, "error", err)
 ```
+
+### Dependencies
+- New dependencies are permitted only per [.agents/dependency-policy.md](.agents/dependency-policy.md) (acceptance criteria, size baseline, 200 KB budget)
 
 ### Configuration
 - YAML config parsed via `gopkg.in/yaml.v3`

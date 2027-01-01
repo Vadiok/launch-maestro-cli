@@ -511,7 +511,7 @@ Checklist
 ## REF-18 · Dependency policy, size budget and measurement
 (dependency review)
 
-Area: `.agents/dependencies.md` (new), `AGENTS.md`, `Makefile`, optional CI report.
+Area: `.agents/dependency-policy.md` (new), `AGENTS.md`, `Makefile`, optional CI report.
 
 About. The project deliberately has three direct dependencies. Library adoption must
 stay a conscious decision, not accretion, and binary size must be measured rather than
@@ -521,7 +521,7 @@ Problem. Without written criteria and a baseline, every new task can add a depen
 "because it is convenient", and size regressions go unnoticed until release.
 
 Recommended implementation.
-- Write `.agents/dependencies.md`: acceptance criteria (actively maintained; license
+- Write `.agents/dependency-policy.md`: acceptance criteria (actively maintained; license
   compatible with GPL-3.0; pure Go/no cgo; minimal transitive deps; replaces more code
   than it adds; does not change documented contracts), the current accepted set, and
   the **rejected** set with reasons:
@@ -542,7 +542,7 @@ Recommended implementation.
 - Optional: `govulncheck` in CI (coordinate with FEA-02's release gate).
 
 Checklist
-- [ ] `.agents/dependencies.md` exists with criteria, accepted set, rejected set +
+- [ ] `.agents/dependency-policy.md` exists with criteria, accepted set, rejected set +
       reasons; linked from AGENTS.md.
 - [ ] `make size` works and the baseline is recorded (uncompressed, `-s -w`).
 - [ ] Every library task (REF-15/16/17, REF-12 if adopted, FEA-20) reports a measured
@@ -577,7 +577,7 @@ Checklist
 
 | Track / branch | Tasks in order | Files owned |
 | --- | --- | --- |
-| T0 `chore/dependency-policy` | REF-18 | `.agents/dependencies.md`, AGENTS.md, Makefile |
+| T0 `chore/dependency-policy` | REF-18 | `.agents/dependency-policy.md`, AGENTS.md, Makefile |
 | T1 `refactor/termination-core` | REF-01 | launcher termination, pidstore stop calls, `sysproc_*`, `terminate.go` |
 | T2 `refactor/launcher-split` | REF-17 → REF-02 | launcher orchestration → healthcheck/env/stopgroups |
 | T3 `refactor/pidstore` | REF-16 → REF-03 → REF-04 | `filelock_*` removal, pidstore split, query surface |

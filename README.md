@@ -28,6 +28,8 @@ make build
 ./bin/launch-maestro-cli -config config.yaml
 ```
 
+Contributions that add dependencies follow [`.agents/dependency-policy.md`](.agents/dependency-policy.md).
+
 ## Usage
 
 ```bash

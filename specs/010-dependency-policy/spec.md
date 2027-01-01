@@ -80,6 +80,15 @@ A new contributor (or AI agent session) reads the project's main agent-facing in
 - What about indirect/transitive dependencies pulled in by an accepted library? They are part of the acceptance evaluation (minimal transitive deps is a criterion) and are covered by the same license/no-native-code checks.
 - What if the build configuration used for measurement changes (e.g., different size-stripping flags)? The baseline becomes invalid; the policy must require re-measuring and re-recording the baseline whenever the measurement configuration changes.
 
+## Clarifications
+
+### Session 2027-01-01
+
+- Q: What exact numeric value should the phase-one size budget be set to? → A: 200 KB (0.2 MB) total for the accepted set.
+- Q: Where exactly should the dependency policy document live? → A: `.agents/dependency-policy.md` (existing agent-docs directory).
+- Q: Should the size-measurement command be a Makefile target or a documented shell command? → A: A `make size` Makefile target producing per-platform byte counts.
+- Q: Is budget enforcement manual or automated? → A: Manual: reviewer compares the measured delta to the budget per the policy; no CI gate this phase.
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -88,10 +97,10 @@ A new contributor (or AI agent session) reads the project's main agent-facing in
 - **FR-002**: The acceptance criteria MUST include, at minimum: the library is actively maintained; its license is compatible with the project's license (GPL-3.0); it requires no native (C/cgo) code; it has minimal transitive dependencies; it replaces more project code than it adds; and it does not change documented user-facing contracts.
 - **FR-003**: The policy MUST list the current accepted dependency set, with the reason each library is accepted.
 - **FR-004**: The policy MUST list the rejected candidate set, each with a recorded reason and, where applicable, the condition under which the rejection may be revisited (cobra; the shell-parsing library; the process-metrics library; the env-substitution library; the table-formatting library; the atomic-write library).
-- **FR-005**: The policy MUST define a single reproducible command that measures the production binary size in bytes for the primary platform and at least one additional supported platform, using the documented production build configuration.
+- **FR-005**: The policy MUST define a single reproducible command that measures the production binary size in bytes for the primary platform and at least one additional supported platform, using the documented production build configuration. The command is a `make size` Makefile target that builds with the production flags (`-trimpath`, `-ldflags "-s -w"`) and reports byte counts per platform.
 - **FR-006**: The policy MUST record a measured size baseline produced by that command, with the date and measurement conditions noted.
 - **FR-007**: The policy MUST state that every change touching dependencies reports a measured size delta against the recorded baseline.
-- **FR-008**: The policy MUST state a numeric size budget for the currently accepted set of planned library migrations, and MUST require a recorded justification whenever the total measured delta exceeds that budget.
+- **FR-008**: The policy MUST state a numeric size budget of 200 KB (0.2 MB) total for the currently accepted set of planned library migrations, and MUST require a recorded justification whenever the total measured delta exceeds that budget. Budget enforcement is manual: the reviewer compares the measured delta to the budget per the policy; no automated CI gate is added in this phase.
 - **FR-009**: The project's top-level agent instructions MUST reference the dependency policy and state that new dependencies are permitted only per that policy.
 - **FR-010**: The policy MUST be in place before any dependency-changing change is merged (REF-18 is the first task of the refactoring phase; REF-15, REF-16 and REF-17 depend on it).
 - **FR-011**: The policy MUST define how per-package size attribution can be investigated when a delta needs explanation (documented tooling path).
@@ -99,7 +108,7 @@ A new contributor (or AI agent session) reads the project's main agent-facing in
 
 ### Key Entities
 
-- **Dependency policy document**: the single authoritative record of acceptance criteria, accepted set, rejected set, measurement instructions, baseline and budget; owned by the project's agent-docs directory.
+- **Dependency policy document**: the single authoritative record of acceptance criteria, accepted set, rejected set, measurement instructions, baseline and budget; lives at `.agents/dependency-policy.md`.
 - **Accepted set entry**: a dependency currently in use, with version, role, and acceptance reason.
 - **Rejected set entry**: an evaluated-and-declined library, with the failing criteria, the size estimate where measured/estimated, and revisit conditions.
 - **Size baseline**: a recorded byte count of the production binary per measured platform, with date and build conditions.
@@ -113,7 +122,7 @@ A new contributor (or AI agent session) reads the project's main agent-facing in
 - **SC-001**: A reviewer can reach an explicit accept/reject decision for any candidate library using only the policy document's criteria, with the decision recorded, in every dependency-related review during the phase.
 - **SC-002**: Running the documented size-measurement command twice on an unchanged tree produces identical byte counts (100% reproducible on the same machine and toolchain).
 - **SC-003**: Every dependency-touching change merged after the policy lands (at minimum REF-15, REF-16, REF-17) includes a measured size delta against the baseline — zero exceptions without recorded justification.
-- **SC-004**: The total measured size delta of the accepted library migrations stays within the recorded budget (or a written justification is recorded in the policy document).
+- **SC-004**: The total measured size delta of the accepted library migrations stays within the recorded 200 KB budget (or a written justification is recorded in the policy document).
 - **SC-005**: A reader can navigate from the project's top-level instructions to the full policy — criteria, both sets with reasons, baseline and budget — in one hop, with no stale or missing sections.
 
 ## Assumptions
@@ -121,7 +130,8 @@ A new contributor (or AI agent session) reads the project's main agent-facing in
 - The current direct dependency set at baseline time is the three libraries declared in the module file at the time of writing (shell-words parsing, system-call interfaces, YAML parsing); the accepted-set section records the exact versions.
 - The production build configuration includes symbol and debug-information stripping; the measurement command uses the same configuration developers ship.
 - The primary platform is the Linux development platform and the additional measured target is the Windows cross-build, matching the project's existing cross-build matrix; other platforms are not measured in this phase.
-- The numeric budget for this phase is small (on the order of 0.1–0.2 MB total for the accepted set), as pre-agreed in the refactoring plan; the exact number is recorded in the policy.
+- The numeric budget for this phase is 200 KB (0.2 MB) total for the accepted set, as pre-agreed in the refactoring plan; the exact number is recorded in the policy.
 - Vulnerability scanning in CI (govulncheck) is optional in REF-18 and is coordinated with the later release-gate feature; it is not required for this spec to be complete.
-- The policy lives in the agent-docs directory alongside other project policy documents, and the top-level agent instructions link to it.
+- The policy lives at `.agents/dependency-policy.md` in the agent-docs directory alongside other project policy documents, and the top-level agent instructions link to it.
+- Budget enforcement is manual review per the policy in this phase; automated CI enforcement is deferred to the later release-gate feature.
 - No dependency change is merged before this feature lands; this feature itself adds no dependencies.

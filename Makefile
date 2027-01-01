@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt fmt-check vet tidy clean install run help coverage cross-build docker-build
+.PHONY: build test lint fmt fmt-check vet tidy clean install run help coverage cross-build docker-build size
 
 BINARY_NAME=launch-maestro-cli
 BUILD_DIR=./bin
@@ -24,6 +24,7 @@ help:
 	@echo "  make coverage     - Run tests with coverage report"
 	@echo "  make cross-build  - Cross-build for multiple platforms"
 	@echo "  make docker-build - Build Docker image"
+	@echo "  make size         - Report production binary size per platform"
 
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -81,6 +82,31 @@ cross-build:
 		if [ "$$goos" = "windows" ]; then ext=".exe"; fi; \
 		echo "building $(BINARY_NAME) for $$goos/$$goarch..."; \
 		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)" -o "$(BUILD_DIR)/$(BINARY_NAME)-$$goos-$$goarch$$ext" $(MAIN_PATH); \
+	done
+
+# ---------------------------------------------------------------------------
+# Size measurement: production binaries for the two measured platforms with
+# the production flag set. The date stamp is pinned so repeated runs on an
+# unchanged tree produce identical byte counts (reproducibility contract in
+# specs/010-dependency-policy/contracts/measurement-contract.md). Changing the
+# flags or naming here invalidates the recorded baseline in
+# .agents/dependency-policy.md — re-record it.
+# ---------------------------------------------------------------------------
+SIZE_PLATFORMS = linux/amd64 windows/amd64
+SIZE_DATE ?= 2000-01-01T00:00:00Z
+
+size:
+	@mkdir -p $(BUILD_DIR)
+	@for platform in $(SIZE_PLATFORMS); do \
+		goos=$${platform%%/*}; \
+		goarch=$${platform##*/}; \
+		ext=""; \
+		if [ "$$goos" = "windows" ]; then ext=".exe"; fi; \
+		bin="$(BUILD_DIR)/$(BINARY_NAME).$$goos-$$goarch$$ext"; \
+		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 \
+			go build -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(SIZE_DATE)" \
+			-o "$$bin" $(MAIN_PATH) || exit 1; \
+		printf '%s  %s bytes\n' "$$platform" "$$(wc -c < "$$bin")"; \
 	done
 
 docker-build:
