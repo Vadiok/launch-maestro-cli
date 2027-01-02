@@ -18,7 +18,8 @@ make build
 
 ```
 api/                          # Public Go API wrapping config and launcher
-cmd/launch-maestro-cli/main.go    # CLI entry, flags, wiring
+cmd/launch-maestro-cli/       # Thin CLI entry point and wiring (delegates to internal/cli)
+internal/cli/                 # Subcommands, flags, PID-store path, tables, exit-code classification
 internal/config/              # Config types, YAML, validation, topo sort
 internal/launcher/            # Process execution, deps, context, signals
 internal/logger/              # slog wrapper, JSON output
@@ -64,7 +65,7 @@ type Command struct {
 | Shell mode, Windows | `cmd.exe /S /C` with C-runtime argument encoding plus caret escaping, payload set as the raw `SysProcAttr.CmdLine` | `internal/config/shell_windows.go`, `internal/config/shell.go`, `internal/launcher/shellcmd_windows.go` |
 | Shell mode, percent references | warning naming the argument position and the reference before the start; the run continues | `internal/launcher/shellwarn.go` |
 | Stop of an unverifiable or reused process | nothing is signaled, the command is reported as not stopped | `internal/launcher/pidstore.go` |
-| `--force-unverified` / `StopUnverified` | signals after a loud warning | `internal/launcher/pidstore.go`, `cmd/launch-maestro-cli/main.go` |
+| `--force-unverified` / `StopUnverified` | signals after a loud warning | `internal/launcher/pidstore.go`, `internal/cli/stop.go` |
 | Interrupted run | no process starts after the interruption, every skipped command is named once in the log and in the error, exit status 1 | `internal/launcher/launcher.go` |
 
 ## Test Patterns

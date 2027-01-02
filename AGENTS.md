@@ -24,20 +24,23 @@ The project follows a modular package structure:
 api/            # Public Go API wrapping config and launcher for external consumers
 
 internal/
+├── cli/        # Subcommands (one file each), flag registration, PID-store
+│               # path helper, table rendering, exit-code classification
 ├── config/     # Configuration loading, validation, topological sorting
 ├── launcher/   # Command execution, process management, dependency handling
 └── logger/     # Structured logging (slog-based)
 
 cmd/
-└── launch-maestro-cli/  # CLI entry point
+└── launch-maestro-cli/  # Thin CLI entry point and wiring only
 ```
 
 **Package Responsibilities:**
 - `api` - Public Go API wrapping `config` and `launcher` for external consumers
+- `cli` - Subcommand registry (one file per subcommand), flag registration, the single PID-store path construction site, ragged-row-safe table rendering, and the single error-to-exit-code classification
 - `config` - Pure data structures, YAML parsing, validation, topological sort
 - `launcher` - Process execution, context handling, signal management
 - `logger` - Centralized logging with JSON output
-- `cmd/launch-maestro-cli` - Flag parsing, wiring, graceful shutdown
+- `cmd/launch-maestro-cli` - Thin entry point: injects the build information, delegates to `internal/cli.Run`, and keeps the compatibility shim for the unmodified behavioral oracle (`main_test.go`)
 
 ### 3. Code Style
 - Follow standard Go conventions (Effective Go, Go Code Review Comments)

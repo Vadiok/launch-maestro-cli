@@ -120,9 +120,12 @@ launch-maestro-cli/
 │   ├── api.go
 │   └── api_test.go
 ├── cmd/
-│   └── launch-maestro-cli/    # CLI entry point
+│   └── launch-maestro-cli/    # Thin CLI entry point (main.go delegates to internal/cli)
 │       └── main.go
 ├── internal/
+│   ├── cli/                   # Subcommands (one file each), flags, classification
+│   │   ├── cli.go
+│   │   └── classify.go
 │   ├── config/                # Config types, YAML, validation, topo sort
 │   │   ├── config.go
 │   │   └── config_test.go
@@ -161,7 +164,7 @@ launch-maestro-cli/
 1. Create `internal/newpkg/`
 2. Add `newpkg.go` with public API
 3. Add `newpkg_test.go`
-4. Import in `cmd/launch-maestro-cli/main.go` if needed
+4. Import in `internal/cli` (the CLI behavior) or `cmd/launch-maestro-cli/main.go` (the wiring) if needed
 
 ## Debugging
 

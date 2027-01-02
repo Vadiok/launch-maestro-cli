@@ -1,23 +1,20 @@
-<!-- Sync Impact Report
-Version change: 1.1.0 -> 1.2.0
-Modified principles: IV. Automated Quality Gates (expanded with formatting requirements)
-Added sections: none
-Removed sections: none
-Follow-up TODOs: none
--->
 # Launch Maestro Constitution
 
 ## Core Principles
 
 ### I. Modular Architecture
 
-Launch Maestro MUST keep its code organized by responsibility in four packages:
+Launch Maestro MUST keep its code organized by responsibility in five packages:
 `internal/config` (data structures, YAML parsing, validation, topological sort,
 platform shell invocation), `internal/launcher` (process execution, dependency
 handling, context and signal management, PID tracking), `internal/logger`
-(structured logging), and `cmd/launch-maestro-cli` (flag parsing, wiring,
-graceful shutdown). The `api/` directory is the only public surface and MUST
-remain outside `internal/`; it re-exports the configuration types as aliases
+(structured logging), `internal/cli` (the subcommand registry and its one-file-
+per-subcommand implementations, flag registration, the PID-store path helper,
+table rendering, and the single error-to-exit-code classification), and
+`cmd/launch-maestro-cli` (the thin entry point and wiring only: it injects the
+build information and delegates to `internal/cli.Run`). The `api/` directory is
+the only public surface and MUST remain outside `internal/`; it re-exports the
+configuration types as aliases
 and exposes a `Runner` that accepts an injected logger, writer, PID store, and
 start/stop callbacks. A package MUST NOT reach into another package for work
 that belongs to a third one, and coupling between packages MUST go through
@@ -218,4 +215,4 @@ consumers who cannot be forced to upgrade in lockstep with the tool.
 - A change that invalidates a principle MUST update the corresponding code,
   tests, and documentation in the same change set.
 
-**Version**: 1.2.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-24
+**Version**: 1.3.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2027-01-02
