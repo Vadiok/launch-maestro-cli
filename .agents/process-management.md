@@ -113,6 +113,7 @@ updates proceed with the caveat that concurrent invocations may
 race.
 
 ## Files
+- `internal/launcher/terminate.go` — the single termination protocol shared by the launch, health-check and stop paths: identity verification, group signals, grace wait, verified escalation and teardown wait (all timing and escalation policy lives here)
 - `internal/launcher/pidstore.go` — atomic JSON store
 - `internal/launcher/sysproc_unix.go` — Unix process-group signal helpers (Setsid, pgid management); zombie detection is handled by platform-specific files
 - `internal/launcher/sysproc_linux.go` — Linux-specific: `isZombie` detection via `/proc` only; does NOT contain process-group management or Setsid
