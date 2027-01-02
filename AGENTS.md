@@ -66,6 +66,7 @@ cmd/
 | Process Management (PIDStore, stop) | [.agents/process-management.md](.agents/process-management.md) |
 | Public API Package | [.agents/api-package.md](.agents/api-package.md) |
 | Dependency Policy & Size Budget | [.agents/dependency-policy.md](.agents/dependency-policy.md) |
+| Module Map (packages, responsibilities, key files) | [.agents/module-map.md](.agents/module-map.md) |
 
 ---
 

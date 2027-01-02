@@ -244,14 +244,8 @@ reused by an unrelated process after the tracked one exited is never
 signaled.
 
 Which identity check the tool uses, and which signals are available, depends
-on the platform:
-
-| Platform | Identity check | Group liveness | Graceful signal | Forced escalation | Notes |
-|----------|----------------|----------------|-----------------|-------------------|-------|
-| Linux | start time of the process instance (via `/proc`), pinned with a pidfd handle; the start time must match | the whole process group (`kill(-pgid, 0)`) | verified group `SIGTERM` | verified group `SIGKILL` after the grace period | exact identity and group liveness; no raw-PID fallback |
-| macOS | start time via `sysctl`; no pidfd | the whole process group | verified group `SIGTERM` | verified group `SIGKILL` after the grace period | same as Linux |
-| Other Unix | start time unavailable | the whole process group | verified only for tracked entries; launch-time termination of the tool's own commands uses the unverified fallback with a one-time warning | verified group `SIGKILL` after the grace period | reduced identity guarantee; stop of an unverifiable entry requires `--force-unverified` |
-| Windows | creation time via `GetProcessTimes`; liveness via the process handle (exit code 259 is disambiguated with `WaitForSingleObject` / `GetProcessTimes`) | the whole process tree: the leader or any descendant, via a toolhelp process snapshot | console control event (`CTRL_BREAK_EVENT`) where a console is attached, then `taskkill /T` without `/F`; no leader-only forced kill during the grace period | `taskkill /T /F` after the grace period | a detached process (`DETACHED_PROCESS`) has no console, so the graceful phase is best effort and the forced whole-tree termination after the grace period is the guarantee |
+on the platform; the per-OS behavior is consolidated in the
+[platform capability matrix](.agents/platform-matrix.md).
 
 There is no raw-PID fallback: when the process group no longer exists, the
 command is reported as already stopped, and a PID that was reused by an
@@ -307,7 +301,9 @@ spans a delay or a long attached command. When advisory locking is
 unavailable on the platform or filesystem, a warning is logged naming
 the affected path (the store update lock file for store updates, the
 launch lock file for launches), and the store update or launch
-proceeds with the caveat that concurrent invocations may race.
+proceeds with the caveat that concurrent invocations may race. The per-OS
+locking implementations and their support levels are consolidated in the
+[platform capability matrix](.agents/platform-matrix.md).
 
 ### `validate` command
 
@@ -393,12 +389,11 @@ string and is never quoted, so pipelines and the other operators keep working.
 The `args` are appended to that string, and each of them is encoded so that it
 reaches the command byte for byte.
 
-The shell is chosen per command:
-
-| Platform | Default shell | Flags |
-|----------|---------------|-------|
-| Linux, macOS, the other Unix-like systems | `/bin/sh` | `-c` |
-| Windows | `cmd.exe` | `/S /C` |
+The shell is chosen per command: the documented default of the platform
+(`/bin/sh -c` on Unix-like systems, `cmd.exe /S /C` on Windows) unless a
+command names its own with `shell_path`; see the
+[platform capability matrix](.agents/platform-matrix.md) for the per-OS
+shell invocation behavior.
 
 The environment variable `SHELL` is never consulted: the shell of the login
 environment may be `fish`, `nushell` or `csh`, whose `-c` and quoting rules
@@ -430,18 +425,11 @@ outside a quoted region (`&`, `|`, `<`, `>`, `^` and the newline) is escaped
 with `^`; and the whole payload is wrapped in one pair of double quotes and
 handed to `cmd.exe /S /C`.
 
-Two limitations remain on Windows:
-
-- `cmd.exe` expands a percent reference to a variable that is set — including a
-  variable that is set to an empty value — and no quoting prevents it. When an
-  argument contains such a reference and the variable is set in the environment
-  of the command, a warning that names the command, the position of the
-  argument and the reference itself (never the text of the argument) is printed
-  on standard error before the command starts, and the run continues. A
-  reference to a variable that is not set reaches the command unchanged, and so
-  does `!VAR!`, because the delayed expansion of `cmd.exe` is off by default.
-- A `shell_path` that names another shell on Windows replaces `cmd.exe`, and
-  the arguments then follow the quoting rules of that shell.
+Two limitations remain on Windows — `cmd.exe` expands a percent reference to
+a variable that is set (no quoting prevents it; a pre-start warning is
+printed and the run continues), and a `shell_path` naming another shell
+replaces `cmd.exe` with that shell's quoting rules. See the
+[platform capability matrix](.agents/platform-matrix.md) for the details.
 
 ### Environment variables
 

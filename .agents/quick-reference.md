@@ -23,6 +23,8 @@ internal/cli/                 # Subcommands, flags, PID-store path, tables, exit
 internal/config/              # Config types, YAML, validation, topo sort
 internal/launcher/            # Process execution, deps, context, signals
 internal/logger/              # slog wrapper, JSON output
+internal/testutil/            # Shared test helpers (trapped_process.go, wait.go,
+                              # trapped_process_{unix,windows}.go)
 ```
 
 ## Key Types

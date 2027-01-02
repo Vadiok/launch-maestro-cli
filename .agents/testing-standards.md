@@ -28,10 +28,15 @@ internal/
 ## Running Tests
 
 ```bash
-# All tests with race detector
+# All tests (no race detector; generates coverage.out)
 make test
 # or
-go test -race -v ./...
+go test -v -coverprofile=coverage.out ./...
+
+# With race detector
+make coverage
+# or
+go test -race -coverprofile=coverage.out ./...
 
 # Specific package
 go test -race -v ./internal/config/
@@ -312,6 +317,10 @@ stubborn real processes:
   the group-signal and kill primitives entirely
 
 ## Coverage Goals
+
+These are aspirational targets, not hard gates. They are monitored by the
+coverage job, but nothing in CI or the Makefile enforces them — the CI
+coverage step only uploads `coverage.out` as an artifact.
 
 | Package | Target |
 |---------|--------|

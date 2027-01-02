@@ -30,8 +30,11 @@ make build
 # Build the binary
 make build
 
-# Run all tests with race detector
+# Run all tests (no race detector; generates coverage.out)
 make test
+
+# Run tests with the race detector and print coverage
+make coverage
 
 # Run linter (golangci-lint)
 make lint
@@ -64,8 +67,10 @@ All checks must pass:
 1. `make fmt-check` - formatting (gofumpt, goimports, gci); the `lint` job runs this before the linter
 2. `go build ./...`
 3. `go vet ./...`
-4. `go test -race -coverprofile=coverage.out ./...`
+4. `go test -race -coverprofile=coverage.out ./...` - note the race detector runs here and in `make coverage`, not in `make test`
 5. `golangci-lint run ./...`
+6. `govulncheck ./...` - the `vuln` job, pinned to govulncheck v1.11.0
+7. `cross-build` - `go build ./...` for the linux/darwin/windows × amd64/arm64 matrix
 
 ## Pre-commit Checklist
 
@@ -106,40 +111,82 @@ format-on-save does not do, so run `make fmt` before committing and `make fmt-ch
 launch-maestro-cli/
 ├── AGENTS.md              # AI agent instructions
 ├── .agents/
+│   ├── api-package.md         # Public API package guide
+│   ├── contributing.md        # PR process
+│   ├── dependency-policy.md   # Dependency acceptance and size budget
 │   ├── development-setup.md   # This file
-│   ├── quick-reference.md     # Project structure quick reference
-│   ├── process-management.md  # PID/store/stop mechanics
+│   ├── linting-config.md      # Linter configuration guide
+│   ├── process-management.md   # PID/store/stop mechanics
+│   ├── quick-reference.md     # Cheat sheet
+│   ├── testing-standards.md   # Test patterns and coverage
 │   ├── skills/                # Skill helper guides
-│   │   ├── autofix-lint.md
 │   │   ├── add-config-field.md
+│   │   ├── autofix-lint.md
 │   │   └── debug-process-issues.md
 │   └── to-do/
 │       ├── BUGS.md            # Defect tracking
-│       └── FEATURES.md        # Enhancement tracking
+│       ├── FEATURES.md        # Enhancement tracking
+│       └── REFACTORING.md     # Refactoring roadmap
 ├── api/                       # Public Go API wrapping config and launcher
 │   ├── api.go
-│   └── api_test.go
+│   ├── api_test.go
+│   ├── sysproc_unix_test.go
+│   └── sysproc_windows_test.go
 ├── cmd/
 │   └── launch-maestro-cli/    # Thin CLI entry point (main.go delegates to internal/cli)
-│       └── main.go
+│       ├── main.go
+│       ├── main_test.go       # Compatibility shim for the behavioral oracle
+│       ├── sysproc_unix_test.go
+│       └── sysproc_windows_test.go
 ├── internal/
-│   ├── cli/                   # Subcommands (one file each), flags, classification
-│   │   ├── cli.go
-│   │   └── classify.go
+│   ├── cli/                   # Subcommands (one file each), flags, PID-store paths, tables, classification
+│   │   ├── add.go, remove.go, init.go     # Entry management subcommands
+│   │   ├── env.go, list.go, status.go     # Inspection subcommands
+│   │   ├── run.go, stop.go, stop_all.go    # Execution/termination subcommands
+│   │   ├── validate.go, version.go         # Utility subcommands
+│   │   ├── classify.go                     # Error-to-exit-code classification
+│   │   ├── cli.go, flags.go, paths.go      # Registry, flags, PID-store path helper
+│   │   ├── table.go                        # Ragged-row-safe table rendering
+│   │   └── *_test.go                       # Per-file tests
 │   ├── config/                # Config types, YAML, validation, topo sort
-│   │   ├── config.go
-│   │   └── config_test.go
-│   ├── launcher/              # Core execution logic
-│   │   ├── launcher.go
-│   │   └── launcher_test.go
-│   └── logger/                # Logging abstraction
-│       └── logger.go
+│   │   ├── config.go, config_test.go
+│   │   ├── durations.go, durations_test.go   # Seconds duration parser
+│   │   ├── env.go, env_test.go               # ${VAR:-default} expansion
+│   │   ├── shell.go, shell_test.go           # Shell parsing
+│   │   └── shell_unix.go, shell_windows.go   # Platform shell resolution (+ tests)
+│   ├── launcher/              # Core execution and process management
+│   │   ├── launcher.go, launcher_test.go
+│   │   ├── terminate.go, terminate_test.go, termination_matrix_test.go  # Unified termination
+│   │   ├── pidstore.go, pidstore_test.go    # PID store
+│   │   ├── filelock_unix.go, filelock_windows.go, filelock_other.go  # File locking
+│   │   ├── procid_darwin.go, procid_linux.go, procid_windows.go, procid_other.go
+│   │   ├── shellcmd_other.go, shellcmd_windows.go  # Shell command setup
+│   │   ├── shellwarn.go, shellwarn_other.go, shellwarn_windows.go, shellwarn_test.go
+│   │   ├── sysproc_darwin.go, sysproc_linux.go, sysproc_otherunix.go, sysproc_unix.go, sysproc_windows.go (+ tests)
+│   │   └── interrupt_test.go, processgroup_linux_test.go, testhelpers_test.go
+│   ├── logger/                # Logging abstraction
+│   │   └── logger.go, logger_test.go
+│   └── testutil/              # Shared stdlib-only test helpers (deterministic process tests)
+│       ├── trapped_process.go, trapped_process_test.go
+│       ├── trapped_process_unix.go, trapped_process_windows.go
+│       └── wait.go, wait_test.go
+├── specs/                     # spec-kit feature specifications (001-015)
+├── .specify/                  # spec-kit configuration, extensions, scripts, templates, manifests
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml             # fmt-check, build, vet, test -race, lint, vuln, cross-build
+│   │   └── release.yml        # Tag-triggered build matrix and GitHub Release
+│   └── dependabot.yml
 ├── .golangci.yml              # Linter configuration
+├── .opencode/commands/        # Generated mirror: spec-kit commands (do not hand-edit)
+├── .qwen/commands/            # Generated mirror: spec-kit commands (do not hand-edit)
+├── Dockerfile / .dockerignore
 ├── go.mod / go.sum            # Go module files
 ├── Makefile                   # Build automation
 ├── config.example.yaml        # Example configuration
+├── LICENSE
 ├── bin/                       # Build output (gitignored)
-├── README.md                  # User documentation
+└── README.md                  # User documentation
 ```
 
 ## Adding New Features
@@ -231,4 +278,23 @@ make release-dry TAG=v1.0.0
 The version of the binary comes from the git tag (`make build` uses
 `git describe`), so it does not have to be updated in the source.
 
-The GoReleaser (if configured) will handle cross-compilation and GitHub release.
+After the tag is pushed, the `.github/workflows/release.yml` workflow takes
+over: it cross-compiles the binary for the linux/darwin/windows ×
+amd64/arm64 matrix (UPX-compressing the Linux builds and smoke-testing
+linux-amd64), uploads the artifacts, and creates the GitHub Release with
+them attached.
+
+## Generated command mirrors
+
+`.opencode/commands/` and `.qwen/commands/` are generated mirrors of a
+single source: the spec-kit CLI core commands plus the extension commands
+under `.specify/extensions/{assess,bug,worktrees}/commands/`. They must
+never be hand-edited; regenerate them from the source instead.
+
+The SHA-256 manifests `.specify/integrations/opencode.manifest.json` and
+`.specify/integrations/qwen.manifest.json` are the record of truth for what
+each mirror should contain.
+
+Note the reported state (not drift): the 11 extension commands
+(`speckit.assess.*`, `speckit.bug.*`, `speckit.worktrees.*`) are installed
+only in the opencode mirror, consistent with what the manifests record.

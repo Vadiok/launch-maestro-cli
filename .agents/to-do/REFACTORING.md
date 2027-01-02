@@ -382,7 +382,8 @@ Checklist
 ## REF-14 · Agent-facing documentation and repository hygiene
 (R1 REF-12 + R2 REF-10)
 
-Area: repo root (`analysis-report.md`, `remediation-suggestions.md`),
+Area: repo root (the historical `analysis-report.md` and
+`remediation-suggestions.md` were deleted; see git history),
 `.opencode/commands/`, `.qwen/commands/`, `AGENTS.md`, `.agents/*`, `.agents/to-do/*`.
 
 About. Historical review artifacts sit next to live code; the two speckit command dirs
