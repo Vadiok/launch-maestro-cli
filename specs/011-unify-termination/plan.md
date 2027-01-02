@@ -105,3 +105,77 @@ REF-01 recommendation. No new packages, no new build tags, no directory moves
 ## Complexity Tracking
 
 No violations to justify.
+
+## Phase 6: Checklist Ambiguity Resolutions
+
+Decisions recorded here resolve ambiguities raised in
+`checklists/behavior-equivalence.md` that the implementation already
+settles. The checklist itself is reviewer-owned and left untouched; every
+item remains unchecked for the reviewer to evaluate. Evidence is
+`file:line` at HEAD of branch `011-unify-termination`.
+
+- **CHK012 (ctx-cancellation semantics)** — DECIDED by implementation
+  (documented deviation since 30e9004): in **polling mode** (the stop
+  path, no `Done` channel) the context is honored during the grace wait
+  and the teardown wait — a canceled context ends the wait with the
+  context error and no forced kill is issued after cancellation
+  (`terminate.go` `awaitGracePolling`, `awaitTeardownPolling`; pinned by
+  `TestTerminateTree_StopPathCanceledContext` and
+  `TestTerminateTree_ContextCanceledDuringGraceWait`). In **leader mode**
+  (launch/health-check paths) the context is deliberately ignored: the
+  caller invokes the protocol *after* its context is done, and the
+  teardown must still complete so no child outlives the launcher
+  (`terminate.go` `terminateTreeLeader` doc comment, BUG-03, T079, T080).
+  A signal already delivered is never unsent.
+- **CHK021 / CHK037 (FR-006 removals vs FR-008 byte-stability)** — DECIDED
+  by baseline audit: both removals are no-ops against the pinned
+  post-BUGS baseline. The Unix launch path had no 50 ms delivery-vs-exit
+  wait at baseline (research.md Finding 3), and the committed protocol
+  contains none (the only `time.Sleep` calls in `terminate.go` are the
+  AWAIT_TEARDOWN liveness polls). Exactly one forced group kill per
+  escalation is issued in both protocol modes (`terminate.go`
+  `escalateTree`, `terminateTreePolling` — one `verifyAndSignalGroup(SIGKILL,
+  true)` each), so no observable log or timing changes arise from
+  FR-006. Group-already-gone at escalation remains a silent no-op
+  (`terminationGroupAlreadyGone`), matching baseline.
+- **CHK007 (scope of the one-time BUG-10 warning)** — DECIDED by
+  implementation: the warning is one-time per `Launcher` instance
+  (`launcher.go` `unverifiedWarned` flag behind `unverifiedWarnMu`),
+  shared by the launch and health-check paths collectively; it is not
+  repeated per call or per process. The stop path never emits it — the
+  operator decides via `--force-unverified` (`pidstore.go`
+  `confirmStopEntry`). Pinned by `TestTerminateTree_UnverifiedPlatformFallback`
+  (asserts the warning is not repeated) and the BUG-10 regression tests.
+- **CHK024 (does test-helper refactoring count as modification under
+  SC-002?)** — DECIDED in practice (authorized in dc6267): mechanical
+  symbol renames in `sysproc_test.go`, `processgroup_linux_test.go` and
+  `sysproc_windows_runtime_test.go` replaced references to deleted
+  wrapper functions; every assertion, wait and failure message is
+  unchanged (`git diff e97392f..HEAD --` those files shows renames
+  only). SC-002 is interpreted as: no assertion may be weakened;
+  renames required by deleted production symbols are permitted.
+- **CHK036 (definition of "verified group SIGKILL")** — DECIDED by
+  implementation: it means exactly the same identity re-verification as
+  the SIGTERM step, performed immediately before the forced group signal
+  by `signalGroupAfterVerify` (`terminate.go`), including the
+  unverified-platform fallback and one-time warning. No stronger or
+  separate verification exists.
+- **CHK038 (pinned-handle fast path, objectively checkable)** — CONFIRMED
+  preserved: `openProcessHandle` + `processHandle.confirmed` pin the
+  instance on Linux (pidfd) and Windows (OpenProcess);
+  `procid_darwin.go`/`procid_other.go` return unconfirmed handles as
+  the documented fallback. Consumed only through `confirmIdentity`
+  (`pidstore.go`), which gates the stop path before `terminateTree`; the
+  usage set is identical to the pre-refactor baseline (verified by
+  `git grep` at e97392f).
+
+**Escalated to the reviewer (not decided here):** all remaining checklist
+items are requirements-quality judgments about the spec text and stay
+unchecked: CHK001–CHK006, CHK008–CHK011, CHK013, CHK015, CHK016–CHK020,
+CHK022, CHK023, CHK025–CHK035. The interaction note (CHK014/CHK021/
+CHK037 must be resolved together) is addressed for CHK021/CHK037 above;
+CHK014 remains open because it asks whether the
+`WithStartTimeRecheck`/`WithGroupAlive` injection points must be
+preserved as API — the implementation preserved them and feeds
+`terminationRequest`'s primitive fields, but the reviewer must confirm
+that as a requirement.

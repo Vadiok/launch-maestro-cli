@@ -25,8 +25,8 @@
 
 **Purpose**: Establish the shared component skeleton and its dependency-injection shape before any protocol logic moves.
 
-- [ ] T001 Create `internal/launcher/terminate.go` with the package doc comment placeholder, the `terminationRequest` struct and its option/injection fields per data-model.md `TerminationRequest` (Name, Entry, Grace, Caller, Done) and `PlatformPrimitives` (recheckStartTime, groupAlive, signalGroup, forceKillGroup, processGone, logger, one-time-warning state) — fields unexported, no protocol logic yet
-- [ ] T002 Define the `terminationOutcome` result type in `internal/launcher/terminate.go` covering all per-step outcomes from contracts/termination-component.md §Guarantees (identity withheld, signal failed, group already gone, teardown deadline expired, completed)
+- [x] T001 Create `internal/launcher/terminate.go` with the package doc comment placeholder, the `terminationRequest` struct and its option/injection fields per data-model.md `TerminationRequest` (Name, Entry, Grace, Caller, Done) and `PlatformPrimitives` (recheckStartTime, groupAlive, signalGroup, forceKillGroup, processGone, logger, one-time-warning state) — fields unexported, no protocol logic yet
+- [x] T002 Define the `terminationOutcome` result type in `internal/launcher/terminate.go` covering all per-step outcomes from contracts/termination-component.md §Guarantees (identity withheld, signal failed, group already gone, teardown deadline expired, completed)
 
 **Checkpoint**: Skeleton compiles; `make vet` clean.
 
@@ -38,11 +38,11 @@
 
 **⚠️ CRITICAL**: No user story work can begin until this phase is complete.
 
-- [ ] T003 Implement the full TerminationProtocol state machine in `internal/launcher/terminate.go` per data-model.md §TerminationProtocol: VERIFY → SIGTERM → GRACE → VERIFIED_SIGKILL → AWAIT_TEARDOWN, with `terminateTree(ctx, req)` as the single entry point; move `signalGroupAfterVerify` from `internal/launcher/pidstore.go` into `terminate.go` as the VERIFY step (shared by both paths today)
-- [ ] T004 Implement grace and teardown timing as parameterized constants in `internal/launcher/terminate.go` preserving current observable values per data-model.md §TerminationRequest.Grace and research.md §4: 10 ms group-liveness poll, 2 s teardown deadline, caller-supplied grace (grace zero ⇒ escalate immediately after SIGTERM)
-- [ ] T005 Write the doc comment on `terminateTree` in `internal/launcher/terminate.go` as the single documentation site for the protocol (FR-007): ordered steps, grace semantics, escalation, identity re-verification, one-time warning
-- [ ] T006 Write termination-matrix tests in `internal/launcher/terminate_test.go` covering the six scenarios from research.md Decision 5 (TERM-ignoring group, leader-exits-first, identity mismatch, grace=0, group-already-gone at escalation, unverified-platform fallback); table-driven, stdlib-only, `TestTerminateTree_<Scenario>` naming per constitution §III
-- [ ] T007 Run `go test -race ./internal/launcher/` and confirm the matrix in `internal/launcher/terminate_test.go` passes before any call-site migration
+- [x] T003 Implement the full TerminationProtocol state machine in `internal/launcher/terminate.go` per data-model.md §TerminationProtocol: VERIFY → SIGTERM → GRACE → VERIFIED_SIGKILL → AWAIT_TEARDOWN, with `terminateTree(ctx, req)` as the single entry point; move `signalGroupAfterVerify` from `internal/launcher/pidstore.go` into `terminate.go` as the VERIFY step (shared by both paths today)
+- [x] T004 Implement grace and teardown timing as parameterized constants in `internal/launcher/terminate.go` preserving current observable values per data-model.md §TerminationRequest.Grace and research.md §4: 10 ms group-liveness poll, 2 s teardown deadline, caller-supplied grace (grace zero ⇒ escalate immediately after SIGTERM)
+- [x] T005 Write the doc comment on `terminateTree` in `internal/launcher/terminate.go` as the single documentation site for the protocol (FR-007): ordered steps, grace semantics, escalation, identity re-verification, one-time warning
+- [x] T006 Write termination-matrix tests in `internal/launcher/terminate_test.go` covering the six scenarios from research.md Decision 5 (TERM-ignoring group, leader-exits-first, identity mismatch, grace=0, group-already-gone at escalation, unverified-platform fallback); table-driven, stdlib-only, `TestTerminateTree_<Scenario>` naming per constitution §III
+- [x] T007 Run `go test -race ./internal/launcher/` and confirm the matrix in `internal/launcher/terminate_test.go` passes before any call-site migration
 
 **Checkpoint**: Foundation ready — the shared component exists and is tested in isolation.
 
@@ -56,11 +56,11 @@
 
 ### Implementation for User Story 1
 
-- [ ] T008 [US1] Replace the `terminateProcessGroup` / `waitForRemainingGroup` / `escalateProcessGroup` trio in `internal/launcher/launcher.go` with calls to `terminateTree`, preserving the launch-path `done`-channel mode and `healthCheckProbeGrace` per data-model.md `TerminationRequest.Done` and `TerminationRequest.Grace`
-- [ ] T009 [US1] Migrate `PIDStore.Stop` in `internal/launcher/pidstore.go` from `terminateTracked`/`waitForStop` to `terminateTree` in polling mode (no Done channel), preserving `StopResult`/`StopAllReport` public shape and the 100 ms stop-phase polling behavior; keep the `WithStartTimeRecheck`/`WithGroupAlive` injection points feeding `TerminationRequest`'s primitive fields
-- [ ] T010 [US1] Delete the now-dead `terminateProcessGroup`, `waitForRemainingGroup`, `escalateProcessGroup`, `terminateTracked` and `waitForStop` bodies and their private helpers from `internal/launcher/launcher.go` and `internal/launcher/pidstore.go`; keep `reapExitedLeader`, `warnUnverifiedIdentity` and `logTermination` semantics inside the shared layer
-- [ ] T011 [US1] Confirm `runHealthCheck` in `internal/launcher/launcher.go` routes probe cleanup through the same entry point with the same grace and log message ("health check terminated")
-- [ ] T012 [US1] Run the full regression suite unmodified: `go test -race ./internal/launcher/ -run 'TestBUG|TestStop|TestInterrupt|TestProcessGroup'`; verify with `git diff --stat` that no BUG regression `*_test.go` changed (SC-002)
+- [x] T008 [US1] Replace the `terminateProcessGroup` / `waitForRemainingGroup` / `escalateProcessGroup` trio in `internal/launcher/launcher.go` with calls to `terminateTree`, preserving the launch-path `done`-channel mode and `healthCheckProbeGrace` per data-model.md `TerminationRequest.Done` and `TerminationRequest.Grace`
+- [x] T009 [US1] Migrate `PIDStore.Stop` in `internal/launcher/pidstore.go` from `terminateTracked`/`waitForStop` to `terminateTree` in polling mode (no Done channel), preserving `StopResult`/`StopAllReport` public shape and the 100 ms stop-phase polling behavior; keep the `WithStartTimeRecheck`/`WithGroupAlive` injection points feeding `TerminationRequest`'s primitive fields
+- [x] T010 [US1] Delete the now-dead `terminateProcessGroup`, `waitForRemainingGroup`, `escalateProcessGroup`, `terminateTracked` and `waitForStop` bodies and their private helpers from `internal/launcher/launcher.go` and `internal/launcher/pidstore.go`; keep `reapExitedLeader`, `warnUnverifiedIdentity` and `logTermination` semantics inside the shared layer
+- [x] T011 [US1] Confirm `runHealthCheck` in `internal/launcher/launcher.go` routes probe cleanup through the same entry point with the same grace and log message ("health check terminated")
+- [x] T012 [US1] Run the full regression suite unmodified: `go test -race ./internal/launcher/ -run 'TestBUG|TestStop|TestInterrupt|TestProcessGroup'`; verify with `git diff --stat` that no BUG regression `*_test.go` changed (SC-002)
 
 **Checkpoint**: One implementation exists; all three call sites use it; regressions green.
 
@@ -74,11 +74,11 @@
 
 ### Implementation for User Story 2
 
-- [ ] T013 [P] [US2] Narrow `internal/launcher/sysproc_unix.go` to the four primitives from contracts/termination-component.md §Platform backend contract (`signalGroup`, `forceKillGroup`, `processGroupAlive`, `processGone`); inline or delete `killProcessGroup`, `terminateProcess`, `killProcessGroupWithWatchdog` wrappers, keeping `os.ErrProcessDone` semantics and the never-signal-a-bare-PID rule
-- [ ] T014 [P] [US2] Narrow `internal/launcher/sysproc_windows.go` to the same four primitives, keeping the `windowsProcessOps` test injection and the emulated group semantics from data-model.md §PlatformPrimitives `forceKillGroup`
-- [ ] T015 [P] [US2] Verify `internal/launcher/sysproc_linux.go`, `internal/launcher/sysproc_darwin.go`, `internal/launcher/sysproc_otherunix.go` and `internal/launcher/procid_*.go` remain primitive-only (liveness/zombie queries, identity handles); no changes beyond what the narrowing requires
-- [ ] T016 [US2] Make `internal/launcher/terminate.go` the only caller of the primitives for termination; update any remaining direct callers in `internal/launcher/launcher.go` and `internal/launcher/pidstore.go` (e.g., liveness checks used by `PruneNotRunning` may keep read-only use of `processGone`/`groupAlive`)
-- [ ] T017 [US2] Cross-compile all six targets per constitution §VI: `make cross-build` (linux, darwin, windows × amd64, arm64, `CGO_ENABLED=0`); update the affected `sysproc_*_test.go` files only where they referenced deleted wrappers, without weakening any assertion
+- [x] T013 [P] [US2] Narrow `internal/launcher/sysproc_unix.go` to the four primitives from contracts/termination-component.md §Platform backend contract (`signalGroup`, `forceKillGroup`, `processGroupAlive`, `processGone`); inline or delete `killProcessGroup`, `terminateProcess`, `killProcessGroupWithWatchdog` wrappers, keeping `os.ErrProcessDone` semantics and the never-signal-a-bare-PID rule
+- [x] T014 [P] [US2] Narrow `internal/launcher/sysproc_windows.go` to the same four primitives, keeping the `windowsProcessOps` test injection and the emulated group semantics from data-model.md §PlatformPrimitives `forceKillGroup`
+- [x] T015 [P] [US2] Verify `internal/launcher/sysproc_linux.go`, `internal/launcher/sysproc_darwin.go`, `internal/launcher/sysproc_otherunix.go` and `internal/launcher/procid_*.go` remain primitive-only (liveness/zombie queries, identity handles); no changes beyond what the narrowing requires
+- [x] T016 [US2] Make `internal/launcher/terminate.go` the only caller of the primitives for termination; update any remaining direct callers in `internal/launcher/launcher.go` and `internal/launcher/pidstore.go` (e.g., liveness checks used by `PruneNotRunning` may keep read-only use of `processGone`/`groupAlive`)
+- [x] T017 [US2] Cross-compile all six targets per constitution §VI: `make cross-build` (linux, darwin, windows × amd64, arm64, `CGO_ENABLED=0`); update the affected `sysproc_*_test.go` files only where they referenced deleted wrappers, without weakening any assertion
 
 **Checkpoint**: Backends are policy-free; a new port inherits the protocol by implementing four functions.
 
@@ -92,10 +92,10 @@
 
 ### Implementation for User Story 3
 
-- [ ] T018 [US3] Audit the unified protocol in `internal/launcher/terminate.go` for any fixed delivery-vs-exit wait and remove it — per research.md Finding 3 the Unix launch path no longer has a 50 ms wait, so confirm none was reintroduced during migration; leader exit must be observed only via the `Done` channel or `processGroupAlive` polling per data-model.md `TerminationRequest.Done`
-- [ ] T019 [US3] Audit the Windows kill path in `internal/launcher/sysproc_windows.go` (taskkill/watchdog) per research.md Finding 3 and quickstart.md §6: remove any redundant second forced kill so exactly one `forceKillGroup` call per escalation issues one verified group SIGKILL (FR-006), with group-already-gone remaining a silent no-op per data-model.md §TerminationProtocol state VERIFIED_SIGKILL
-- [ ] T020 [US3] Verify the pinned-handle fast path (`openProcessHandle` + `confirmed` in `internal/launcher/procid_linux.go`, `procid_windows.go`, fallback in `procid_darwin.go`/`procid_other.go`) is preserved end-to-end through `terminateTree`, including the one-time BUG-10 warning on fallback platforms
-- [ ] T021 [US3] Re-run the grace-window and residual-window tests: `go test -race ./internal/launcher/`; confirm the README residual-window table still matches implemented behavior and update `README.md` wording only if the audit found a real discrepancy (FR-007)
+- [x] T018 [US3] Audit the unified protocol in `internal/launcher/terminate.go` for any fixed delivery-vs-exit wait and remove it — per research.md Finding 3 the Unix launch path no longer has a 50 ms wait, so confirm none was reintroduced during migration; leader exit must be observed only via the `Done` channel or `processGroupAlive` polling per data-model.md `TerminationRequest.Done`
+- [x] T019 [US3] Audit the Windows kill path in `internal/launcher/sysproc_windows.go` (taskkill/watchdog) per research.md Finding 3 and quickstart.md §6: remove any redundant second forced kill so exactly one `forceKillGroup` call per escalation issues one verified group SIGKILL (FR-006), with group-already-gone remaining a silent no-op per data-model.md §TerminationProtocol state VERIFIED_SIGKILL
+- [x] T020 [US3] Verify the pinned-handle fast path (`openProcessHandle` + `confirmed` in `internal/launcher/procid_linux.go`, `procid_windows.go`, fallback in `procid_darwin.go`/`procid_other.go`) is preserved end-to-end through `terminateTree`, including the one-time BUG-10 warning on fallback platforms
+- [x] T021 [US3] Re-run the grace-window and residual-window tests: `go test -race ./internal/launcher/`; confirm the README residual-window table still matches implemented behavior and update `README.md` wording only if the audit found a real discrepancy (FR-007)
 
 **Checkpoint**: Protocol is as simple as its doc comment; behavior unchanged.
 
@@ -105,11 +105,11 @@
 
 **Purpose**: Whole-feature gates and documentation.
 
-- [ ] T022 [P] Run the full quality gate: `make fmt && make vet && make test && make lint`; launcher coverage ≥80% (constitution §III)
-- [ ] T023 [P] Run the single-implementation audit greps from quickstart.md §3 and fix any hit outside `internal/launcher/terminate.go`
-- [ ] T024 Execute the full validation guide in `specs/011-unify-termination/quickstart.md` end-to-end (race suite, unmodified-regression check, cross-builds, E2E spot checks with `/tmp/lm`)
-- [ ] T025 Confirm documentation consistency: `AGENTS.md` and `.agents/process-management.md` still describe the stop path accurately; correct any statement contradicting the unified component per constitution §Workflow
-- [ ] T026 Review the reviewer checklist `specs/011-unify-termination/checklists/behavior-equivalence.md` — resolve any unchecked ambiguity items (esp. CHK012 ctx-cancellation, CHK021/CHK037 FR-006 vs FR-008) and record decisions in the spec or plan before merge
+- [x] T022 [P] Run the full quality gate: `make fmt && make vet && make test && make lint`; launcher coverage ≥80% (constitution §III)
+- [x] T023 [P] Run the single-implementation audit greps from quickstart.md §3 and fix any hit outside `internal/launcher/terminate.go`
+- [x] T024 Execute the full validation guide in `specs/011-unify-termination/quickstart.md` end-to-end (race suite, unmodified-regression check, cross-builds, E2E spot checks with `/tmp/lm`)
+- [x] T025 Confirm documentation consistency: `AGENTS.md` and `.agents/process-management.md` still describe the stop path accurately; correct any statement contradicting the unified component per constitution §Workflow
+- [x] T026 Review the reviewer checklist `specs/011-unify-termination/checklists/behavior-equivalence.md` — resolve any unchecked ambiguity items (esp. CHK012 ctx-cancellation, CHK021/CHK037 FR-006 vs FR-008) and record decisions in the spec or plan before merge
 
 ---
 
