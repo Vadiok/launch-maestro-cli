@@ -158,7 +158,11 @@ Debug level to `api.WithLogger`:
 
 ```go
 log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-runner := api.NewRunner(cfg, api.WithLogger(log))
+runner, err := api.NewRunner(cfg, api.WithLogger(log))
+if err != nil {
+	// a nil configuration is rejected at creation
+	return err
+}
 ```
 
 ### `add` command flags

@@ -3,10 +3,10 @@
 Public Go API for external libraries (e.g., Wails GUI).
 
 ## Key Types
-- `api.Config` — alias for `config.Config`
-- `api.Command` — alias for `config.Command`
-- `api.HealthCheck` — alias for `config.HealthCheck` (readiness probe of a command)
-- `api.StringOrList`, `api.DelaySeconds`, `api.TimeoutSeconds` — aliases for the matching config types
+- `api.Config` — the configuration type (command list plus settings)
+- `api.Command` — one process to launch (command line, env, dependencies)
+- `api.HealthCheck` — readiness probe of a command
+- `api.StringOrList`, `api.DelaySeconds`, `api.TimeoutSeconds` — YAML scalar types (string-or-list; delays and timeouts in seconds)
 - `api.Runner` — launches commands from config; reusable across runs
 - `api.LoadConfig(path)` — load YAML config (expands env vars, applies defaults)
 - `api.LoadConfigRaw(path)` — load YAML config for editing (keeps `${VAR}` placeholders)
@@ -20,7 +20,9 @@ environment placeholders are expanded exactly once using the same
 expander as `config.Load`. A configuration that was already expanded
 (`api.LoadConfig` output, or one whose `envResolved` is set) is not
 expanded a second time. An expansion error is returned by `Run` before
-anything is launched.
+anything is launched. `api.NewRunner(cfg, opts...)` returns
+`(*Runner, error)`: a nil configuration is rejected at creation with a
+clear error and a nil runner; no side effects occur in that case.
 
 ## Editing a configuration
 Use the raw load, so that the `${VAR}` placeholders of the file are kept and
@@ -37,8 +39,11 @@ _ = api.SaveConfig(cfg, "config.yaml")
 import "github.com/vadiok/launch-maestro-cli/api"
 
 cfg, _ := api.LoadConfig("config.yaml")
-runner := api.NewRunner(cfg)
-err := runner.Run(ctx)
+runner, err := api.NewRunner(cfg)
+if err != nil {
+	return err // a nil configuration is rejected at creation
+}
+err = runner.Run(ctx)
 ```
 
 The runner enforces the shared launch guard: the store lock is acquired,

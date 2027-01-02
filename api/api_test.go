@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -326,7 +327,7 @@ func TestApi_Runner_Run(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -366,7 +367,7 @@ func TestApi_Runner_WithDelay(t *testing.T) {
 		t.Fatalf("AddCommand second: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -393,7 +394,7 @@ func TestApi_Runner_ContextCancelled(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	go func() {
@@ -474,7 +475,7 @@ func TestApi_Runner_StopAndStopAll(t *testing.T) {
 	}
 
 	var logs bytes.Buffer
-	runner := NewRunner(cfg, WithPIDStore(pidFile), WithLogger(logger.New(logger.WithWriter(&logs))))
+	runner, _ := NewRunner(cfg, WithPIDStore(pidFile), WithLogger(logger.New(logger.WithWriter(&logs))))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -526,7 +527,7 @@ func TestApi_Runner_WithWriter(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	runner := NewRunner(cfg, WithWriter(&buf))
+	runner, _ := NewRunner(cfg, WithWriter(&buf))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -552,7 +553,7 @@ func TestApi_Runner_DefaultLoggerDiscards(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -576,7 +577,7 @@ func TestApi_Runner_Callbacks(t *testing.T) {
 
 	var mutex sync.Mutex
 	var started, stopped []string
-	runner := NewRunner(cfg,
+	runner, _ := NewRunner(cfg,
 		WithStartCallback(func(name string) {
 			mutex.Lock()
 			started = append(started, name)
@@ -623,7 +624,7 @@ func TestApi_Runner_ConfigCopy(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 
 	// Changes to the caller's configuration after NewRunner must not affect
 	// the runner.
@@ -783,7 +784,7 @@ func TestApi_Runner_StopUnverified(t *testing.T) {
 	}
 
 	var logs bytes.Buffer
-	runner := NewRunner(NewConfig(),
+	runner, _ := NewRunner(NewConfig(),
 		WithPIDStore(pidFile),
 		WithLogger(logger.New(logger.WithWriter(&logs))),
 	)
@@ -885,7 +886,7 @@ commands:
 	}
 
 	pidFile := filepath.Join(tmpDir, "pids.json")
-	runner := NewRunner(cfg, WithPIDStore(pidFile))
+	runner, _ := NewRunner(cfg, WithPIDStore(pidFile))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -899,7 +900,7 @@ commands:
 	firstPID := waitForRunnerPID(t, runner)
 
 	// A second runner with the same store is refused by the shared guard.
-	second := NewRunner(cfg, WithPIDStore(pidFile))
+	second, _ := NewRunner(cfg, WithPIDStore(pidFile))
 	secondErr := second.Run(ctx)
 	if secondErr == nil {
 		t.Fatal("expected the second run to be refused")
@@ -941,7 +942,7 @@ func TestNewRunner_ExpandsRawEnvOnceAndDoesNotMutateCaller(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 
 	// The caller config is not mutated: the placeholder is still raw.
 	if got := cfg.Commands[0].Env["GREETING"]; got != "${LM_API_TEST_VAR}" {
@@ -972,7 +973,7 @@ func TestNewRunner_AppliesDefaults(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1007,7 +1008,7 @@ func TestNewRunner_ExpansionErrorReturnedFromRun(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 
 	// The caller config is not mutated.
 	if got := cfg.Commands[0].Args[0]; got != "${LM_API_TEST_MISSING_VAR:?required variable}" {
@@ -1048,7 +1049,7 @@ commands:
 		t.Fatalf("LoadConfig env: got %q, want %q", got, "expanded-value")
 	}
 
-	runner := NewRunner(cfg)
+	runner, _ := NewRunner(cfg)
 
 	// The caller config is not mutated.
 	if got := cfg.Commands[0].Env["GREETING"]; got != "expanded-value" {
@@ -1089,7 +1090,7 @@ func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
 		t.Fatalf("AddCommand: %v", err)
 	}
 
-	runner := NewRunner(cfg, WithPIDStore(pidFile))
+	runner, _ := NewRunner(cfg, WithPIDStore(pidFile))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1116,5 +1117,38 @@ func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
 	defer stopCancel()
 	if stopErr := runner.StopAll(stopCtx); stopErr != nil {
 		t.Errorf("StopAll cleanup: %v", stopErr)
+	}
+}
+
+// TestNewRunner_NilConfig verifies that a nil configuration is rejected at
+// creation with a clear error and a nil runner, with no panic.
+func TestNewRunner_NilConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []RunnerOption
+	}{
+		{name: "no options"},
+		{name: "with logger", opts: []RunnerOption{WithLogger(slog.New(slog.DiscardHandler))}},
+		{name: "with PID store", opts: []RunnerOption{WithPIDStore(filepath.Join(t.TempDir(), "pids.json"))}},
+		{name: "with callbacks", opts: []RunnerOption{
+			WithStartCallback(func(string) {}),
+			WithStopCallback(func(string) {}),
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, err := NewRunner(nil, tc.opts...)
+
+			if err == nil {
+				t.Fatal("expected an error for a nil configuration, got nil")
+			}
+			if !strings.Contains(err.Error(), "nil") {
+				t.Errorf("error should mention the nil configuration, got: %v", err)
+			}
+			if runner != nil {
+				t.Errorf("expected a nil runner, got %+v", runner)
+			}
+		})
 	}
 }
