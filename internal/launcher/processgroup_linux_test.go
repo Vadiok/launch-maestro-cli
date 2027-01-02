@@ -6,14 +6,88 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
+	"github.com/vadiok/launch-maestro-cli/internal/testutil"
 )
+
+// countLiveGroupMembers returns how many non-zombie members the process
+// group led by pgid currently has. Membership is read from
+// /proc/<pid>/stat, so the count is scoped to the exact process group and
+// never matches by command name or pattern.
+func countLiveGroupMembers(pgid int) int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+
+	live := 0
+	for _, entry := range entries {
+		candidate, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+
+		fields, ok := readProcStatFields(candidate)
+		if !ok || len(fields) < 3 {
+			continue
+		}
+
+		pgrp, err := strconv.Atoi(fields[2])
+		if err != nil || pgrp != pgid {
+			continue
+		}
+
+		if fields[0] != "Z" {
+			live++
+		}
+	}
+
+	return live
+}
+
+// waitForGroupMembers polls until the process group led by pgid has at
+// least wantMembers live members, and fails the test with failMsg when
+// that does not happen within the bounded timeout. The poll observes the
+// group composition directly; the interval is only a cadence, never a
+// synchronization gate.
+func waitForGroupMembers(t *testing.T, pgid, wantMembers int, failMsg string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for countLiveGroupMembers(pgid) < wantMembers {
+		if time.Now().After(deadline) {
+			t.Fatal(failMsg)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitForCommandPID polls the launcher tracking until the named command
+// is recorded, and returns its PID. It fails the test when the command is
+// not started within the bounded timeout.
+func waitForCommandPID(t *testing.T, launch *Launcher, name string) int {
+	t.Helper()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if pid, ok := launch.GetPIDs()[name]; ok {
+			return pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the command %q was not started", name)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // TestLauncher_Stop_KillsProcessGroup verifies that stopping a detached
 // command also stops the children it spawned, so that no processes are
@@ -37,7 +111,8 @@ commands:
 		t.Fatalf("Load config: %v", err)
 	}
 
-	launch := New(logger.New(), cfg, WithPIDStore(filepath.Join(tmpDir, "pids.json")))
+	pidFile := filepath.Join(tmpDir, "pids.json")
+	launch := New(logger.New(), cfg, WithPIDStore(pidFile))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -46,9 +121,15 @@ commands:
 		t.Fatalf("LaunchAll: %v", err)
 	}
 
-	if !waitForCommandRunning(t, "sleep 300", 5*time.Second) {
-		t.Fatal("the child processes were not started")
-	}
+	parentPID := testutil.WaitForStoreEntry(t, pidFile, "parent")
+
+	// Backstop: kill exactly the recorded process group on any exit
+	// path, never by name or pattern.
+	defer func() { _ = forceKillGroup(parentPID) }()
+
+	// The leader and both sleep children must be live, so the stop hits
+	// a populated group instead of passing vacuously.
+	waitForGroupMembers(t, parentPID, 3, "the child processes were not started")
 
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelStop()
@@ -57,21 +138,8 @@ commands:
 		t.Fatalf("Stop: %v", err)
 	}
 
-	// Force kill any remaining sleep processes that might not have been stopped
-	defer func() {
-		if processCommandRunning("sleep 300") {
-			runShellCommand("pkill -f 'sleep 300' || true")
-		}
-	}()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !processCommandRunning("sleep 300") {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatal("the child processes survived the stop of their parent")
+	// The children die with their group: no orphan may remain.
+	waitForGroupGone(t, parentPID)
 }
 
 // TestKillProcessGroupWithWatchdog_LeaderGone verifies that
@@ -79,60 +147,29 @@ commands:
 // when the group leader has already exited, so children that outlive the
 // leader (e.g. SIGTERM-ignoring children) are killed (BUG-03, T068).
 func TestKillProcessGroupWithWatchdog_LeaderGone(t *testing.T) {
-	cleanupSleep100()
+	// The helper starts a trapped shell in its own process group; the
+	// payload backgrounds sleep and exits, leaving sleep running in the
+	// group with no leader.
+	proc := testutil.StartTrappedProcess(t, "sleep 100 & exit 0")
 
-	// Test isolation: fail early if leftover sleep 100 processes exist,
-	// which would make the post-kill check unreliable.
-	if processCommandRunning("sleep 100 ") {
-		t.Fatal("test isolation: leftover sleep 100 process found before test start")
+	// Wait for the leader to be gone while sleep keeps the group alive.
+	deadline := time.Now().Add(5 * time.Second)
+	for !processGone(proc.PID) || !processGroupAlive(proc.PID) {
+		if time.Now().After(deadline) {
+			t.Fatal("sleep did not stay in the group after the leader exited")
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
-
-	// Start a shell in its own process group that backgrounds sleep and exits,
-	// leaving sleep running in the group with no leader.
-	cmd := exec.CommandContext(context.Background(), "sh", "-c", "sleep 100 & exit 0")
-	cmd.SysProcAttr = sysProcAttr(false)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	// Wait for the shell to exit; sleep 100 keeps running in the group.
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("Wait: %v", err)
-	}
-
-	waitForProcess(t, "sleep 100 ", true, "sleep 100 did not appear after the leader exited")
-
-	defer cleanupSleep100()
 
 	// The leader PID is gone, but the group still exists. The watchdog must
 	// still escalate to group SIGKILL (not skip because processStillOurs
 	// reports the leader gone).
-	if err := forceKillGroup(cmd.Process.Pid); err != nil {
+	if err := forceKillGroup(proc.PID); err != nil {
 		t.Fatalf("forceKillGroup: %v", err)
 	}
 
-	waitForProcess(t, "sleep 100 ", false, "sleep 100 survived group SIGKILL after the leader exited")
-}
-
-// cleanupSleep100 kills any leftover sleep 100 processes from previous runs.
-func cleanupSleep100() {
-	runShellCommand("pkill -9 -f 'sleep 100' || true")
-	time.Sleep(200 * time.Millisecond)
-}
-
-// waitForProcess waits up to 2 seconds for the process matching pattern to
-// be present (wantPresent=true) or absent (wantPresent=false). It fails the
-// test with the given message if the condition is not met within the timeout.
-func waitForProcess(t *testing.T, pattern string, wantPresent bool, failMsg string) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if processCommandRunning(pattern) == wantPresent {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Error(failMsg)
+	waitForGroupGone(t, proc.PID)
 }
 
 // TestLauncher_HealthCheck_KillsHangingProbe verifies that a health check
@@ -160,7 +197,21 @@ commands:
 		t.Fatalf("Load config: %v", err)
 	}
 
-	launch := New(logger.New(), cfg)
+	// The injected start-time hook observes the PID of every process the
+	// launcher starts: the command itself and each health check probe.
+	// The real start time is still returned, so the launcher behavior is
+	// unchanged.
+	var mutex sync.Mutex
+	var observedPIDs []int
+	recordStartTime := func(pid int) (uint64, bool) {
+		mutex.Lock()
+		observedPIDs = append(observedPIDs, pid)
+		mutex.Unlock()
+
+		return processStartTime(pid)
+	}
+
+	launch := New(logger.New(), cfg, WithProcessStartTime(recordStartTime))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -169,22 +220,40 @@ commands:
 		t.Fatal("expected health check timeout error")
 	}
 
-	// Force kill any hanging sleep processes that might not have been stopped
+	// Backstop: kill exactly the observed PIDs; the hanging probe is one
+	// of them. Never a name or pattern kill.
 	defer func() {
-		// Kill any sleep processes that might still be running
-		if processCommandRunning("sleep 301") {
-			runShellCommand("pkill -f 'sleep 301' || true")
+		mutex.Lock()
+		observed := append([]int(nil), observedPIDs...)
+		mutex.Unlock()
+
+		for _, observedPID := range observed {
+			killTestProcess(observedPID)
 		}
 	}()
 
+	// The hanging probe is among the observed PIDs, so all of them being
+	// gone proves the probe was killed.
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !processCommandRunning("sleep 301") {
+	for {
+		remaining := 0
+		mutex.Lock()
+		for _, observedPID := range observedPIDs {
+			if !processGone(observedPID) {
+				remaining++
+			}
+		}
+		mutex.Unlock()
+
+		if remaining == 0 {
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatal("the hanging health check probe was not killed")
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("the hanging health check probe was not killed")
 }
 
 // TestLauncher_TimeoutLeaderExitsWhileChildIgnoresSIGTERM verifies that when a
@@ -192,14 +261,6 @@ commands:
 // the command timeout awaits the grace period and group SIGKILL, so the child
 // is gone as soon as LaunchAll returns (BUG-03, T079, T081).
 func TestLauncher_TimeoutLeaderExitsWhileChildIgnoresSIGTERM(t *testing.T) {
-	cleanupPattern := "sleep 431"
-	runShellCommand("pkill -9 -f '" + cleanupPattern + "' || true")
-	time.Sleep(100 * time.Millisecond)
-	if processCommandRunning(cleanupPattern + " ") {
-		t.Fatal("test isolation: leftover sleep 431 process found before test start")
-	}
-	defer runShellCommand("pkill -9 -f '" + cleanupPattern + "' || true")
-
 	yamlContent := `
 commands:
   - name: "leader-exits"
@@ -216,9 +277,12 @@ commands:
 		done <- launch.LaunchAll(ctx)
 	}()
 
-	if !waitForCommandRunning(t, "sleep 431 ", 3*time.Second) {
-		t.Fatal("the SIGTERM-ignoring child was not started")
-	}
+	leaderPID := waitForCommandPID(t, launch, "leader-exits")
+
+	// The leader and the SIGTERM-ignoring subshell must both be live, so
+	// the timeout hits a running stubborn child instead of passing
+	// vacuously.
+	waitForGroupMembers(t, leaderPID, 2, "the SIGTERM-ignoring child was not started")
 
 	select {
 	case err := <-done:
@@ -229,9 +293,9 @@ commands:
 		t.Fatal("the timed out command did not terminate")
 	}
 
-	if processCommandRunning("sleep 431 ") {
-		t.Fatal("the SIGTERM-ignoring child survived the timeout after its leader exited")
-	}
+	// The stubborn child is gone with its group as soon as LaunchAll
+	// returns.
+	waitForGroupGone(t, leaderPID)
 }
 
 // TestLauncher_InterruptionLeaderExitsWhileChildIgnoresSIGTERM verifies that
@@ -239,14 +303,6 @@ commands:
 // period and group SIGKILL, so the child that ignores SIGTERM is gone as soon
 // as LaunchAll returns (BUG-03, T079, T081).
 func TestLauncher_InterruptionLeaderExitsWhileChildIgnoresSIGTERM(t *testing.T) {
-	cleanupPattern := "sleep 432"
-	runShellCommand("pkill -9 -f '" + cleanupPattern + "' || true")
-	time.Sleep(100 * time.Millisecond)
-	if processCommandRunning(cleanupPattern + " ") {
-		t.Fatal("test isolation: leftover sleep 432 process found before test start")
-	}
-	defer runShellCommand("pkill -9 -f '" + cleanupPattern + "' || true")
-
 	yamlContent := `
 commands:
   - name: "leader-exits"
@@ -262,9 +318,12 @@ commands:
 		done <- launch.LaunchAll(ctx)
 	}()
 
-	if !waitForCommandRunning(t, "sleep 432 ", 3*time.Second) {
-		t.Fatal("the SIGTERM-ignoring child was not started")
-	}
+	leaderPID := waitForCommandPID(t, launch, "leader-exits")
+
+	// The leader and the SIGTERM-ignoring subshell must both be live, so
+	// the interruption hits a running stubborn child instead of passing
+	// vacuously.
+	waitForGroupMembers(t, leaderPID, 2, "the SIGTERM-ignoring child was not started")
 
 	cancel()
 
@@ -277,9 +336,9 @@ commands:
 		t.Fatal("the interrupted command did not terminate")
 	}
 
-	if processCommandRunning("sleep 432 ") {
-		t.Fatal("the SIGTERM-ignoring child survived the interruption after its leader exited")
-	}
+	// The stubborn child is gone with its group as soon as LaunchAll
+	// returns.
+	waitForGroupGone(t, leaderPID)
 }
 
 // TestLauncher_UnverifiableStartTimeTerminatesGroup verifies that the
@@ -290,13 +349,11 @@ commands:
 func TestLauncher_UnverifiableStartTimeTerminatesGroup(t *testing.T) {
 	tests := []struct {
 		name      string
-		pattern   string
 		yaml      string
 		interrupt bool
 	}{
 		{
-			name:    "timeout",
-			pattern: "sleep 441",
+			name: "timeout",
 			yaml: `
 commands:
   - name: "unverified"
@@ -307,8 +364,7 @@ commands:
 `,
 		},
 		{
-			name:    "interruption",
-			pattern: "sleep 442",
+			name: "interruption",
 			yaml: `
 commands:
   - name: "unverified"
@@ -322,10 +378,6 @@ commands:
 
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			runShellCommand("pkill -9 -f '" + testCase.pattern + "' || true")
-			time.Sleep(100 * time.Millisecond)
-			defer runShellCommand("pkill -9 -f '" + testCase.pattern + "' || true")
-
 			unverifiableStartTime := func(_ int) (uint64, bool) { return 0, true }
 			launch, ctx, cancel := launchTestFixture(
 				t,
@@ -340,9 +392,13 @@ commands:
 				go func() {
 					done <- launch.LaunchAll(ctx)
 				}()
-				if !waitForCommandRunning(t, testCase.pattern+" ", 3*time.Second) {
-					t.Fatal("the command was not started")
-				}
+
+				unverifiedPID := waitForCommandPID(t, launch, "unverified")
+
+				// The leader and its sleep child must both be live, so
+				// the interruption hits a running command.
+				waitForGroupMembers(t, unverifiedPID, 2, "the command was not started")
+
 				cancel()
 				select {
 				case err := <-done:
@@ -352,51 +408,21 @@ commands:
 				case <-time.After(5 * time.Second):
 					t.Fatal("the interrupted command did not terminate")
 				}
+
+				waitForGroupGone(t, unverifiedPID)
 			} else {
 				err := launch.LaunchAll(ctx)
 				if !errors.Is(err, errCommandTimeout) {
 					t.Fatalf("expected errCommandTimeout, got %v", err)
 				}
-			}
 
-			waitForCommandProcessGone(t, testCase.pattern+" ")
+				unverifiedPID, ok := launch.GetPIDs()["unverified"]
+				if !ok {
+					t.Fatal("expected the launched command pid to be tracked")
+				}
+
+				waitForGroupGone(t, unverifiedPID)
+			}
 		})
 	}
-}
-
-// waitForCommandProcessGone waits until no process whose command line
-// contains command remains, and fails the test when one remains.
-func waitForCommandProcessGone(t *testing.T, command string) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for processCommandRunning(command) && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if processCommandRunning(command) {
-		t.Fatalf("the process %q is still running", command)
-	}
-}
-
-// waitForCommandRunning waits until a process whose command line contains
-// command is present in /proc.
-func waitForCommandRunning(t *testing.T, command string, timeout time.Duration) bool {
-	t.Helper()
-
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if processCommandRunning(command) {
-			return true
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	return false
-}
-
-// runShellCommand executes a shell command and returns any error.
-func runShellCommand(cmd string) error {
-	execCmd := exec.CommandContext(context.Background(), "bash", "-c", cmd)
-
-	return execCmd.Run()
 }

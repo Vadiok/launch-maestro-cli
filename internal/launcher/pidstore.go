@@ -220,6 +220,15 @@ func WithGroupAlive(alive func(pid int) bool) PIDStoreOption {
 	}
 }
 
+// WithLockAcquisition sets the function used to acquire advisory file
+// locks. Tests use it to simulate lock acquisition failures and context
+// cancellation deterministically, without touching real lock files.
+func WithLockAcquisition(acquire func(ctx context.Context, path string) (*os.File, error)) PIDStoreOption {
+	return func(s *PIDStore) {
+		s.lockFile = acquire
+	}
+}
+
 // NewPIDStore creates a PIDStore backed by the given file. The store is
 // not populated until Load is called.
 func NewPIDStore(path string, log *slog.Logger, opts ...PIDStoreOption) *PIDStore {

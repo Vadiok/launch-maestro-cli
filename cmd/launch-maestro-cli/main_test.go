@@ -22,6 +22,7 @@ import (
 	"github.com/vadiok/launch-maestro-cli/internal/config"
 	"github.com/vadiok/launch-maestro-cli/internal/launcher"
 	"github.com/vadiok/launch-maestro-cli/internal/logger"
+	"github.com/vadiok/launch-maestro-cli/internal/testutil"
 )
 
 // acceptedDurationRangeText is the range of durations the tool honors, as the
@@ -356,9 +357,18 @@ commands:
 		t.Errorf("expected the tracking file to stay absent, got %v", err)
 	}
 
-	// The command is never started, so the file it would create stays
-	// absent.
-	time.Sleep(200 * time.Millisecond)
+	// The command is never started, so the file it would create must
+	// stay absent. The marker is watched over a short window instead of
+	// sleeping a fixed interval, so an unexpected start fails the test
+	// immediately.
+	watchDeadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(watchDeadline) {
+		if _, statErr := os.Stat(markerPath); statErr == nil {
+			t.Fatalf("expected the command to stay unstarted, but %s was created", markerPath)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
 	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected the command to stay unstarted, got %v", err)
 	}
@@ -1727,24 +1737,16 @@ func TestStopAllCmd_CanceledContext(t *testing.T) {
 
 	configPath := writeSleeperConfig(t)
 
-	// Start a process and record it in the PID store with its start time so
-	// that its identity is verified and stop-all proceeds to wait for it.
-	cmd := exec.CommandContext(context.Background(), "sh", "-c", "trap '' TERM; while :; do :; done")
-	// The process becomes its own process group leader, so that the
-	// stop of the tracked entry reaches it and the canceled context
-	// aborts the wait for the process to exit.
-	setProcessGroupLeader(cmd)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start sh: %v", err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	// Let the shell install its SIGTERM trap before the stop is
-	// attempted, so that the group signal is ignored and the stop
-	// waits for the process to exit until the context is canceled.
-	time.Sleep(50 * time.Millisecond)
+	// Start a trapped process that ignores SIGTERM and record it in the
+	// PID store with its start time, so that its identity is verified and
+	// stop-all proceeds to wait for it. The helper starts it as its own
+	// process group leader and returns only after the trap is installed,
+	// so the stop always reaches a prepared process and the canceled
+	// context aborts the wait for the process to exit.
+	trapped := testutil.StartTrappedProcess(t, "while :; do :; done")
 
 	pidFile := configPath + ".pids.json"
-	content := fmt.Sprintf(`{"sleeper":{"pid":%d,"startTime":%d}}`, cmd.Process.Pid, procStartTimeOfTest(cmd.Process.Pid))
+	content := fmt.Sprintf(`{"sleeper":{"pid":%d,"startTime":%d}}`, trapped.PID, procStartTimeOfTest(trapped.PID))
 	if err := os.WriteFile(pidFile, []byte(content), 0o644); err != nil {
 		t.Fatalf("write pid store: %v", err)
 	}

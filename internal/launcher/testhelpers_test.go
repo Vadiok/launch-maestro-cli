@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vadiok/launch-maestro-cli/internal/logger"
+	"github.com/vadiok/launch-maestro-cli/internal/testutil"
 )
 
 // testStopGrace is the short stop grace period used by the shared test
@@ -44,7 +44,10 @@ func newShortGracePIDStore(t *testing.T) *PIDStore {
 }
 
 // waitForProcessGone polls until the process with pid is gone, and fails
-// the test when the process is still running after the timeout.
+// the test when the process is still running after the timeout. It is the
+// single launcher-side implementation: the liveness probe is the
+// launcher's own IsProcessRunning, which internal/testutil must not
+// depend on.
 func waitForProcessGone(t *testing.T, pid int) {
 	t.Helper()
 
@@ -60,7 +63,9 @@ func waitForProcessGone(t *testing.T, pid int) {
 
 // waitForGroupGone polls until no process of the process group led by
 // pgid remains, and fails the test when the group is still alive after
-// the timeout.
+// the timeout. It is the single launcher-side implementation: the group
+// liveness probe is the launcher's own processGroupAlive, which
+// internal/testutil must not depend on.
 func waitForGroupGone(t *testing.T, pgid int) {
 	t.Helper()
 
@@ -78,45 +83,23 @@ func waitForGroupGone(t *testing.T, pgid int) {
 // when it does not appear within the timeout. Fixture processes touch the
 // ready file after they finished setting up (for example after a trap was
 // installed), so a test that signals them only after the file appears
-// never signals an unprepared process and cannot pass vacuously.
+// never signals an unprepared process and cannot pass vacuously. The
+// single implementation lives in internal/testutil.
 func waitForReadyFile(t *testing.T, path string) {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(path); err == nil {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("ready file %s did not appear", path)
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
+	testutil.WaitForReadyFile(t, path, 5*time.Second)
 }
 
 // waitForStoreEntry polls the PID store at path until the named entry is
 // recorded, and returns its PID. It fails the test when the entry does
 // not appear within the timeout, so a test that waits for the store
-// never signals or stops before the launch has recorded the process.
+// never signals or stops before the launch has recorded the process. The
+// single implementation lives in internal/testutil.
 func waitForStoreEntry(t *testing.T, path, name string) int {
 	t.Helper()
 
-	observer := NewPIDStore(path, logger.New())
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if err := observer.Load(); err != nil {
-			t.Fatalf("reload store: %v", err)
-		}
-		if pid, ok := observer.Get(name); ok {
-			return pid
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the launch did not record %q", name)
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
+	return testutil.WaitForStoreEntry(t, path, name)
 }
 
 // waitForLaunchStart waits until the started signal fires, and fails the
@@ -168,18 +151,13 @@ func readFileOrFail(t *testing.T, path, what string) []byte {
 	return content
 }
 
-// assertStoreEntryAbsent reloads the store at path and fails the test when
-// the named entry is still tracked, so a store update is proven persisted.
+// assertStoreEntryAbsent fails the test when the named entry is still
+// tracked by the store at path, so a store update is proven persisted.
+// The single implementation lives in internal/testutil.
 func assertStoreEntryAbsent(t *testing.T, path, name string) {
 	t.Helper()
 
-	reloaded := NewPIDStore(path, logger.New())
-	if err := reloaded.Load(); err != nil {
-		t.Fatalf("reload store: %v", err)
-	}
-	if _, ok := reloaded.Get(name); ok {
-		t.Errorf("the store update must be persisted: %q is still tracked", name)
-	}
+	testutil.AssertStoreEntryAbsent(t, path, name)
 }
 
 // TestTestHelpers_ShortGraceStore verifies the short stop grace helper.

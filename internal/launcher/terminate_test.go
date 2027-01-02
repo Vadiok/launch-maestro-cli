@@ -582,3 +582,50 @@ func TestTerminateTree_ContextCanceledDuringGraceWait(t *testing.T) {
 		t.Errorf("expected no forced kill after a canceled wait, got %d", killCount)
 	}
 }
+
+// TestTerminateTree_LingeringGroupEscalates verifies the escalation
+// branch of the lingering-group wait: the leader exits within the grace
+// period, the remaining group members never leave, and the grace timer
+// expiry escalates to exactly one verified group SIGKILL, simulated
+// through the injected group-liveness seam (terminate.go
+// awaitRemainingGroup; FR-005a).
+func TestTerminateTree_LingeringGroupEscalates(t *testing.T) {
+	t.Parallel()
+
+	entry := trackedProcess{PID: 4244, StartTime: 79}
+	tree := newFakeTree(entry)
+	// The leader exits on SIGTERM, but the children survive the whole
+	// grace period: only the forced kill, simulated by onKill, empties
+	// the group.
+	tree.onTerm = func(tree *fakeTree) {
+		tree.mu.Lock()
+		tree.leaderRunning = false
+		tree.mu.Unlock()
+		tree.done <- errFakeSignalTerm
+	}
+	tree.onKill = func(tree *fakeTree) {
+		tree.mu.Lock()
+		tree.alive = false
+		tree.mu.Unlock()
+	}
+
+	log, buf := newDebugCapturedLogger()
+	req := tree.request(50*time.Millisecond, callerLaunch, true, true)
+	req.log = log
+
+	outcome := terminateTree(t.Context(), req)
+
+	if outcome.state != terminationCompleted {
+		t.Errorf("expected outcome %v, got %v (%v)", terminationCompleted, outcome.state, outcome.err)
+	}
+	termCount, killCount := tree.counts()
+	if termCount != 1 {
+		t.Errorf("expected exactly one SIGTERM, got %d", termCount)
+	}
+	if killCount != 1 {
+		t.Errorf("expected exactly one lingering-group SIGKILL, got %d", killCount)
+	}
+	if !strings.Contains(buf.String(), "command terminated") {
+		t.Errorf("expected the termination log to contain %q, got %q", "command terminated", buf.String())
+	}
+}

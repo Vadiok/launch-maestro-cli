@@ -4,10 +4,7 @@ package launcher
 
 import (
 	"context"
-	"os"
 	"os/exec"
-	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -40,41 +37,7 @@ func TestKillProcessGroup_KillsChildProcesses(t *testing.T) {
 		t.Fatal("process group was not killed: child processes may have been orphaned")
 	}
 
-	// No orphaned sleep 300 processes must remain.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !processCommandRunning("sleep 300") {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatal("orphaned sleep 300 processes still running after killing the process group")
-}
-
-// processCommandRunning reports whether a process whose command line
-// contains command is present in /proc.
-func processCommandRunning(command string) bool {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return false
-	}
-
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
-			continue
-		}
-		data, err := os.ReadFile("/proc/" + entry.Name() + "/cmdline")
-		if err != nil {
-			continue
-		}
-		cmdline := strings.ReplaceAll(string(data), "\x00", " ")
-		if strings.Contains(cmdline, command) {
-			return true
-		}
-	}
-
-	return false
+	// No orphaned member of the killed process group may remain; the wait
+	// is scoped to the exact group, never to a command pattern.
+	waitForGroupGone(t, cmd.Process.Pid)
 }

@@ -40,6 +40,8 @@ func interruptedRun(t *testing.T, yamlContent, startedName string) (string, erro
 		done <- launch.LaunchAll(ctx)
 	}()
 
+	// Poll the launcher tracking until the command is recorded; the
+	// interval is only a poll cadence, never a synchronization gate.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if _, ok := launch.GetPIDs()[startedName]; ok {
@@ -48,7 +50,7 @@ func interruptedRun(t *testing.T, yamlContent, startedName string) (string, erro
 		if time.Now().After(deadline) {
 			t.Fatalf("the command %q was not started", startedName)
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	cancel()
@@ -158,10 +160,12 @@ func TestLauncher_LaunchAll_InterruptionErrorListsEverySkippedCommand(t *testing
 	}
 }
 
-// cancelledRun starts the run of the given configuration, cancels the context
-// after the given pause and returns the captured log, the launcher and the
-// error of the run.
-func cancelledRun(t *testing.T, yamlContent string, pause time.Duration) (string, *Launcher, error) {
+// cancelledRun starts the run of the given configuration, waits until the
+// run reached the observable state at which the interruption is tested
+// (reported by reachedState), cancels the context and returns the captured
+// log, the launcher and the error of the run. The state is polled at a
+// bounded deadline, so no fixed sleep gates the interruption.
+func cancelledRun(t *testing.T, yamlContent string, reachedState func(*Launcher) bool) (string, *Launcher, error) {
 	t.Helper()
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -185,7 +189,17 @@ func cancelledRun(t *testing.T, yamlContent string, pause time.Duration) (string
 		done <- launch.LaunchAll(ctx)
 	}()
 
-	time.Sleep(pause)
+	// Poll the observable launcher state instead of sleeping a fixed
+	// pause, so the interruption always hits the tested point of the run.
+	deadline := time.Now().Add(5 * time.Second)
+	for !reachedState(launch) {
+		if time.Now().After(deadline) {
+			t.Fatal("the run did not reach the state where the interruption is tested")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	cancel()
 
 	select {
@@ -209,7 +223,13 @@ commands:
     args: ["100"]
     detach: true
     delay: 30
-`, 100*time.Millisecond)
+`, func(*Launcher) bool {
+		// The delayed command is never started and emits no observable
+		// marker; its 30-second delay makes an interruption at any point
+		// of the run a mid-delay one, so the run is interrupted as soon
+		// as it began.
+		return true
+	})
 
 	if err == nil {
 		t.Fatal("expected an error for the interrupted run")
@@ -256,7 +276,15 @@ commands:
     args: ["100"]
     detach: false
     depends_on: ["delayed"]
-`, 700*time.Millisecond)
+`, func(launch *Launcher) bool {
+		// The interruption is tested once the dependency failure of
+		// "dependent" has been reported, which is observable in the
+		// launcher's failed-command tracking.
+		launch.mu.Lock()
+		defer launch.mu.Unlock()
+
+		return launch.failed["dependent"]
+	})
 
 	if err == nil {
 		t.Fatal("expected an error for the interrupted run")
@@ -330,7 +358,14 @@ commands:
     health_check:
       command: ["sleep", "30"]
       timeout: 60
-`, 300*time.Millisecond)
+`, func(launch *Launcher) bool {
+		// The interruption is tested once the probed command is
+		// running: whether its health check probe has already started
+		// does not change the reported outcome.
+		_, running := launch.GetPIDs()["probed"]
+
+		return running
+	})
 
 	defer func() {
 		for _, pid := range launch.GetPIDs() {

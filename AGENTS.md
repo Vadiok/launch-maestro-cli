@@ -28,7 +28,8 @@ internal/
 │               # path helper, table rendering, exit-code classification
 ├── config/     # Configuration loading, validation, topological sorting
 ├── launcher/   # Command execution, process management, dependency handling
-└── logger/     # Structured logging (slog-based)
+├── logger/     # Structured logging (slog-based)
+└── testutil/   # Shared test helpers (deterministic process tests, stdlib-only)
 
 cmd/
 └── launch-maestro-cli/  # Thin CLI entry point and wiring only
@@ -40,6 +41,7 @@ cmd/
 - `config` - Pure data structures, YAML parsing, validation, topological sort
 - `launcher` - Process execution, context handling, signal management
 - `logger` - Centralized logging with JSON output
+- `internal/testutil` - Shared test helpers for deterministic process tests (stdlib-only, regular package importable by `launcher`/`cli`/`cmd` tests); see [.agents/testing-standards.md](.agents/testing-standards.md)
 - `cmd/launch-maestro-cli` - Thin entry point: injects the build information, delegates to `internal/cli.Run`, and keeps the compatibility shim for the unmodified behavioral oracle (`main_test.go`)
 
 ### 3. Code Style

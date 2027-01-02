@@ -180,11 +180,10 @@ commands:
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Cancel after a short delay to allow launch to start
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
+	// Cancel exactly when the command's process has started, so the
+	// interruption always hits a running command instead of racing a
+	// fixed delay.
+	launch.OnStart(func(string) { cancel() })
 
 	err = launch.LaunchAll(ctx)
 	if err == nil {
@@ -774,7 +773,7 @@ func assertProcessStopped(t *testing.T, pid int) {
 		if processGone(pid) {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !processGone(pid) {
 		t.Errorf("process %d is still running after stop", pid)
@@ -1016,12 +1015,12 @@ commands:
 		t.Errorf("expected timeout error, got %v", err)
 	}
 
-	// Give the watchdog goroutine a moment to escalate to group SIGKILL,
-	// then confirm the command's process is gone (BUG-03).
+	// Wait until the watchdog's group SIGKILL is observed as the exit of
+	// the command's process (BUG-03).
 	pid := launch.GetPIDs()["stubborn"]
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && IsProcessRunning(pid) {
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	if IsProcessRunning(pid) {
 		t.Error("the background child survived the timeout: the group was not killed")
@@ -1919,22 +1918,6 @@ func countLogWarnings(logs *bytes.Buffer, text string) int {
 	return count
 }
 
-// waitForTrackedProcessGone waits until the process with the given PID
-// is gone, and fails the test when the process is still running after
-// the timeout.
-func waitForTrackedProcessGone(t *testing.T, pid int) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for IsProcessRunning(pid) {
-		if time.Now().After(deadline) {
-			t.Fatalf("process %d is still running", pid)
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // TestLauncher_UnverifiableStartTimeTimeoutTerminatesGroup verifies
 // that a command timeout on a platform without start-time support
 // terminates the command's process group and emits exactly one
@@ -1963,7 +1946,7 @@ commands:
 		t.Fatal("expected the launched command pid to be tracked")
 	}
 
-	waitForTrackedProcessGone(t, pid)
+	waitForProcessGone(t, pid)
 	waitForGroupGone(t, pid)
 
 	const message = "process identity cannot be verified on this platform"
@@ -2018,7 +2001,7 @@ commands:
 		t.Fatal("expected the launched command pid to be tracked")
 	}
 
-	waitForTrackedProcessGone(t, pid)
+	waitForProcessGone(t, pid)
 	waitForGroupGone(t, pid)
 
 	const message = "process identity cannot be verified on this platform"

@@ -148,10 +148,10 @@ commands:
     // ... setup ...
 
     ctx, cancel := context.WithCancel(context.Background())
-    go func() {
-        time.Sleep(10 * time.Millisecond)
-        cancel()
-    }()
+    // Cancel exactly when the command's process has started, so the
+    // interruption always hits a running command instead of racing a
+    // fixed delay.
+    l.OnStart(func(string) { cancel() })
 
     err := l.LaunchAll(ctx)
     // The error is wrapped with the name of the command, so it is checked
@@ -219,6 +219,97 @@ if !strings.Contains(err.Error(), "timeout") {
 | `strings.Contains(s, substr)` | String/substring checks |
 | `len(x)` | Slice/map length |
 | `t.Cleanup(fn)` | Cleanup after test |
+
+## Deterministic Process Tests
+
+Process, signal, and termination tests synchronize on observable
+conditions and assert by process identifier only. The shared helpers
+live in `internal/testutil` (stdlib-only, regular package importable
+from any `*_test.go`); the launcher-specific wrappers live in
+`internal/launcher/testhelpers_test.go`. A new process test should need
+zero new helper code.
+
+### Starting external processes: `testutil.StartTrappedProcess`
+
+Use `testutil.StartTrappedProcess(t, script)` for every external process
+a test signals or terminates. The helper wraps the script as
+`sh -c 'trap "" TERM; touch "$TESTUTIL_READY_FILE"; <script>'`, starts it
+in its own process group, and returns only after the ready file exists —
+which proves the trap is installed. A test that signals the process
+after the helper returns can never signal an unprepared process, so it
+cannot pass vacuously. Pass the payload only; the helper owns the trap
+and the marker. Teardown is owned by a `t.Cleanup` that SIGKILLs exactly
+this PID/group; call `proc.Kill()` manually only in escalation scenarios.
+
+```go
+proc := testutil.StartTrappedProcess(t, "while :; do :; done")
+// proc.PID, proc.PGID, proc.ReadyFile are the only handles to assert on.
+```
+
+For trap-less fixtures, use `testutil.WaitForReadyFile(t, path, timeout)`
+or the launcher-side `waitForReadyFile` wrapper to synchronize on a
+marker file instead of a fixed sleep.
+
+### PID-scoped assertions only
+
+Never match processes by name or command line (`pkill -f`, `pgrep`, or
+scanning `/proc/*/cmdline` for a pattern are prohibited). Signals,
+kills, and liveness checks are scoped to the exact PID or process group
+the test or launcher created:
+
+- `proc.Alive()`, `proc.WaitForGone(t)`, `proc.Kill()` on a
+  `testutil.TrappedProcess`
+- launcher-side `waitForProcessGone(t, pid)` (polls `IsProcessRunning`)
+  and `waitForGroupGone(t, pgid)` (polls the internal group-liveness
+  probe), both 10ms poll cadence with a 5s deadline
+
+### PID store assertions
+
+Assert on the persisted store through `testutil` (or the identical
+launcher-side wrappers) instead of reloading `PIDStore` ad hoc:
+
+- `testutil.WaitForStoreEntry(t, pidStorePath, name) int` — poll until
+  the entry appears; returns its PID
+- `testutil.AssertStoreEntryAbsent(t, pidStorePath, name)` — prove a
+  store update is persisted
+- launcher-side wrappers: `waitForStoreEntry`, `assertStoreEntryAbsent`
+
+### Prohibited synchronization
+
+- **No fixed sleeps as synchronization gates.** Never
+  `time.Sleep(...)` to "let the process start", "give the trap time",
+  or "wait for the kill". Wait for an observable condition: a ready
+  file, a store entry, a channel/callback, a liveness change, or a
+  launch return.
+- **A 10ms poll inside a deadline loop is fine** — that is a cadence,
+  not a gate; every wait must also honor a bounded deadline and fail
+  the test with a message when it expires.
+- **No name/pattern process matching** (see above).
+
+### Platform-skip convention
+
+- Files whose tests require Linux process inspection or signaling carry
+  a `//go:build linux` build tag (for example
+  `internal/launcher/processgroup_linux_test.go`).
+- Untagged files that contain individual platform-dependent tests skip
+  with the uniform message, for example
+  `t.Skip("process identity test requires Linux process inspection")`,
+  `t.Skip("stop test requires Linux process signaling")`,
+  `t.Skip("process group test requires Linux")`.
+
+### Seams for deterministic termination testing
+
+Failure paths are exercised through injected behavior, never through
+stubborn real processes:
+
+- `launcher.WithGroupAlive` / `TerminateOptions.groupAlive` — inject
+  "group still alive" to run the force-kill escalation branch
+- `launcher.WithLockAcquisition` — inject a lock acquisition error or a
+  canceled context into the PID store
+- `launcher.WithProcessStartTime` — inject the process start-time probe
+  (also usable as an observation hook for launched PIDs)
+- Fake process trees (see `internal/launcher/terminate_test.go`) replace
+  the group-signal and kill primitives entirely
 
 ## Coverage Goals
 

@@ -2098,3 +2098,108 @@ func TestPIDStore_Stop_ForcedWindowSurvival(t *testing.T) {
 	_ = cmd.Process.Kill()
 	waitForProcessGone(t, cmd.Process.Pid)
 }
+
+// errLockSeamFailed is the static error injected through the lock
+// acquisition seam, standing in for an arbitrary locking failure.
+var errLockSeamFailed = errors.New("the seam refused to lock")
+
+// TestPIDStore_LockAcquisitionSeam verifies the injected lock
+// acquisition seam (WithLockAcquisition) against the launch lock
+// behavior: an unavailable lock warns and continues, any other failure
+// aborts the launch, and a canceled context surfaces the interrupted
+// path (FR-005b).
+func TestPIDStore_LockAcquisitionSeam(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		cancel  bool
+		acquire func(ctx context.Context, path string) (*os.File, error)
+		wantErr error
+		wantLog string
+	}{
+		{
+			name: "unavailable lock warns and continues",
+			acquire: func(context.Context, string) (*os.File, error) {
+				return nil, fmt.Errorf("%w: seam injection", errFileLockUnavailable)
+			},
+			wantErr: nil,
+			wantLog: "concurrent invocations may race",
+		},
+		{
+			name: "acquisition failure aborts the launch",
+			acquire: func(context.Context, string) (*os.File, error) {
+				return nil, errLockSeamFailed
+			},
+			wantErr: errLockSeamFailed,
+		},
+		{
+			name:   "canceled context aborts the launch",
+			cancel: true,
+			acquire: func(ctx context.Context, _ string) (*os.File, error) {
+				return nil, ctx.Err()
+			},
+			wantErr: context.Canceled,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			log, buf := newCapturedLogger()
+			store := NewPIDStore(filepath.Join(t.TempDir(), "pids.json"), log,
+				WithLockAcquisition(test.acquire))
+
+			ctx := context.Background()
+			if test.cancel {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+
+			err := store.Lock(ctx)
+
+			if test.wantErr == nil {
+				if err != nil {
+					t.Fatalf("expected the degraded warn-and-continue path, got: %v", err)
+				}
+			} else if !errors.Is(err, test.wantErr) {
+				t.Fatalf("expected the error to wrap %v, got: %v", test.wantErr, err)
+			}
+			if test.wantLog != "" && !strings.Contains(buf.String(), test.wantLog) {
+				t.Errorf("expected the log to contain %q, got: %q", test.wantLog, buf.String())
+			}
+		})
+	}
+}
+
+// TestPIDStore_UpdateWithFailedLockStillPersists verifies the
+// warn-and-continue behavior of the store update path when the lock
+// acquisition seam fails: the update warns that concurrent invocations
+// may lose entries, and the change is still persisted (FR-005b).
+func TestPIDStore_UpdateWithFailedLockStillPersists(t *testing.T) {
+	t.Parallel()
+
+	log, buf := newCapturedLogger()
+	path := filepath.Join(t.TempDir(), "pids.json")
+	store := NewPIDStore(path, log,
+		WithLockAcquisition(func(context.Context, string) (*os.File, error) {
+			return nil, errLockSeamFailed
+		}))
+
+	entry := trackedProcess{PID: 4242, StartTime: 77}
+	store.Put("worker", entry)
+
+	if want := "cannot lock the pid store, concurrent invocations may lose entries"; !strings.Contains(buf.String(), want) {
+		t.Errorf("expected the log to contain %q, got: %q", want, buf.String())
+	}
+
+	reloaded := NewPIDStore(path, logger.New())
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload the persisted store: %v", err)
+	}
+	if pid, ok := reloaded.Get("worker"); !ok || pid != entry.PID {
+		t.Errorf("expected the entry %q with pid %d to be persisted, got pid %d, present %v", "worker", entry.PID, pid, ok)
+	}
+}
