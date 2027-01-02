@@ -21,6 +21,16 @@ func newDebugCapturedLogger() (*slog.Logger, *bytes.Buffer) {
 	return slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf
 }
 
+// Static fake errors reported on the done channel of a fake tree, so the
+// tests never define dynamic errors. The values match the errors a real
+// command process reports for the same exit conditions.
+var (
+	errFakeExit137    = errors.New("exit status 137")
+	errFakeExit1      = errors.New("exit status 1")
+	errFakeExit9      = errors.New("exit status 9")
+	errFakeSignalTerm = errors.New("signal: terminated")
+)
+
 // fakeTree simulates a process group for the termination-matrix tests. It
 // implements the platform primitives of a terminationRequest, so the
 // protocol runs against deterministic, race-safe state instead of real
@@ -51,9 +61,9 @@ type fakeTree struct {
 	// Zero means the group never dies on its own.
 	aliveAfter int
 	// onTerm runs after the graceful group signal is recorded.
-	onTerm func(ft *fakeTree)
+	onTerm func(tree *fakeTree)
 	// onKill runs after the forced group kill is recorded.
-	onKill func(ft *fakeTree)
+	onKill func(tree *fakeTree)
 	// done is the leader exit channel handed to the protocol in leader mode.
 	done chan error
 }
@@ -74,113 +84,113 @@ func newFakeTree(entry trackedProcess) *fakeTree {
 }
 
 // recheck implements the start-time recheck primitive.
-func (ft *fakeTree) recheck(pid int) (uint64, bool) {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+func (tree *fakeTree) recheck(pid int) (uint64, bool) {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	if pid != ft.entry.PID || !ft.recheckOK {
+	if pid != tree.entry.PID || !tree.recheckOK {
 		return 0, false
 	}
 
-	return ft.startTime, true
+	return tree.startTime, true
 }
 
 // groupAlive implements the group-liveness primitive, honoring the
 // aliveAfter die-out schedule.
-func (ft *fakeTree) groupAlive(pid int) bool {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+func (tree *fakeTree) groupAlive(pid int) bool {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	if pid != ft.entry.PID {
+	if pid != tree.entry.PID {
 		return false
 	}
 
-	ft.aliveChecks++
-	if ft.aliveAfter > 0 && ft.aliveChecks >= ft.aliveAfter {
-		ft.alive = false
+	tree.aliveChecks++
+	if tree.aliveAfter > 0 && tree.aliveChecks >= tree.aliveAfter {
+		tree.alive = false
 	}
 
-	return ft.alive
+	return tree.alive
 }
 
 // signalGroup implements the graceful group-signal primitive.
-func (ft *fakeTree) signalGroup(pid int, _ syscall.Signal) error {
-	ft.mu.Lock()
-	if pid != ft.entry.PID {
-		ft.mu.Unlock()
+func (tree *fakeTree) signalGroup(pid int, _ syscall.Signal) error {
+	tree.mu.Lock()
+	if pid != tree.entry.PID {
+		tree.mu.Unlock()
 
 		return os.ErrProcessDone
 	}
-	ft.termCount++
-	onTerm := ft.onTerm
-	ft.mu.Unlock()
+	tree.termCount++
+	onTerm := tree.onTerm
+	tree.mu.Unlock()
 
 	if onTerm != nil {
-		onTerm(ft)
+		onTerm(tree)
 	}
 
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	return ft.termErr
+	return tree.termErr
 }
 
 // forceKillGroup implements the forced group-kill primitive.
-func (ft *fakeTree) forceKillGroup(pid int) error {
-	ft.mu.Lock()
-	if pid != ft.entry.PID {
-		ft.mu.Unlock()
+func (tree *fakeTree) forceKillGroup(pid int) error {
+	tree.mu.Lock()
+	if pid != tree.entry.PID {
+		tree.mu.Unlock()
 
 		return os.ErrProcessDone
 	}
-	ft.killCount++
-	onKill := ft.onKill
-	ft.mu.Unlock()
+	tree.killCount++
+	onKill := tree.onKill
+	tree.mu.Unlock()
 
 	if onKill != nil {
-		onKill(ft)
+		onKill(tree)
 	}
 
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	return ft.killErr
+	return tree.killErr
 }
 
 // processGone implements the leader-liveness primitive.
-func (ft *fakeTree) processGone(pid int) bool {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+func (tree *fakeTree) processGone(pid int) bool {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	return pid != ft.entry.PID || !ft.leaderRunning
+	return pid != tree.entry.PID || !tree.leaderRunning
 }
 
 // counts returns the delivered graceful signals and forced kills.
-func (ft *fakeTree) counts() (int, int) {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
+func (tree *fakeTree) counts() (int, int) {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 
-	return ft.termCount, ft.killCount
+	return tree.termCount, tree.killCount
 }
 
 // request builds the termination request that runs the protocol against
 // the fake. When leader is true, the fake's done channel is handed to the
 // protocol as the leader exit channel.
-func (ft *fakeTree) request(grace time.Duration, caller terminationCaller, leader, allowUnverified bool) terminationRequest {
+func (tree *fakeTree) request(grace time.Duration, caller terminationCaller, leader, allowUnverified bool) terminationRequest {
 	req := terminationRequest{
 		Name:             "test-cmd",
-		Entry:            ft.entry,
+		Entry:            tree.entry,
 		Grace:            grace,
 		Caller:           caller,
 		AllowUnverified:  allowUnverified,
-		recheckStartTime: ft.recheck,
-		groupAlive:       ft.groupAlive,
-		signalGroup:      ft.signalGroup,
-		forceKillGroup:   ft.forceKillGroup,
-		processGone:      ft.processGone,
+		recheckStartTime: tree.recheck,
+		groupAlive:       tree.groupAlive,
+		signalGroup:      tree.signalGroup,
+		forceKillGroup:   tree.forceKillGroup,
+		processGone:      tree.processGone,
 	}
 	if leader {
-		req.Done = ft.done
+		req.Done = tree.done
 	}
 
 	return req
@@ -194,29 +204,29 @@ func (ft *fakeTree) request(grace time.Duration, caller terminationCaller, leade
 func TestTerminateTree_TermIgnoringGroup(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		name  string
 		grace time.Duration
 	}{
 		{name: "short grace", grace: 50 * time.Millisecond},
 		{name: "zero grace", grace: 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
 			entry := trackedProcess{PID: 4242, StartTime: 77}
-			ft := newFakeTree(entry)
+			tree := newFakeTree(entry)
 			// The group ignores SIGTERM: only the forced kill, simulated
 			// by onKill, makes it die and reaps the leader.
-			ft.onKill = func(ft *fakeTree) {
-				ft.mu.Lock()
-				ft.alive = false
-				ft.mu.Unlock()
-				ft.done <- errors.New("exit status 137")
+			tree.onKill = func(tree *fakeTree) {
+				tree.mu.Lock()
+				tree.alive = false
+				tree.mu.Unlock()
+				tree.done <- errFakeExit137
 			}
 
 			log, buf := newDebugCapturedLogger()
-			req := ft.request(tc.grace, callerLaunch, true, true)
+			req := tree.request(testCase.grace, callerLaunch, true, true)
 			req.log = log
 
 			start := time.Now()
@@ -226,7 +236,7 @@ func TestTerminateTree_TermIgnoringGroup(t *testing.T) {
 			if outcome.state != terminationCompleted {
 				t.Errorf("expected outcome %v, got %v (%v)", terminationCompleted, outcome.state, outcome.err)
 			}
-			termCount, killCount := ft.counts()
+			termCount, killCount := tree.counts()
 			if termCount != 1 {
 				t.Errorf("expected exactly one SIGTERM, got %d", termCount)
 			}
@@ -253,19 +263,19 @@ func TestTerminateTree_LeaderExitsFirst(t *testing.T) {
 	t.Parallel()
 
 	entry := trackedProcess{PID: 4243, StartTime: 78}
-	ft := newFakeTree(entry)
+	tree := newFakeTree(entry)
 	// The leader exits on SIGTERM; the children linger for two liveness
 	// polls and then leave the group on their own.
-	ft.onTerm = func(ft *fakeTree) {
-		ft.mu.Lock()
-		ft.leaderRunning = false
-		ft.aliveAfter = 2
-		ft.mu.Unlock()
-		ft.done <- errors.New("signal: terminated")
+	tree.onTerm = func(tree *fakeTree) {
+		tree.mu.Lock()
+		tree.leaderRunning = false
+		tree.aliveAfter = 2
+		tree.mu.Unlock()
+		tree.done <- errFakeSignalTerm
 	}
 
 	log, buf := newDebugCapturedLogger()
-	req := ft.request(500*time.Millisecond, callerHealthCheck, true, true)
+	req := tree.request(500*time.Millisecond, callerHealthCheck, true, true)
 	req.log = log
 
 	outcome := terminateTree(t.Context(), req)
@@ -273,7 +283,7 @@ func TestTerminateTree_LeaderExitsFirst(t *testing.T) {
 	if outcome.state != terminationCompleted {
 		t.Errorf("expected outcome %v, got %v (%v)", terminationCompleted, outcome.state, outcome.err)
 	}
-	termCount, killCount := ft.counts()
+	termCount, killCount := tree.counts()
 	if termCount != 1 {
 		t.Errorf("expected exactly one SIGTERM, got %d", termCount)
 	}
@@ -292,28 +302,28 @@ func TestTerminateTree_LeaderExitsFirst(t *testing.T) {
 func TestTerminateTree_IdentityMismatch(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		name   string
 		leader bool
 	}{
 		{name: "leader path", leader: true},
 		{name: "polling path", leader: false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
 			entry := trackedProcess{PID: 4244, StartTime: 79}
-			ft := newFakeTree(entry)
+			tree := newFakeTree(entry)
 			// The PID was reused by another process: the recheck reports
 			// a different start time than the tracked entry.
-			ft.mu.Lock()
-			ft.startTime = 9999
-			ft.mu.Unlock()
+			tree.mu.Lock()
+			tree.startTime = 9999
+			tree.mu.Unlock()
 			// A leader that already exited is reaped without a wait.
-			ft.done <- errors.New("exit status 1")
+			tree.done <- errFakeExit1
 
 			log, _ := newCapturedLogger()
-			req := ft.request(50*time.Millisecond, callerLaunch, tc.leader, true)
+			req := tree.request(50*time.Millisecond, callerLaunch, testCase.leader, true)
 			req.log = log
 
 			outcome := terminateTree(t.Context(), req)
@@ -324,7 +334,7 @@ func TestTerminateTree_IdentityMismatch(t *testing.T) {
 			if !errors.Is(outcome.err, errGroupIdentityReused) && outcome.err != nil {
 				t.Errorf("unexpected outcome error: %v", outcome.err)
 			}
-			termCount, killCount := ft.counts()
+			termCount, killCount := tree.counts()
 			if termCount != 0 {
 				t.Errorf("expected no group signal for a reused PID, got %d SIGTERMs", termCount)
 			}
@@ -341,26 +351,26 @@ func TestTerminateTree_IdentityMismatch(t *testing.T) {
 func TestTerminateTree_GraceZero(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		name   string
 		leader bool
 	}{
 		{name: "leader path", leader: true},
 		{name: "polling path", leader: false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
 			entry := trackedProcess{PID: 4245, StartTime: 80}
-			ft := newFakeTree(entry)
-			ft.onKill = func(ft *fakeTree) {
-				ft.mu.Lock()
-				ft.alive = false
-				ft.mu.Unlock()
-				ft.done <- errors.New("exit status 137")
+			tree := newFakeTree(entry)
+			tree.onKill = func(tree *fakeTree) {
+				tree.mu.Lock()
+				tree.alive = false
+				tree.mu.Unlock()
+				tree.done <- errFakeExit137
 			}
 
-			req := ft.request(0, callerLaunch, tc.leader, true)
+			req := tree.request(0, callerLaunch, testCase.leader, true)
 			req.log, _ = newCapturedLogger()
 
 			start := time.Now()
@@ -373,7 +383,7 @@ func TestTerminateTree_GraceZero(t *testing.T) {
 			if elapsed > time.Second {
 				t.Errorf("a zero grace must escalate immediately, but the call took %v", elapsed)
 			}
-			termCount, killCount := ft.counts()
+			termCount, killCount := tree.counts()
 			if termCount != 1 {
 				t.Errorf("expected exactly one SIGTERM, got %d", termCount)
 			}
@@ -392,19 +402,19 @@ func TestTerminateTree_GroupAlreadyGoneAtEscalation(t *testing.T) {
 	t.Parallel()
 
 	entry := trackedProcess{PID: 4246, StartTime: 81}
-	ft := newFakeTree(entry)
-	ft.mu.Lock()
+	tree := newFakeTree(entry)
+	tree.mu.Lock()
 	// The group disappears between the grace expiry and the kill.
-	ft.killErr = os.ErrProcessDone
-	ft.mu.Unlock()
-	ft.onKill = func(ft *fakeTree) {
-		ft.mu.Lock()
-		ft.alive = false
-		ft.mu.Unlock()
-		ft.done <- errors.New("exit status 9")
+	tree.killErr = os.ErrProcessDone
+	tree.mu.Unlock()
+	tree.onKill = func(tree *fakeTree) {
+		tree.mu.Lock()
+		tree.alive = false
+		tree.mu.Unlock()
+		tree.done <- errFakeExit9
 	}
 
-	req := ft.request(50*time.Millisecond, callerLaunch, true, true)
+	req := tree.request(50*time.Millisecond, callerLaunch, true, true)
 	req.log, _ = newCapturedLogger()
 
 	outcome := terminateTree(t.Context(), req)
@@ -415,7 +425,7 @@ func TestTerminateTree_GroupAlreadyGoneAtEscalation(t *testing.T) {
 	if outcome.err != nil {
 		t.Errorf("a group that is already gone must surface no error, got %v", outcome.err)
 	}
-	termCount, killCount := ft.counts()
+	termCount, killCount := tree.counts()
 	if termCount != 1 {
 		t.Errorf("expected exactly one SIGTERM, got %d", termCount)
 	}
@@ -431,7 +441,7 @@ func TestTerminateTree_GroupAlreadyGoneAtEscalation(t *testing.T) {
 func TestTerminateTree_UnverifiedPlatformFallback(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		name        string
 		entry       trackedProcess
 		recheckOK   bool
@@ -460,32 +470,32 @@ func TestTerminateTree_UnverifiedPlatformFallback(t *testing.T) {
 			wantState:   terminationIdentityWithheld,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
 			newTree := func() *fakeTree {
-				ft := newFakeTree(tc.entry)
-				ft.mu.Lock()
-				ft.recheckOK = tc.recheckOK
-				ft.mu.Unlock()
+				tree := newFakeTree(testCase.entry)
+				tree.mu.Lock()
+				tree.recheckOK = testCase.recheckOK
+				tree.mu.Unlock()
 				// The leader exits on the graceful signal and the children
 				// leave the group right after it, so the protocol
 				// completes without an escalation.
-				ft.onTerm = func(ft *fakeTree) {
-					ft.mu.Lock()
-					ft.leaderRunning = false
-					ft.aliveAfter = 1
-					ft.mu.Unlock()
-					ft.done <- nil
+				tree.onTerm = func(tree *fakeTree) {
+					tree.mu.Lock()
+					tree.leaderRunning = false
+					tree.aliveAfter = 1
+					tree.mu.Unlock()
+					tree.done <- nil
 				}
-				ft.onKill = func(ft *fakeTree) {
-					ft.mu.Lock()
-					ft.alive = false
-					ft.mu.Unlock()
-					ft.done <- errors.New("exit status 137")
+				tree.onKill = func(tree *fakeTree) {
+					tree.mu.Lock()
+					tree.alive = false
+					tree.mu.Unlock()
+					tree.done <- errFakeExit137
 				}
 
-				return ft
+				return tree
 			}
 
 			// The one-time warning state is owned by the call site: the
@@ -509,21 +519,21 @@ func TestTerminateTree_UnverifiedPlatformFallback(t *testing.T) {
 			// Each invocation terminates a fresh group: a group that is
 			// already gone before the signal, like the group of the first
 			// invocation, is a different scenario.
-			req1 := newTree().request(50*time.Millisecond, callerLaunch, true, tc.allowUnverf)
+			req1 := newTree().request(50*time.Millisecond, callerLaunch, true, testCase.allowUnverf)
 			req1.log, _ = newCapturedLogger()
 			req1.warnUnverified = warnOnce
 			outcome1 := terminateTree(t.Context(), req1)
 
-			req2 := newTree().request(50*time.Millisecond, callerLaunch, true, tc.allowUnverf)
+			req2 := newTree().request(50*time.Millisecond, callerLaunch, true, testCase.allowUnverf)
 			req2.log, _ = newCapturedLogger()
 			req2.warnUnverified = warnOnce
 			outcome2 := terminateTree(t.Context(), req2)
 
-			if outcome1.state != tc.wantState {
-				t.Errorf("first invocation: expected outcome %v, got %v (%v)", tc.wantState, outcome1.state, outcome1.err)
+			if outcome1.state != testCase.wantState {
+				t.Errorf("first invocation: expected outcome %v, got %v (%v)", testCase.wantState, outcome1.state, outcome1.err)
 			}
-			if outcome2.state != tc.wantState {
-				t.Errorf("second invocation: expected outcome %v, got %v (%v)", tc.wantState, outcome2.state, outcome2.err)
+			if outcome2.state != testCase.wantState {
+				t.Errorf("second invocation: expected outcome %v, got %v (%v)", testCase.wantState, outcome2.state, outcome2.err)
 			}
 
 			warn.mu.Lock()
@@ -543,12 +553,12 @@ func TestTerminateTree_ContextCanceledDuringGraceWait(t *testing.T) {
 	t.Parallel()
 
 	entry := trackedProcess{PID: 4250, StartTime: 83}
-	ft := newFakeTree(entry)
+	tree := newFakeTree(entry)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 
-	req := ft.request(10*time.Second, callerStop, false, true)
+	req := tree.request(10*time.Second, callerStop, false, true)
 	req.log, _ = newCapturedLogger()
 
 	start := time.Now()
@@ -564,7 +574,7 @@ func TestTerminateTree_ContextCanceledDuringGraceWait(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("a canceled wait must end promptly, but the call took %v", elapsed)
 	}
-	termCount, killCount := ft.counts()
+	termCount, killCount := tree.counts()
 	if termCount != 1 {
 		t.Errorf("expected exactly one SIGTERM before the wait, got %d", termCount)
 	}

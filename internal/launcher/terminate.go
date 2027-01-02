@@ -340,7 +340,15 @@ func terminateTreeLeader(req terminationRequest) terminationOutcome {
 
 	// The leader exited within the grace period: wait for the remaining
 	// group members to leave, escalating when the grace period expires.
-	if !req.groupAlive(entry.PID) {
+	return req.awaitRemainingGroup(msg, timer)
+}
+
+// awaitRemainingGroup waits for the children of a leader that already
+// exited within the grace period to leave the process group, escalating
+// to a verified group SIGKILL when the grace period expires while they
+// are still alive. The timer carries the remaining grace period.
+func (req terminationRequest) awaitRemainingGroup(msg string, timer *time.Timer) terminationOutcome {
+	if !req.groupAlive(req.Entry.PID) {
 		return terminationOutcome{state: terminationCompleted, step: terminationStepGrace}
 	}
 
@@ -352,7 +360,7 @@ func terminateTreeLeader(req terminationRequest) terminationOutcome {
 		case <-timer.C:
 			return req.escalateTree(msg, false)
 		case <-ticker.C:
-			if !req.groupAlive(entry.PID) {
+			if !req.groupAlive(req.Entry.PID) {
 				return terminationOutcome{state: terminationCompleted, step: terminationStepGrace}
 			}
 		}
