@@ -266,7 +266,7 @@ commands:
   - name: "leader-exits"
     cmd: "sh"
     args: ["-c", "(trap '' TERM; while :; do sleep 431; done) & wait"]
-    timeout: 2
+    timeout: 0.5
     detach: false
 `
 	launch, ctx, cancel := launchTestFixture(t, yamlContent, WithCommandTerminationGrace(100*time.Millisecond))

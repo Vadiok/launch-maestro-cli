@@ -161,6 +161,13 @@ func New(log *slog.Logger, cfg *config.Config, opts ...Option) *Launcher {
 	return launcher
 }
 
+// Config returns the configuration the launcher was created with. The
+// configuration is prepared before the launcher is built, so callers can
+// inspect the resolved defaults (for example the health check timeouts).
+func (l *Launcher) Config() *config.Config {
+	return l.cfg
+}
+
 // OnStart sets the callback invoked when a command's process has been
 // started. It is invoked for both detached and non-detached commands.
 func (l *Launcher) OnStart(f func(name string)) {

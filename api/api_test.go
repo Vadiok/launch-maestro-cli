@@ -519,7 +519,7 @@ func TestApi_Runner_WithWriter(t *testing.T) {
 	err := AddCommand(cfg, Command{
 		Name:   "sleep-1",
 		Cmd:    "sleep",
-		Args:   StringOrList{"1"},
+		Args:   StringOrList{"0.1"},
 		Detach: boolPtr(false),
 	})
 	if err != nil {
@@ -546,7 +546,7 @@ func TestApi_Runner_DefaultLoggerDiscards(t *testing.T) {
 	err := AddCommand(cfg, Command{
 		Name:   "sleep-1",
 		Cmd:    "sleep",
-		Args:   StringOrList{"1"},
+		Args:   StringOrList{"0.1"},
 		Detach: boolPtr(false),
 	})
 	if err != nil {
@@ -617,7 +617,7 @@ func TestApi_Runner_ConfigCopy(t *testing.T) {
 	err := AddCommand(cfg, Command{
 		Name:   "sleep-1",
 		Cmd:    "sleep",
-		Args:   StringOrList{"1"},
+		Args:   StringOrList{"0.1"},
 		Detach: boolPtr(false),
 	})
 	if err != nil {
@@ -1067,12 +1067,10 @@ commands:
 // TestNewRunner_HealthCheckTimeoutDefault verifies that a programmatic
 // configuration whose HealthCheck leaves Timeout at zero receives the
 // default 10 s health check timeout from PrepareForRun, so a hanging
-// probe is bounded and Run returns the health check timeout error instead
-// of probing forever (BUG-16, T064, FR-022).
+// probe is bounded instead of probing forever (BUG-16, T064, FR-022).
+// The default is asserted on the prepared configuration, so the test does
+// not have to wait out the 10 s timeout.
 func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
-	tmpDir := t.TempDir()
-	pidFile := filepath.Join(tmpDir, "pids.json")
-
 	cfg := NewConfig()
 	err := AddCommand(cfg, Command{
 		Name:   "db",
@@ -1084,6 +1082,50 @@ func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
 			// Timeout stays at zero on purpose: PrepareForRun must
 			// apply the default 10 s health check timeout (BUG-16).
 			Timeout: TimeoutSeconds{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddCommand: %v", err)
+	}
+
+	runner, _ := NewRunner(cfg, WithPIDStore(filepath.Join(t.TempDir(), "pids.json")))
+	if runner.launcher == nil {
+		t.Fatal("missing launcher on the runner")
+	}
+	prepared := runner.launcher.Config()
+	if prepared == nil {
+		t.Fatal("missing prepared configuration on the launcher")
+	}
+	if len(prepared.Commands) != 1 {
+		t.Fatalf("prepared commands: got %d, want 1", len(prepared.Commands))
+	}
+	healthCheck := prepared.Commands[0].HealthCheck
+	if healthCheck == nil {
+		t.Fatal("missing health check in the prepared configuration")
+	}
+	if healthCheck.Timeout.Duration != 10*time.Second {
+		t.Errorf("health check timeout: got %v, want 10s", healthCheck.Timeout.Duration)
+	}
+}
+
+// TestNewRunner_HealthCheckTimeoutBoundsRun verifies end to end that a
+// hanging health check probe is bounded by its timeout: Run returns the
+// health check timeout error instead of probing until the caller context
+// expires (BUG-16, FR-022). It uses a short explicit timeout, so the test
+// stays fast.
+func TestNewRunner_HealthCheckTimeoutBoundsRun(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "pids.json")
+
+	cfg := NewConfig()
+	err := AddCommand(cfg, Command{
+		Name:   "db",
+		Cmd:    "sh",
+		Args:   StringOrList{"-c", "exit 0"},
+		Detach: boolPtr(true),
+		HealthCheck: &HealthCheck{
+			Command: StringOrList{"sleep", "100"},
+			Timeout: TimeoutSeconds{Duration: 200 * time.Millisecond},
 		},
 	})
 	if err != nil {
@@ -1105,11 +1147,11 @@ func TestNewRunner_HealthCheckTimeoutDefault(t *testing.T) {
 	if !strings.Contains(err.Error(), "health check timeout") {
 		t.Errorf("expected the health check timeout error, got %v", err)
 	}
-	// The default 10 s timeout must bound the hanging probe: without the
-	// default the probing loop would never end and only stop when the
+	// The configured timeout must bound the hanging probe: without the
+	// bound the probing loop would never end and only stop when the
 	// caller context expires (30 s here).
-	if elapsed < 9*time.Second || elapsed > 20*time.Second {
-		t.Errorf("the default 10 s health check timeout was not enforced, the run took %v", elapsed)
+	if elapsed > 5*time.Second {
+		t.Errorf("the health check timeout was not enforced, the run took %v", elapsed)
 	}
 
 	// Clean up the tracked detached process.

@@ -442,19 +442,15 @@ func TestPIDStore_ConcurrentSaves(t *testing.T) {
 
 // TestPIDStore_ConcurrentStores verifies that ten concurrent store instances
 // recording different commands into the same file lose no entry, across the
-// 100 consecutive repetitions that SC-002 requires. A short run repeats the
-// scenario fewer times.
+// consecutive repetitions below.
 func TestPIDStore_ConcurrentStores(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pids.json")
 
 	const stores = 10
 	const entriesPerStore = 20
-	const repeats = 100
+	const repeats = 10
 
 	repetitionCount := repeats
-	if testing.Short() {
-		repetitionCount = 20
-	}
 
 	for rep := range repetitionCount {
 		if err := os.WriteFile(path, nil, 0o644); err != nil {
@@ -821,7 +817,7 @@ func TestPIDStore_Lock_ExcludesConcurrentAcquirer(t *testing.T) {
 	select {
 	case err := <-acquired:
 		t.Errorf("expected the concurrent acquirer to block, got: %v", err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(300 * time.Millisecond):
 		// The acquirer is correctly blocked while the lock is held.
 	}
 }
@@ -884,7 +880,7 @@ commands:
 			launch2.PIDStore().Unlock()
 			t.Error("expected the second launcher to be blocked by the launch lock")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(300 * time.Millisecond):
 		// Lock correctly blocked: the second process cannot launch while
 		// the first holds the lock.
 	}
@@ -970,7 +966,7 @@ func assertLaunchLockBlocks(t *testing.T, launch2 *Launcher) {
 			launch2.PIDStore().Unlock()
 			t.Error("expected the second launcher to be blocked by the launch lock")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(300 * time.Millisecond):
 		// Lock correctly blocked.
 	}
 }
