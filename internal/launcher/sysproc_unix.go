@@ -16,25 +16,10 @@ func sysProcAttr(detached bool) *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true, Pgid: 0}
 }
 
-// killProcessGroup sends sig to the process group led by pid.
-func killProcessGroup(pid int, sig syscall.Signal) error { return signalProcessGroup(pid, sig) }
-
-// killProcessGroupWithWatchdog sends the group signal for the force flag:
-// SIGTERM when force is false and SIGKILL when force is true. It does not
-// wait for the processes to exit; the caller owns the wait.
-func killProcessGroupWithWatchdog(pid int, force bool) error {
-	sig := syscall.SIGTERM
-	if force {
-		sig = syscall.SIGKILL
-	}
-
-	return signalProcessGroup(pid, sig)
-}
-
-// signalProcessGroup sends sig to the process group led by pid. It never
+// signalGroup sends sig to the process group led by pid. It never
 // falls back to signaling the single process with pid: when the group
 // does not exist, it returns os.ErrProcessDone.
-func signalProcessGroup(pid int, sig syscall.Signal) error {
+func signalGroup(pid int, sig syscall.Signal) error {
 	if err := syscall.Kill(-pid, sig); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone
@@ -45,6 +30,10 @@ func signalProcessGroup(pid int, sig syscall.Signal) error {
 
 	return nil
 }
+
+// forceKillGroup sends SIGKILL to the process group led by pid. It does
+// not wait for the processes to exit; the caller owns the wait.
+func forceKillGroup(pid int) error { return signalGroup(pid, syscall.SIGKILL) }
 
 func processGone(pid int) bool {
 	if err := syscall.Kill(pid, 0); err != nil {

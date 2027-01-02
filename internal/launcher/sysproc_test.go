@@ -23,8 +23,8 @@ func TestKillProcessGroup_KillsChildProcesses(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	if err := killProcessGroup(cmd.Process.Pid, syscall.SIGTERM); err != nil {
-		t.Fatalf("killProcessGroup: %v", err)
+	if err := signalGroup(cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatalf("signalGroup: %v", err)
 	}
 
 	done := make(chan error, 1)

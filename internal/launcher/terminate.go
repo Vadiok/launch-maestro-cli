@@ -143,11 +143,9 @@ func newTerminationRequest(name string, entry trackedProcess, grace time.Duratio
 		Caller:           caller,
 		recheckStartTime: processStartTime,
 		groupAlive:       processGroupAlive,
-		signalGroup:      killProcessGroup,
-		forceKillGroup: func(pid int) error {
-			return killProcessGroupWithWatchdog(pid, true)
-		},
-		processGone: processGone,
+		signalGroup:      signalGroup,
+		forceKillGroup:   forceKillGroup,
+		processGone:      processGone,
 	}
 }
 

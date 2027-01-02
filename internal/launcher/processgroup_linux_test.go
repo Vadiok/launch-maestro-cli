@@ -75,7 +75,7 @@ commands:
 }
 
 // TestKillProcessGroupWithWatchdog_LeaderGone verifies that
-// killProcessGroupWithWatchdog still signals the whole process group even
+// forceKillGroup still signals the whole process group even
 // when the group leader has already exited, so children that outlive the
 // leader (e.g. SIGTERM-ignoring children) are killed (BUG-03, T068).
 func TestKillProcessGroupWithWatchdog_LeaderGone(t *testing.T) {
@@ -107,8 +107,8 @@ func TestKillProcessGroupWithWatchdog_LeaderGone(t *testing.T) {
 	// The leader PID is gone, but the group still exists. The watchdog must
 	// still escalate to group SIGKILL (not skip because processStillOurs
 	// reports the leader gone).
-	if err := killProcessGroupWithWatchdog(cmd.Process.Pid, true); err != nil {
-		t.Fatalf("killProcessGroupWithWatchdog: %v", err)
+	if err := forceKillGroup(cmd.Process.Pid); err != nil {
+		t.Fatalf("forceKillGroup: %v", err)
 	}
 
 	waitForProcess(t, "sleep 100 ", false, "sleep 100 survived group SIGKILL after the leader exited")

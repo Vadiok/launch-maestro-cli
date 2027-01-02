@@ -36,7 +36,7 @@ func startWindowsTree(t *testing.T) (parentPID int, startTime uint64, descendant
 	}
 
 	t.Cleanup(func() {
-		_ = forceKillProcess(parentPID)
+		_ = forceKillGroup(parentPID)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})

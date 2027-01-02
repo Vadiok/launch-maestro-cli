@@ -97,33 +97,23 @@ func defaultWindowsProcessOps() windowsProcessOps {
 	}
 }
 
-// killProcessGroup terminates the process and its descendants. Windows
-// has no POSIX process groups, so the whole tree is terminated with
-// taskkill.
-func killProcessGroup(pid int, _ syscall.Signal) error {
+// signalGroup gracefully terminates the process and its descendants.
+// Windows has no POSIX process groups, so the tree is terminated with
+// the emulated group semantics of killProcessTreeWithOps. The signal is
+// unused: the graceful termination is best effort (console control
+// event when the tree shares a console, then taskkill /T without /F),
+// so the returned error is always nil and the caller owns the wait.
+func signalGroup(pid int, _ syscall.Signal) error {
 	return killProcessTreeWithOps(pid, false, defaultWindowsProcessOps())
 }
 
-// terminateProcess terminates the process and all of its descendants.
-func terminateProcess(pid int) error {
-	return killProcessTreeWithOps(pid, false, defaultWindowsProcessOps())
-}
-
-// forceKillProcess terminates the process and all of its descendants
-// without giving them a chance to clean up.
-func forceKillProcess(pid int) error {
+// forceKillGroup terminates the process and all of its descendants
+// without giving them a chance to clean up. Windows has no POSIX
+// process groups, so the unconditional group kill is emulated with a
+// forced tree kill through the existing ops abstraction; the caller
+// owns the wait.
+func forceKillGroup(pid int) error {
 	return killProcessTreeWithOps(pid, true, defaultWindowsProcessOps())
-}
-
-// killProcessGroupWithWatchdog terminates the process tree on Windows.
-// Since taskkill with /T already terminates the whole tree, this is
-// equivalent to forceKillProcess when force is true, and to
-// killProcessGroup otherwise.
-func killProcessGroupWithWatchdog(pid int, force bool) error {
-	if force {
-		return forceKillProcess(pid)
-	}
-	return killProcessGroup(pid, 0)
 }
 
 // killProcessTreeWithOps terminates the process with pid and all of its
